@@ -7,6 +7,18 @@
 # become cleanup authority only after their owning layer has authenticated
 # them.
 
+# Exec-free file helpers; the inventory checks fileio.sh separately.
+# shellcheck disable=SC1091
+case ${BASH_SOURCE[0]} in
+  */*) source "${BASH_SOURCE[0]%/*}/fileio.sh" ;;
+  *)
+    # Every entry point sources modules by path. Never fall back to the
+    # caller's working directory, which could supply its own fileio.sh.
+    printf 'fwdports: cannot locate fileio.sh beside core.sh\n' >&2
+    return 1
+    ;;
+esac
+
 FWDPORTS_SESSION_NAME=fwdports
 
 _fwdports_command_path() {
@@ -87,11 +99,10 @@ _fwdports_manifest_matches_desired() {
   local manifest=$generation/manifest manifest_records desired_records
   local kind leg driver source expected actual recorded_target
 
-  recorded_target=$(LC_ALL=C sed -n '3s/^target\t//p' "$manifest") ||
-    return 1
+  recorded_target=$(_fwdports_line_value "$manifest" 3 target) || return 1
   [[ $recorded_target == "${target_override:-none}" ]] || return 1
-  manifest_records=$(LC_ALL=C sed -n '4,$p' "$manifest") || return 1
-  desired_records=$(LC_ALL=C sed -n '2,$p' "$resolved") || return 1
+  manifest_records=$(_fwdports_lines_from "$manifest" 4) || return 1
+  desired_records=$(_fwdports_lines_from "$resolved" 2) || return 1
   [[ $manifest_records == "$desired_records" ]] || return 1
 
   # Config bytes are not the whole desired state for executable extensions.
@@ -359,10 +370,10 @@ _fwdports_start_controller() {
   record=$(_fwdports_pane_evidence_read "$generation" "$digest" \
     "$evidence") || return 1
   IFS=$'\t' read -r _ _ controller_pid controller_start _ <<<"$record"
-  ready_pid=$(LC_ALL=C sed -n 's/^controller-pid\t//p' \
-    "$generation/controller.ready") || return 1
-  ready_start=$(LC_ALL=C sed -n 's/^controller-start\t//p' \
-    "$generation/controller.ready") || return 1
+  ready_pid=$(_fwdports_record_value "$generation/controller.ready" \
+    controller-pid) || return 1
+  ready_start=$(_fwdports_record_value "$generation/controller.ready" \
+    controller-start) || return 1
   [[ $ready_pid == "$controller_pid" &&
     $ready_start == "$controller_start" ]] || {
     printf 'fwdports: controller readiness identity does not match pane\n' >&2
@@ -371,7 +382,23 @@ _fwdports_start_controller() {
   printf '%s\t%s\n' "$controller_pid" "$controller_start"
 }
 
+# One start validates the same executables in the dependency preflight and
+# again for each leg. Scope the driver probe memo to exactly this command so
+# those repeats reuse results while every later command probes afresh.
 fwdports_start() {
+  local status=0
+
+  if declare -F fwdports_probe_memo_begin >/dev/null; then
+    fwdports_probe_memo_begin
+  fi
+  _fwdports_start_command "$@" || status=$?
+  if declare -F fwdports_probe_memo_end >/dev/null; then
+    fwdports_probe_memo_end
+  fi
+  return "$status"
+}
+
+_fwdports_start_command() {
   local config=$1 profile=$2 force=$3 target_override=$4
   local config_root allowed_root workspace resolved root tmux_path socket
   local candidate='' active generation digest result status release_status

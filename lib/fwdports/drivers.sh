@@ -3,20 +3,22 @@
 # launch a shell command string: every option remains a separately validated
 # argv element all the way to exec.
 
+# This module is sourced alone by some callers, so it loads its own copy of
+# the process-free file helpers. The inventory checks fileio.sh separately.
+# shellcheck disable=SC1091
+case ${BASH_SOURCE[0]} in
+  */*) source "${BASH_SOURCE[0]%/*}/fileio.sh" ;;
+  *)
+    # Every entry point sources modules by path. Never fall back to the
+    # caller's working directory, which could supply its own fileio.sh.
+    printf 'fwdports: cannot locate fileio.sh beside drivers.sh\n' >&2
+    return 1
+    ;;
+esac
+
 # Kernel effective UID, read once per process; see runtime.sh for why this
 # is neither `id -u` per check nor Bash's environment-overridable EUID.
 _FWDPORTS_EUID=$(id -u 2>/dev/null) || _FWDPORTS_EUID=
-
-# Succeed when OUTPUT (command-substitution text) holds exactly COUNT lines.
-_fwdports_stat_line_count_is() {
-  local rest=$1 count=1
-
-  while [[ $rest == *$'\n'* ]]; do
-    rest=${rest#*$'\n'}
-    count=$((count + 1))
-  done
-  [[ $count -eq $2 ]]
-}
 
 # Print stat records for one or more PATHs, one line per path in argument
 # order, using GNU_FORMAT (`stat -c`) or BSD_FORMAT (`stat -f`). The native
@@ -66,6 +68,106 @@ _fwdports_stat_group() {
   _fwdports_stat_format '%g' '%g' "$1"
 }
 
+# Like _fwdports_stat_identity with the inode change time appended. The probe
+# memo below keys on it because the kernel updates ctime on every content or
+# metadata change and unprivileged code cannot set it back.
+_fwdports_stat_memo_identity() {
+  _fwdports_stat_format '%u %a %d %i %s %Y %Z' '%u %Lp %d %i %z %m %c' "$1"
+}
+
+# Probe memo for one lifecycle command. A start validates the same few
+# executables once in the dependency preflight and again for every leg, and
+# each validation forks the executable itself (help, version, adapter
+# validation and capability queries), Python, and a SHA-256 tool. Exec-heavy
+# security tooling can make each of those cost tens of milliseconds, so the
+# repeats dominated start time. The memo is off by default: only
+# fwdports_start enables it, for the duration of one command, so library
+# callers and fixtures that rewrite an executable in place always probe
+# afresh. Entries are keyed by the canonical path plus stat identity
+# including ctime, at the one-second resolution every supported stat
+# reports, so a change to the inode, owner, mode, size, or timestamps misses;
+# a same-size rewrite within the same second may not. A memo hit never
+# replaces the authoritative checks: generation snapshots hash their source
+# before and after the copy and hash the copied bytes, every snapshot repeats
+# its own adapter validation, and launch gates re-hash installed sources, so
+# a stale digest or verdict fails closed there. Bash 3.2 has no associative
+# arrays.
+_FWDPORTS_PROBE_MEMO=0
+_FWDPORTS_PROBE_MEMO_KEYS=()
+_FWDPORTS_PROBE_MEMO_VALUES=()
+
+fwdports_probe_memo_begin() {
+  _FWDPORTS_PROBE_MEMO=1
+  _FWDPORTS_PROBE_MEMO_KEYS=()
+  _FWDPORTS_PROBE_MEMO_VALUES=()
+}
+
+fwdports_probe_memo_end() {
+  _FWDPORTS_PROBE_MEMO=0
+  _FWDPORTS_PROBE_MEMO_KEYS=()
+  _FWDPORTS_PROBE_MEMO_VALUES=()
+}
+
+# Assign the value memoized for KEY to the variable named VAR. Fails when the
+# memo is disabled or has no entry. The underscored locals keep the caller's
+# variable visible to `printf -v` under Bash's dynamic scoping.
+_fwdports_probe_memo_lookup() {
+  local _memo_var=$1 _memo_key=$2 _memo_index _memo_count
+
+  [[ $_FWDPORTS_PROBE_MEMO == 1 &&
+    -n ${_FWDPORTS_PROBE_MEMO_KEYS[0]+set} ]] || return 1
+  _memo_count=${#_FWDPORTS_PROBE_MEMO_KEYS[@]}
+  for ((_memo_index = 0; _memo_index < _memo_count; _memo_index++)); do
+    if [[ ${_FWDPORTS_PROBE_MEMO_KEYS[_memo_index]} == "$_memo_key" ]]; then
+      printf -v "$_memo_var" '%s' \
+        "${_FWDPORTS_PROBE_MEMO_VALUES[_memo_index]}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Succeed when KEY has a memo entry, for probes whose only result is success.
+_fwdports_probe_memo_has() {
+  local _memo_present
+  _fwdports_probe_memo_lookup _memo_present "$1"
+}
+
+# Record VALUE for KEY, replacing any earlier value so a refreshed probe wins.
+# It must run in the shell that owns the memo, not in a command
+# substitution, or the entry is lost with the subshell.
+_fwdports_probe_memo_store() {
+  local _memo_index _memo_count
+
+  [[ $_FWDPORTS_PROBE_MEMO == 1 ]] || return 0
+  if [[ -n ${_FWDPORTS_PROBE_MEMO_KEYS[0]+set} ]]; then
+    _memo_count=${#_FWDPORTS_PROBE_MEMO_KEYS[@]}
+    for ((_memo_index = 0; _memo_index < _memo_count; _memo_index++)); do
+      if [[ ${_FWDPORTS_PROBE_MEMO_KEYS[_memo_index]} == "$1" ]]; then
+        _FWDPORTS_PROBE_MEMO_VALUES[_memo_index]=$2
+        return 0
+      fi
+    done
+  fi
+  _FWDPORTS_PROBE_MEMO_KEYS+=("$1")
+  _FWDPORTS_PROBE_MEMO_VALUES+=("$2")
+}
+
+# Assign the SHA-256 of PATH to the variable named VAR, reusing a digest taken
+# earlier in this command while PATH's memo IDENTITY is unchanged.
+_fwdports_sha256_file_memo() {
+  local _digest_var=$1 _digest_path=$2 _digest_identity=$3 _digest_key
+  local _digest_value
+
+  _digest_key=sha256$'\t'$_digest_path$'\t'$_digest_identity
+  if _fwdports_probe_memo_lookup "$_digest_var" "$_digest_key"; then
+    return 0
+  fi
+  _digest_value=$(_fwdports_sha256_file "$_digest_path") || return 1
+  _fwdports_probe_memo_store "$_digest_key" "$_digest_value"
+  printf -v "$_digest_var" '%s' "$_digest_value"
+}
+
 _fwdports_platform_is_darwin() {
   [[ ${OSTYPE:-} == darwin* ]]
 }
@@ -111,6 +213,31 @@ _fwdports_canonical_executable() {
   [[ -f "$candidate" && -x "$candidate" && ! -L "$candidate" ]] || return 1
   _fwdports_executable_parent_chain_trusted "$candidate" || return 1
   printf '%s\n' "$candidate"
+}
+
+# Assign the canonical path of REQUESTED to the variable named VAR. Within a
+# memoized start, each name follows its symlink chain once per PATH and
+# working directory: the preflight and every leg ask for the same few
+# executables, and each hop forks. A reused path must still be a regular
+# executable, and its ancestors are checked again exactly as on a fresh
+# resolution, so only the link walk is skipped.
+_fwdports_canonical_executable_memo() {
+  local _canonical_var=$1 _canonical_requested=$2 _canonical_key
+  local _canonical_path
+
+  _canonical_key=canonical$'\t'$_canonical_requested$'\t'$PATH$'\t'$PWD
+  if _fwdports_probe_memo_lookup _canonical_path "$_canonical_key" &&
+    [[ -f $_canonical_path && -x $_canonical_path &&
+      ! -L $_canonical_path ]] &&
+    _fwdports_executable_parent_chain_trusted "$_canonical_path" \
+      2>/dev/null; then
+    printf -v "$_canonical_var" '%s' "$_canonical_path"
+    return 0
+  fi
+  _canonical_path=$(_fwdports_canonical_executable "$_canonical_requested") ||
+    return 1
+  _fwdports_probe_memo_store "$_canonical_key" "$_canonical_path"
+  printf -v "$_canonical_var" '%s' "$_canonical_path"
 }
 
 _fwdports_stock_ssh_command() {
@@ -277,6 +404,7 @@ fwdports_ssh_effective_digest() {
   local policy=${5:-ssh}
   local output_dir old_umask baseline raw normalized stderr_file digest tmp
   local line status index skip=0 keyword remainder ambient_error=''
+  local forwarding_elements=0 expansion
   local -a argv=() probe_argv=()
 
   [[ $policy == ssh || $policy == et || $policy == et-proxy ]] || {
@@ -311,6 +439,7 @@ fwdports_ssh_effective_digest() {
       case ${argv[index]} in
         -L | -R | -D)
           skip=1
+          forwarding_elements=$((forwarding_elements + 1))
           ;;
         *) probe_argv+=("${argv[index]}") ;;
       esac
@@ -325,21 +454,21 @@ fwdports_ssh_effective_digest() {
   [[ $output_dir != "$output" ]] || output_dir=.
   old_umask=$(umask)
   umask 077
-  baseline=$(mktemp "$output_dir/.fwdports.ssh-baseline.XXXXXXXX") || {
+  baseline=$(_fwdports_private_tempfile "$output_dir/.fwdports.ssh-baseline.XXXXXXXX") || {
     umask "$old_umask"
     return 1
   }
-  raw=$(mktemp "$output_dir/.fwdports.ssh-config.XXXXXXXX") || {
+  raw=$(_fwdports_private_tempfile "$output_dir/.fwdports.ssh-config.XXXXXXXX") || {
     umask "$old_umask"
     rm -f -- "$baseline"
     return 1
   }
-  normalized=$(mktemp "$output_dir/.fwdports.ssh-normalized.XXXXXXXX") || {
+  normalized=$(_fwdports_private_tempfile "$output_dir/.fwdports.ssh-normalized.XXXXXXXX") || {
     umask "$old_umask"
     rm -f -- "$baseline" "$raw"
     return 1
   }
-  stderr_file=$(mktemp "$output_dir/.fwdports.ssh-stderr.XXXXXXXX") || {
+  stderr_file=$(_fwdports_private_tempfile "$output_dir/.fwdports.ssh-stderr.XXXXXXXX") || {
     umask "$old_umask"
     rm -f -- "$baseline" "$raw" "$normalized"
     return 1
@@ -406,7 +535,14 @@ fwdports_ssh_effective_digest() {
   # The digest covers OpenSSH's complete effective view, including trusted
   # user/system configuration. Raw expansion may contain local paths and user
   # names, so it lives only in private temporary files and is never logged.
-  if LC_ALL=C "$ssh_path" -G \
+  # Without manifest forwards the probe argv is the full argv, and the
+  # baseline above already is that expansion; ET's bootstrap gates always
+  # take this path, so reuse it rather than run OpenSSH a second time.
+  expansion=$raw
+  if [[ $forwarding_elements -eq 0 ]]; then
+    expansion=$baseline
+    status=0
+  elif LC_ALL=C "$ssh_path" -G \
     "${argv[@]+"${argv[@]}"}" "$target" >"$raw" 2>"$stderr_file"; then
     status=0
   else
@@ -418,7 +554,7 @@ fwdports_ssh_effective_digest() {
     return "$status"
   fi
   if ! LC_ALL=C sed -e 's/\r$//' -e 's/[[:space:]]*$//' \
-    "$raw" >"$normalized"; then
+    "$expansion" >"$normalized"; then
     rm -f -- "$baseline" "$raw" "$normalized" "$stderr_file"
     return 1
   fi
@@ -431,13 +567,12 @@ fwdports_ssh_effective_digest() {
 
   old_umask=$(umask)
   umask 077
-  tmp=$(mktemp "${output}.tmp.XXXXXXXX") || {
+  tmp=$(_fwdports_private_tempfile "${output}.tmp.XXXXXXXX") || {
     umask "$old_umask"
     return 1
   }
   umask "$old_umask"
-  if ! printf '%s\n' "$digest" >"$tmp" || ! chmod 0600 "$tmp" ||
-    ! mv -f -- "$tmp" "$output"; then
+  if ! printf '%s\n' "$digest" >"$tmp" || ! mv -f -- "$tmp" "$output"; then
     rm -f -- "$tmp"
     return 1
   fi
@@ -454,16 +589,16 @@ _fwdports_et_proxyjump_plan() {
     return 1
   old_umask=$(umask)
   umask 077
-  raw=$(mktemp "$output_dir/.et-ssh-target.XXXXXXXX") || {
+  raw=$(_fwdports_private_tempfile "$output_dir/.et-ssh-target.XXXXXXXX") || {
     umask "$old_umask"
     return 1
   }
-  jump_raw=$(mktemp "$output_dir/.et-ssh-jump.XXXXXXXX") || {
+  jump_raw=$(_fwdports_private_tempfile "$output_dir/.et-ssh-jump.XXXXXXXX") || {
     umask "$old_umask"
     rm -f -- "$raw"
     return 1
   }
-  tmp=$(mktemp "$output_dir/.${output##*/}.XXXXXXXX") || {
+  tmp=$(_fwdports_private_tempfile "$output_dir/.${output##*/}.XXXXXXXX") || {
     umask "$old_umask"
     rm -f -- "$raw" "$jump_raw"
     return 1
@@ -484,7 +619,7 @@ _fwdports_et_proxyjump_plan() {
   done <"$raw"
   if [[ -z $proxyjump || $proxyjump == none ]]; then
     rm -f -- "$raw" "$jump_raw"
-    if ! : >"$tmp" || ! chmod 0600 "$tmp" || ! mv -f -- "$tmp" "$output"; then
+    if ! : >"$tmp" || ! mv -f -- "$tmp" "$output"; then
       rm -f -- "$tmp"
       return 1
     fi
@@ -545,7 +680,7 @@ _fwdports_et_proxyjump_plan() {
     $'destination\t'"$destination_endpoint" \
     $'jump-selector\t'"$proxyjump" \
     $'jump-endpoint\t'"$jump_endpoint" >"$tmp" ||
-    ! chmod 0600 "$tmp" || ! mv -f -- "$tmp" "$output"; then
+    ! mv -f -- "$tmp" "$output"; then
     rm -f -- "$tmp"
     return 1
   fi
@@ -929,19 +1064,18 @@ fwdports_ssh_build_argv() {
 
   old_umask=$(umask)
   umask 077
-  argv_tmp=$(mktemp "${argv_output}.tmp.XXXXXXXX") || {
+  argv_tmp=$(_fwdports_private_tempfile "${argv_output}.tmp.XXXXXXXX") || {
     umask "$old_umask"
     return 1
   }
-  target_tmp=$(mktemp "${target_output}.tmp.XXXXXXXX") || {
+  target_tmp=$(_fwdports_private_tempfile "${target_output}.tmp.XXXXXXXX") || {
     umask "$old_umask"
     rm -f -- "$argv_tmp"
     return 1
   }
   umask "$old_umask"
   if ! printf '%s\n' "${argv[@]}" >"$argv_tmp" ||
-    ! printf '%s\n' "$target" >"$target_tmp" ||
-    ! chmod 0600 "$argv_tmp" "$target_tmp"; then
+    ! printf '%s\n' "$target" >"$target_tmp"; then
     rm -f -- "$argv_tmp" "$target_tmp"
     return 1
   fi
@@ -966,7 +1100,8 @@ fwdports_ssh_prepare_gate() {
     printf 'fwdports: SSH gate inputs are unavailable\n' >&2
     return 1
   }
-  module_dir=$(cd -P -- "$(dirname "${BASH_SOURCE[0]}")" && pwd -P) ||
+  module_dir=$(cd -P -- "$(_fwdports_dirname "${BASH_SOURCE[0]}")" &&
+    pwd -P) ||
     return 1
   template=$module_dir/ssh-gate.sh
   [[ -f "$template" && -x "$template" && ! -L "$template" ]] || {
@@ -980,16 +1115,16 @@ fwdports_ssh_prepare_gate() {
     umask "$old_umask"
     return 1
   fi
-  identity_tmp=$(mktemp "$generation_dir/.ssh-identity.XXXXXXXX") || {
+  identity_tmp=$(_fwdports_private_tempfile "$generation_dir/.ssh-identity.XXXXXXXX") || {
     umask "$old_umask"
     return 1
   }
-  digest_tmp=$(mktemp "$generation_dir/.ssh-digest.XXXXXXXX") || {
+  digest_tmp=$(_fwdports_private_tempfile "$generation_dir/.ssh-digest.XXXXXXXX") || {
     umask "$old_umask"
     rm -f -- "$identity_tmp"
     return 1
   }
-  gate_tmp=$(mktemp "$generation_dir/.ssh-gate.XXXXXXXX") || {
+  gate_tmp=$(_fwdports_private_tempfile "$generation_dir/.ssh-gate.XXXXXXXX") || {
     umask "$old_umask"
     rm -f -- "$identity_tmp" "$digest_tmp"
     return 1
@@ -1420,18 +1555,19 @@ fwdports_ssh_preflight_local_ports() {
 
 fwdports_ssh_resolve() {
   local requested=$1 output=$2 path stat_record owner mode device inode size
-  local mtime version_text version major minor old_umask tmp
+  local mtime _ctime version_text version='' major minor old_umask tmp
+  local memo_key
 
-  path=$(_fwdports_canonical_executable "$requested") || {
+  _fwdports_canonical_executable_memo path "$requested" || {
     printf 'fwdports: OpenSSH executable is not available: %s\n' \
       "$requested" >&2
     return 1
   }
-  stat_record=$(_fwdports_stat_identity "$path") || {
+  stat_record=$(_fwdports_stat_memo_identity "$path") || {
     printf 'fwdports: cannot identify OpenSSH executable: %s\n' "$path" >&2
     return 1
   }
-  read -r owner mode device inode size mtime <<<"$stat_record"
+  read -r owner mode device inode size mtime _ctime <<<"$stat_record"
   if [[ $owner != 0 && $owner != "$_FWDPORTS_EUID" ]]; then
     printf 'fwdports: OpenSSH executable has an untrusted owner: %s\n' \
       "$path" >&2
@@ -1443,26 +1579,31 @@ fwdports_ssh_resolve() {
     return 1
   fi
 
-  version_text=$(LC_ALL=C "$path" -V 2>&1) || {
-    printf 'fwdports: cannot query OpenSSH version: %s\n' "$path" >&2
-    return 1
-  }
-  if [[ $version_text =~ (OpenSSH_([0-9]+)\.([0-9]+)[^[:space:],]*) ]]; then
-    version=${BASH_REMATCH[1]}
-    major=${BASH_REMATCH[2]}
-    minor=${BASH_REMATCH[3]}
-  else
-    printf 'fwdports: unrecognized OpenSSH version output: %s\n' "$path" >&2
-    return 1
-  fi
-  if ((major < 7 || (major == 7 && minor < 6))); then
-    printf 'fwdports: OpenSSH 7.6 or newer is required: %s\n' "$version" >&2
-    return 1
+  # The memoized value is a version that already met the minimum below.
+  memo_key=ssh-version$'\t'$path$'\t'$stat_record
+  if ! _fwdports_probe_memo_lookup version "$memo_key"; then
+    version_text=$(LC_ALL=C "$path" -V 2>&1) || {
+      printf 'fwdports: cannot query OpenSSH version: %s\n' "$path" >&2
+      return 1
+    }
+    if [[ $version_text =~ (OpenSSH_([0-9]+)\.([0-9]+)[^[:space:],]*) ]]; then
+      version=${BASH_REMATCH[1]}
+      major=${BASH_REMATCH[2]}
+      minor=${BASH_REMATCH[3]}
+    else
+      printf 'fwdports: unrecognized OpenSSH version output: %s\n' "$path" >&2
+      return 1
+    fi
+    if ((major < 7 || (major == 7 && minor < 6))); then
+      printf 'fwdports: OpenSSH 7.6 or newer is required: %s\n' "$version" >&2
+      return 1
+    fi
+    _fwdports_probe_memo_store "$memo_key" "$version"
   fi
 
   old_umask=$(umask)
   umask 077
-  tmp=$(mktemp "${output}.tmp.XXXXXXXX") || {
+  tmp=$(_fwdports_private_tempfile "${output}.tmp.XXXXXXXX") || {
     umask "$old_umask"
     printf 'fwdports: cannot stage OpenSSH identity: %s\n' "$output" >&2
     return 1
@@ -1477,10 +1618,6 @@ fwdports_ssh_resolve() {
     rm -f -- "$tmp"
     return 1
   fi
-  chmod 0600 "$tmp" || {
-    rm -f -- "$tmp"
-    return 1
-  }
   if ! mv -f -- "$tmp" "$output"; then
     rm -f -- "$tmp"
     return 1
@@ -1496,7 +1633,7 @@ _fwdports_write_private_lines() {
     return 1
   old_umask=$(umask)
   umask 077
-  tmp=$(mktemp "$output_dir/.${output##*/}.XXXXXXXX") || {
+  tmp=$(_fwdports_private_tempfile "$output_dir/.${output##*/}.XXXXXXXX") || {
     umask "$old_umask"
     return 1
   }
@@ -1512,7 +1649,7 @@ _fwdports_write_private_lines() {
       return 1
     }
   fi
-  if ! chmod 0600 "$tmp" || ! mv -f -- "$tmp" "$output"; then
+  if ! mv -f -- "$tmp" "$output"; then
     rm -f -- "$tmp"
     return 1
   fi
@@ -1529,7 +1666,8 @@ _fwdports_ettun_platform_is_darwin() {
 _fwdports_ettun_session_enumerator_source() {
   local module_dir
 
-  module_dir=$(cd -P -- "$(dirname "${BASH_SOURCE[0]}")" && pwd -P) ||
+  module_dir=$(cd -P -- "$(_fwdports_dirname "${BASH_SOURCE[0]}")" &&
+    pwd -P) ||
     return 1
   printf '%s\n' "$module_dir/session-enumerator.py"
 }
@@ -1565,15 +1703,14 @@ _fwdports_ettun_session_python_file_record() {
   printf '%s\t%s\n' "$owner:$mode:$device:$inode:$size:$mtime" "$digest"
 }
 
-_fwdports_ettun_session_python_resolve() {
-  local launcher launcher_record reported current_record path path_record
-  local identity digest extra
+# Assign the session interpreter's launcher path to the variable named VAR.
+_fwdports_ettun_session_python_launcher() {
+  local _launcher_var=$1 _launcher
 
-  if launcher=$(_fwdports_canonical_executable python3 2>/dev/null); then
+  if _fwdports_canonical_executable_memo _launcher python3 2>/dev/null; then
     :
-  elif launcher=$(
-    _fwdports_canonical_executable /usr/bin/python3 2>/dev/null
-  ); then
+  elif _fwdports_canonical_executable_memo _launcher /usr/bin/python3 \
+    2>/dev/null; then
     # A runner-managed Python can precede the system binary while living below
     # writable ancestry that is unsuitable for lifecycle authority. The
     # protected system interpreter remains a safe deterministic fallback.
@@ -1583,6 +1720,17 @@ _fwdports_ettun_session_python_resolve() {
       'fwdports: ettun local dependency is not available on macOS: python3' \
       >&2
     return 1
+  fi
+  printf -v "$_launcher_var" '%s' "$_launcher"
+}
+
+# Print the resolved backend record for LAUNCHER (default: discover one).
+_fwdports_ettun_session_python_resolve() {
+  local launcher=${1:-} launcher_record reported current_record path
+  local path_record identity digest extra
+
+  if [[ -z $launcher ]]; then
+    _fwdports_ettun_session_python_launcher launcher || return 1
   fi
   launcher_record=$(
     _fwdports_ettun_session_python_file_record "$launcher"
@@ -1616,6 +1764,59 @@ _fwdports_ettun_session_python_resolve() {
   printf '%s\t%s\t%s\n' "$path" "$identity" "$digest"
 }
 
+# Assign the backend record to the variable named VAR. Within a memoized
+# command, a launcher and backend whose identities are unchanged reuse the
+# record resolved earlier, which otherwise costs three hashes and a Python
+# start per call. Every ownership scan still re-hashes both later.
+_fwdports_ettun_session_python_record() {
+  local _python_var=$1 launcher launcher_stat backend backend_stat cached
+  local record memo_key cached_backend cached_stat backend_identity
+  local owner mode device inode size mtime _ctime
+
+  _fwdports_ettun_session_python_launcher launcher || return 1
+  if [[ $_FWDPORTS_PROBE_MEMO != 1 ]]; then
+    record=$(_fwdports_ettun_session_python_resolve "$launcher") || return 1
+    printf -v "$_python_var" '%s' "$record"
+    return 0
+  fi
+  launcher_stat=$(_fwdports_stat_memo_identity "$launcher") || {
+    printf 'fwdports: cannot identify ettun macOS session interpreter\n' >&2
+    return 1
+  }
+  memo_key=python-resolve$'\t'$launcher$'\t'$launcher_stat
+  if _fwdports_probe_memo_lookup cached "$memo_key"; then
+    cached_backend=${cached%%$'\n'*}
+    cached=${cached#*$'\n'}
+    cached_stat=${cached%%$'\n'*}
+    record=${cached#*$'\n'}
+    if [[ $cached_backend == "$launcher" ]]; then
+      backend_stat=$launcher_stat
+    else
+      backend_stat=$(_fwdports_stat_memo_identity "$cached_backend") ||
+        backend_stat=
+    fi
+    if [[ -n $backend_stat && $backend_stat == "$cached_stat" ]]; then
+      printf -v "$_python_var" '%s' "$record"
+      return 0
+    fi
+  fi
+
+  record=$(_fwdports_ettun_session_python_resolve "$launcher") || return 1
+  backend=${record%%$'\t'*}
+  backend_identity=${record#*$'\t'}
+  backend_identity=${backend_identity%%$'\t'*}
+  # Bind the memo entry to a fresh observation that matches the identity the
+  # resolution hashed, so a concurrent replacement is never memoized.
+  if backend_stat=$(_fwdports_stat_memo_identity "$backend"); then
+    read -r owner mode device inode size mtime _ctime <<<"$backend_stat"
+    if [[ $owner:$mode:$device:$inode:$size:$mtime == "$backend_identity" ]]; then
+      _fwdports_probe_memo_store "$memo_key" \
+        "$backend"$'\n'"$backend_stat"$'\n'"$record"
+    fi
+  fi
+  printf -v "$_python_var" '%s' "$record"
+}
+
 _fwdports_ettun_session_python_run() {
   local python_path=$1
   shift
@@ -1645,6 +1846,7 @@ _fwdports_ettun_session_python_probe() {
 
 fwdports_ettun_validate_local_dependencies() {
   local dependency python_record python_path identity digest extra enumerator
+  local memo_key='' enumerator_stat
 
   # These are the non-core commands the public ettun launcher and fwdports'
   # ettun lifecycle boundary need locally. Remote-side relay prerequisites
@@ -1658,7 +1860,7 @@ fwdports_ettun_validate_local_dependencies() {
   done
   _fwdports_ettun_platform_is_darwin || return 0
 
-  python_record=$(_fwdports_ettun_session_python_resolve) || return 1
+  _fwdports_ettun_session_python_record python_record || return 1
   IFS=$'\t' read -r python_path identity digest extra <<<"$python_record"
   [[ -z $extra && -n $python_path && -n $identity &&
     $digest =~ ^[0-9a-f]{64}$ ]] || return 1
@@ -1667,6 +1869,13 @@ fwdports_ettun_validate_local_dependencies() {
     printf 'fwdports: ettun macOS session enumerator is unavailable\n' >&2
     return 1
   }
+  # The probe result depends only on the interpreter and helper bytes.
+  if [[ $_FWDPORTS_PROBE_MEMO == 1 ]] &&
+    enumerator_stat=$(_fwdports_stat_memo_identity "$enumerator"); then
+    memo_key=python-probe$'\t'$python_record$'\t'$enumerator
+    memo_key=$memo_key$'\t'$enumerator_stat
+    ! _fwdports_probe_memo_has "$memo_key" || return 0
+  fi
   _fwdports_ettun_session_python_probe "$python_path" "$enumerator" \
     >/dev/null 2>&1 || {
     printf '%s\n' \
@@ -1674,22 +1883,23 @@ fwdports_ettun_validate_local_dependencies() {
       >&2
     return 1
   }
+  [[ -z $memo_key ]] || _fwdports_probe_memo_store "$memo_key" verified
 }
 
 fwdports_ettun_resolve() {
   local requested=$1 output=$2 path stat_record owner mode device inode size
-  local mtime help_text digest old_umask tmp
+  local mtime _ctime help_text digest old_umask tmp memo_key
 
-  path=$(_fwdports_canonical_executable "$requested") || {
+  _fwdports_canonical_executable_memo path "$requested" || {
     printf 'fwdports: ettun executable is not available: %s\n' \
       "$requested" >&2
     return 1
   }
-  stat_record=$(_fwdports_stat_identity "$path") || {
+  stat_record=$(_fwdports_stat_memo_identity "$path") || {
     printf 'fwdports: cannot identify ettun executable\n' >&2
     return 1
   }
-  read -r owner mode device inode size mtime <<<"$stat_record"
+  read -r owner mode device inode size mtime _ctime <<<"$stat_record"
   if [[ $owner != 0 && $owner != "$_FWDPORTS_EUID" ]]; then
     printf 'fwdports: ettun executable has an untrusted owner\n' >&2
     return 1
@@ -1699,35 +1909,39 @@ fwdports_ettun_resolve() {
     return 1
   fi
 
-  help_text=$(LC_ALL=C "$path" --help 2>&1) || {
-    printf 'fwdports: cannot query ettun command contract\n' >&2
-    return 1
-  }
-  [[ $help_text == *'Usage: ettun VIA LOCAL_PORT TARGET TARGET_PORT'* ]] || {
-    printf 'fwdports: executable does not provide the expected ettun contract\n' \
-      >&2
-    return 1
-  }
-  [[ $help_text == *'Provider contract: remote-port-slot-v1'* ]] || {
-    printf '%s\n' \
-      'fwdports: executable does not support the remote-port-slot-v1 contract' \
-      >&2
-    return 1
-  }
-  [[ $help_text == *'ettun VIA [--jump-host JUMP_HOST]'* ]] || {
-    printf '%s\n' \
-      'fwdports: executable does not support the jump-host contract' >&2
-    return 1
-  }
+  memo_key=ettun-contract$'\t'$path$'\t'$stat_record
+  if ! _fwdports_probe_memo_has "$memo_key"; then
+    help_text=$(LC_ALL=C "$path" --help 2>&1) || {
+      printf 'fwdports: cannot query ettun command contract\n' >&2
+      return 1
+    }
+    [[ $help_text == *'Usage: ettun VIA LOCAL_PORT TARGET TARGET_PORT'* ]] || {
+      printf 'fwdports: executable does not provide the expected ettun contract\n' \
+        >&2
+      return 1
+    }
+    [[ $help_text == *'Provider contract: remote-port-slot-v1'* ]] || {
+      printf '%s\n' \
+        'fwdports: executable does not support the remote-port-slot-v1 contract' \
+        >&2
+      return 1
+    }
+    [[ $help_text == *'ettun VIA [--jump-host JUMP_HOST]'* ]] || {
+      printf '%s\n' \
+        'fwdports: executable does not support the jump-host contract' >&2
+      return 1
+    }
+    _fwdports_probe_memo_store "$memo_key" verified
+  fi
   fwdports_ettun_validate_local_dependencies || return 1
-  digest=$(_fwdports_sha256_file "$path") || {
+  _fwdports_sha256_file_memo digest "$path" "$stat_record" || {
     printf 'fwdports: cannot hash ettun executable\n' >&2
     return 1
   }
 
   old_umask=$(umask)
   umask 077
-  tmp=$(mktemp "${output}.tmp.XXXXXXXX") || {
+  tmp=$(_fwdports_private_tempfile "${output}.tmp.XXXXXXXX") || {
     umask "$old_umask"
     return 1
   }
@@ -1737,7 +1951,7 @@ fwdports_ettun_resolve() {
     printf 'identity\t%s:%s:%s:%s:%s\n' \
       "$device" "$inode" "$mode" "$size" "$mtime"
     printf 'digest\t%s\n' "$digest"
-  } >"$tmp" || ! chmod 0600 "$tmp" || ! mv -f -- "$tmp" "$output"; then
+  } >"$tmp" || ! mv -f -- "$tmp" "$output"; then
     rm -f -- "$tmp"
     return 1
   fi
@@ -1805,6 +2019,24 @@ _fwdports_ettun_transport_query_capabilities() {
   fi
 }
 
+# Rewrite a capability record from TEXT, the newline-joined tokens a memoized
+# query already validated. An empty TEXT is the legacy empty record.
+_fwdports_ettun_write_capability_record() {
+  local output_path=$1 text=$2 line
+  local -a capabilities=()
+
+  if [[ -n $text ]]; then
+    while IFS= read -r line || [[ -n $line ]]; do
+      capabilities+=("$line")
+    done <<<"$text"
+  fi
+  if [[ -z ${capabilities[0]+set} ]]; then
+    _fwdports_write_private_lines "$output_path"
+  else
+    _fwdports_write_private_lines "$output_path" "${capabilities[@]}"
+  fi
+}
+
 _fwdports_ettun_capability_file_has() {
   local capability_file=$1 requested=$2 line
 
@@ -1835,38 +2067,58 @@ _fwdports_ettun_argv_requires_connect_v2() {
 fwdports_ettun_transport_resolve() {
   local requested=$1 output=$2 required_capability=${3:-}
   local capabilities_output=${4:-} capability_record path stat_record
-  local owner mode device inode size mtime digest old_umask tmp
+  local owner mode device inode size mtime _ctime digest old_umask tmp
+  local memo_key capabilities=''
 
   [[ -z $required_capability ||
     $required_capability =~ ^[a-z][a-z0-9-]{0,63}$ ]] || return 1
   [[ -z $capabilities_output || $capabilities_output != "$output" ]] ||
     return 1
-  rm -f -- "$output" || return 1
-  [[ -z $capabilities_output ]] ||
+  [[ ! -e $output && ! -L $output ]] || rm -f -- "$output" || return 1
+  [[ -z $capabilities_output ||
+    (! -e $capabilities_output && ! -L $capabilities_output) ]] ||
     rm -f -- "$capabilities_output" || return 1
 
-  path=$(_fwdports_canonical_executable "$requested") || {
+  _fwdports_canonical_executable_memo path "$requested" || {
     printf 'fwdports: ettun transport adapter is not available: %s\n' \
       "$requested" >&2
     return 1
   }
-  stat_record=$(_fwdports_stat_identity "$path") || {
+  stat_record=$(_fwdports_stat_memo_identity "$path") || {
     printf 'fwdports: cannot identify ettun transport adapter\n' >&2
     return 1
   }
-  read -r owner mode device inode size mtime <<<"$stat_record"
+  read -r owner mode device inode size mtime _ctime <<<"$stat_record"
   if [[ $owner != 0 && $owner != "$_FWDPORTS_EUID" ]] ||
     (((8#$mode & 022) != 0)); then
     printf 'fwdports: ettun transport adapter has untrusted metadata\n' >&2
     return 1
   fi
-  _fwdports_ettun_transport_validate "$path" || return 1
   capability_record=${capabilities_output:-${output}.capabilities}
-  _fwdports_ettun_transport_query_capabilities "$path" \
-    "$capability_record" || {
-    rm -f -- "$output" "$capability_record"
-    return 1
-  }
+  # A memo entry means dependency validation passed and holds the validated
+  # capability tokens for this source identity.
+  memo_key=transport-source$'\t'$path$'\t'$stat_record
+  if _fwdports_probe_memo_lookup capabilities "$memo_key"; then
+    _fwdports_ettun_write_capability_record "$capability_record" \
+      "$capabilities" || {
+      rm -f -- "$output" "$capability_record"
+      return 1
+    }
+  else
+    _fwdports_ettun_transport_validate "$path" || return 1
+    _fwdports_ettun_transport_query_capabilities "$path" \
+      "$capability_record" || {
+      rm -f -- "$output" "$capability_record"
+      return 1
+    }
+    if [[ $_FWDPORTS_PROBE_MEMO == 1 ]]; then
+      capabilities=$(<"$capability_record") || {
+        rm -f -- "$output" "$capability_record"
+        return 1
+      }
+      _fwdports_probe_memo_store "$memo_key" "$capabilities"
+    fi
+  fi
   if [[ -n $required_capability ]] &&
     ! _fwdports_ettun_capability_file_has "$capability_record" \
       "$required_capability"; then
@@ -1875,7 +2127,7 @@ fwdports_ettun_transport_resolve() {
     rm -f -- "$output" "$capability_record"
     return 1
   fi
-  digest=$(_fwdports_sha256_file "$path") || {
+  _fwdports_sha256_file_memo digest "$path" "$stat_record" || {
     printf 'fwdports: cannot hash ettun transport adapter\n' >&2
     rm -f -- "$capability_record"
     return 1
@@ -1883,7 +2135,7 @@ fwdports_ettun_transport_resolve() {
 
   old_umask=$(umask)
   umask 077
-  tmp=$(mktemp "${output}.tmp.XXXXXXXX") || {
+  tmp=$(_fwdports_private_tempfile "${output}.tmp.XXXXXXXX") || {
     umask "$old_umask"
     rm -f -- "$capability_record"
     return 1
@@ -1894,7 +2146,7 @@ fwdports_ettun_transport_resolve() {
     printf 'identity\t%s:%s:%s:%s:%s\n' \
       "$device" "$inode" "$mode" "$size" "$mtime"
     printf 'digest\t%s\n' "$digest"
-  } >"$tmp" || ! chmod 0600 "$tmp" || ! mv -f -- "$tmp" "$output"; then
+  } >"$tmp" || ! mv -f -- "$tmp" "$output"; then
     rm -f -- "$tmp"
     rm -f -- "$capability_record"
     return 1
@@ -1906,7 +2158,7 @@ fwdports_ettun_snapshot_executable() {
   local source_record=$1 destination=$2 description=$3 line key value extra
   local path='' expected_identity='' expected_digest='' line_number=0
   local stat_record owner mode device inode size mtime identity digest
-  local destination_parent old_umask tmp snapshot_digest
+  local destination_parent old_umask tmp snapshot_digest parent_record _rest
 
   [[ -f $source_record && ! -L $source_record ]] || {
     printf 'fwdports: %s source record is unavailable\n' "$description" >&2
@@ -1930,7 +2182,19 @@ fwdports_ettun_snapshot_executable() {
     return 1
   }
 
-  stat_record=$(_fwdports_stat_identity "$path") || return 1
+  # The documented before/after identity and digest checks always read the
+  # source afresh; the probe memo never answers them. One stat observes both
+  # the source and the destination directory, whose own checks still run
+  # below in their original order.
+  destination_parent=${destination%/*}
+  parent_record=
+  if stat_record=$(_fwdports_stat_format '%u %a %d %i %s %Y' \
+    '%u %Lp %d %i %z %m' "$path" "$destination_parent"); then
+    parent_record=${stat_record#*$'\n'}
+    stat_record=${stat_record%%$'\n'*}
+  else
+    stat_record=$(_fwdports_stat_identity "$path") || return 1
+  fi
   read -r owner mode device inode size mtime <<<"$stat_record"
   identity=$device:$inode:$mode:$size:$mtime
   if [[ $owner != 0 && $owner != "$_FWDPORTS_EUID" ]] ||
@@ -1944,15 +2208,17 @@ fwdports_ettun_snapshot_executable() {
     return 1
   }
 
-  destination_parent=${destination%/*}
   [[ $destination_parent != "$destination" && -d $destination_parent &&
     ! -L $destination_parent && ! -e $destination && ! -L $destination ]] || {
     printf 'fwdports: %s snapshot destination is unavailable\n' \
       "$description" >&2
     return 1
   }
-  stat_record=$(_fwdports_stat_identity "$destination_parent") || return 1
-  read -r owner mode device inode size mtime <<<"$stat_record"
+  if [[ -z $parent_record ]]; then
+    parent_record=$(_fwdports_stat_identity "$destination_parent") ||
+      return 1
+  fi
+  read -r owner mode _rest <<<"$parent_record"
   if [[ $owner != 0 && $owner != "$_FWDPORTS_EUID" ]] ||
     (((8#$mode & 022) != 0)); then
     printf 'fwdports: %s snapshot parent is untrusted\n' \
@@ -1961,7 +2227,7 @@ fwdports_ettun_snapshot_executable() {
   fi
   old_umask=$(umask)
   umask 077
-  tmp=$(mktemp "$destination_parent/.ettun-snapshot.XXXXXXXX") || {
+  tmp=$(_fwdports_private_tempfile "$destination_parent/.ettun-snapshot.XXXXXXXX") || {
     umask "$old_umask"
     return 1
   }
@@ -2003,19 +2269,19 @@ fwdports_ettun_snapshot_executable() {
 
 fwdports_et_resolve() {
   local requested=$1 output=$2 path stat_record owner mode device inode size
-  local mtime version_text version major minor patch help_text capability digest
-  local old_umask tmp
+  local mtime _ctime version_text version='' major minor patch help_text
+  local capability digest old_umask tmp memo_key
 
-  path=$(_fwdports_canonical_executable "$requested") || {
+  _fwdports_canonical_executable_memo path "$requested" || {
     printf 'fwdports: Eternal Terminal executable is not available: %s\n' \
       "$requested" >&2
     return 1
   }
-  stat_record=$(_fwdports_stat_identity "$path") || {
+  stat_record=$(_fwdports_stat_memo_identity "$path") || {
     printf 'fwdports: cannot identify Eternal Terminal executable\n' >&2
     return 1
   }
-  read -r owner mode device inode size mtime <<<"$stat_record"
+  read -r owner mode device inode size mtime _ctime <<<"$stat_record"
   if [[ $owner != 0 && $owner != "$_FWDPORTS_EUID" ]]; then
     printf 'fwdports: Eternal Terminal executable has an untrusted owner\n' >&2
     return 1
@@ -2026,49 +2292,56 @@ fwdports_et_resolve() {
     return 1
   fi
 
-  version_text=$(LC_ALL=C "$path" --version 2>&1) || {
-    printf 'fwdports: cannot query Eternal Terminal version\n' >&2
-    return 1
-  }
-  if [[ $version_text =~ ^et[[:space:]]+version[[:space:]]+(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)([+]([0-9A-Za-z-]+([.][0-9A-Za-z-]+)*))?$ ]]; then
-    major=${BASH_REMATCH[1]}
-    minor=${BASH_REMATCH[2]}
-    patch=${BASH_REMATCH[3]}
-    version=$major.$minor.$patch${BASH_REMATCH[4]:-}
-  else
-    printf 'fwdports: unrecognized Eternal Terminal version output\n' >&2
-    return 1
-  fi
-  # ET 7.0.0 established the command surface and PATH-based SSH bootstrap
-  # contract used below. Treat stable newer releases as backward compatible,
-  # while retaining the capability, executable identity, and digest gates.
-  case "$major" in
-    0 | 1 | 2 | 3 | 4 | 5 | 6)
-      printf 'fwdports: ET 7.0.0 or newer is required (found %s)\n' \
-        "$version" >&2
-      return 1
-      ;;
-  esac
-  help_text=$(LC_ALL=C "$path" --help 2>&1) || {
-    printf 'fwdports: cannot query Eternal Terminal capabilities\n' >&2
-    return 1
-  }
-  for capability in --port --tunnel --reversetunnel --jumphost --logdir \
-    --logtostdout --no-terminal --telemetry; do
-    [[ $help_text == *"$capability"* ]] || {
-      printf 'fwdports: Eternal Terminal lacks required option %s\n' \
-        "$capability" >&2
+  # The memoized value is the accepted version; its presence means both the
+  # version policy and the required-option checks passed for this identity.
+  memo_key=et-contract$'\t'$path$'\t'$stat_record
+  if ! _fwdports_probe_memo_lookup version "$memo_key"; then
+    version_text=$(LC_ALL=C "$path" --version 2>&1) || {
+      printf 'fwdports: cannot query Eternal Terminal version\n' >&2
       return 1
     }
-  done
-  digest=$(_fwdports_sha256_file "$path") || {
+    if [[ $version_text =~ ^et[[:space:]]+version[[:space:]]+(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)([+]([0-9A-Za-z-]+([.][0-9A-Za-z-]+)*))?$ ]]; then
+      major=${BASH_REMATCH[1]}
+      minor=${BASH_REMATCH[2]}
+      patch=${BASH_REMATCH[3]}
+      version=$major.$minor.$patch${BASH_REMATCH[4]:-}
+    else
+      printf 'fwdports: unrecognized Eternal Terminal version output\n' >&2
+      return 1
+    fi
+    # ET 7.0.0 established the command surface and PATH-based SSH bootstrap
+    # contract used below. Treat stable newer releases as backward
+    # compatible, while retaining the capability, executable identity, and
+    # digest gates.
+    case "$major" in
+      0 | 1 | 2 | 3 | 4 | 5 | 6)
+        printf 'fwdports: ET 7.0.0 or newer is required (found %s)\n' \
+          "$version" >&2
+        return 1
+        ;;
+    esac
+    help_text=$(LC_ALL=C "$path" --help 2>&1) || {
+      printf 'fwdports: cannot query Eternal Terminal capabilities\n' >&2
+      return 1
+    }
+    for capability in --port --tunnel --reversetunnel --jumphost --logdir \
+      --logtostdout --no-terminal --telemetry; do
+      [[ $help_text == *"$capability"* ]] || {
+        printf 'fwdports: Eternal Terminal lacks required option %s\n' \
+          "$capability" >&2
+        return 1
+      }
+    done
+    _fwdports_probe_memo_store "$memo_key" "$version"
+  fi
+  _fwdports_sha256_file_memo digest "$path" "$stat_record" || {
     printf 'fwdports: cannot hash Eternal Terminal executable\n' >&2
     return 1
   }
 
   old_umask=$(umask)
   umask 077
-  tmp=$(mktemp "${output}.tmp.XXXXXXXX") || {
+  tmp=$(_fwdports_private_tempfile "${output}.tmp.XXXXXXXX") || {
     umask "$old_umask"
     return 1
   }
@@ -2079,7 +2352,7 @@ fwdports_et_resolve() {
       "$device" "$inode" "$mode" "$size" "$mtime"
     printf 'digest\t%s\n' "$digest"
     printf 'version\t%s\n' "$version"
-  } >"$tmp" || ! chmod 0600 "$tmp" || ! mv -f -- "$tmp" "$output"; then
+  } >"$tmp" || ! mv -f -- "$tmp" "$output"; then
     rm -f -- "$tmp"
     return 1
   fi
@@ -2230,19 +2503,18 @@ fwdports_et_build_argv() {
 
   old_umask=$(umask)
   umask 077
-  argv_tmp=$(mktemp "${argv_output}.tmp.XXXXXXXX") || {
+  argv_tmp=$(_fwdports_private_tempfile "${argv_output}.tmp.XXXXXXXX") || {
     umask "$old_umask"
     return 1
   }
-  target_tmp=$(mktemp "${target_output}.tmp.XXXXXXXX") || {
+  target_tmp=$(_fwdports_private_tempfile "${target_output}.tmp.XXXXXXXX") || {
     umask "$old_umask"
     rm -f -- "$argv_tmp"
     return 1
   }
   umask "$old_umask"
   if ! printf '%s\n' "${argv[@]}" >"$argv_tmp" ||
-    ! printf '%s\n' "$target" >"$target_tmp" ||
-    ! chmod 0600 "$argv_tmp" "$target_tmp"; then
+    ! printf '%s\n' "$target" >"$target_tmp"; then
     rm -f -- "$argv_tmp" "$target_tmp"
     return 1
   fi
@@ -2291,7 +2563,8 @@ fwdports_et_prepare_runtime() {
   local runtime=$1 module_dir et_template shim_template et_tmp shim_tmp
   local bin_dir=$runtime/et-bin temp_dir=$runtime/et-tmp old_umask
 
-  module_dir=$(cd -P -- "$(dirname "${BASH_SOURCE[0]}")" && pwd -P) ||
+  module_dir=$(cd -P -- "$(_fwdports_dirname "${BASH_SOURCE[0]}")" &&
+    pwd -P) ||
     return 1
   et_template=$module_dir/et-gate.sh
   shim_template=$module_dir/et-ssh-wrapper.sh
@@ -2308,11 +2581,11 @@ fwdports_et_prepare_runtime() {
     umask "$old_umask"
     return 1
   fi
-  et_tmp=$(mktemp "$runtime/.et-gate.XXXXXXXX") || {
+  et_tmp=$(_fwdports_private_tempfile "$runtime/.et-gate.XXXXXXXX") || {
     umask "$old_umask"
     return 1
   }
-  shim_tmp=$(mktemp "$bin_dir/.ssh.XXXXXXXX") || {
+  shim_tmp=$(_fwdports_private_tempfile "$bin_dir/.ssh.XXXXXXXX") || {
     umask "$old_umask"
     rm -f -- "$et_tmp"
     return 1
@@ -2338,10 +2611,11 @@ _fwdports_ettun_prepare_session_enumerator() {
   local extra current_record helper_record helper_owner helper_mode
   local helper_device helper_inode helper_size helper_mtime helper_extra
   local helper_identity helper_digest old_umask helper_tmp python_tmp
+  local memo_key
 
   _fwdports_ettun_platform_is_darwin || return 0
   source=$(_fwdports_ettun_session_enumerator_source) || return 1
-  python_record=$(_fwdports_ettun_session_python_resolve) || return 1
+  _fwdports_ettun_session_python_record python_record || return 1
   IFS=$'\t' read -r python_path identity python_digest extra \
     <<<"$python_record"
   [[ -z $extra && -n $python_path && -n $identity &&
@@ -2353,29 +2627,42 @@ _fwdports_ettun_prepare_session_enumerator() {
 
   old_umask=$(umask)
   umask 077
-  helper_tmp=$(mktemp "$runtime/.session-enumerator.XXXXXXXX") || {
+  helper_tmp=$(_fwdports_private_tempfile "$runtime/.session-enumerator.XXXXXXXX") || {
     umask "$old_umask"
     return 1
   }
-  python_tmp=$(mktemp "$runtime/.session-python.XXXXXXXX") || {
+  python_tmp=$(_fwdports_private_tempfile "$runtime/.session-python.XXXXXXXX") || {
     umask "$old_umask"
     rm -f -- "$helper_tmp"
     return 1
   }
   umask "$old_umask"
-  if ! cp -- "$source" "$helper_tmp" || ! chmod 0600 "$helper_tmp" ||
-    ! _fwdports_ettun_session_python_probe \
-      "$python_path" "$helper_tmp" </dev/null >/dev/null 2>&1; then
+  if ! cp -- "$source" "$helper_tmp" || ! chmod 0600 "$helper_tmp"; then
     printf '%s\n' \
       'fwdports: ettun macOS session enumerator probe failed (Python 3.9 or newer required)' \
       >&2
     rm -f -- "$helper_tmp" "$python_tmp"
     return 1
   fi
+  # Hash the private copy before probing it: nothing else writes it, and the
+  # probe runs with -B, so the digest names exactly the bytes probed. A
+  # matching earlier probe of the same interpreter and bytes answers it.
   helper_digest=$(_fwdports_sha256_file "$helper_tmp") || {
     rm -f -- "$helper_tmp" "$python_tmp"
     return 1
   }
+  memo_key=python-probe-copy$'\t'$python_record$'\t'$helper_digest
+  if ! _fwdports_probe_memo_has "$memo_key"; then
+    if ! _fwdports_ettun_session_python_probe \
+      "$python_path" "$helper_tmp" </dev/null >/dev/null 2>&1; then
+      printf '%s\n' \
+        'fwdports: ettun macOS session enumerator probe failed (Python 3.9 or newer required)' \
+        >&2
+      rm -f -- "$helper_tmp" "$python_tmp"
+      return 1
+    fi
+    _fwdports_probe_memo_store "$memo_key" verified
+  fi
   helper_record=$(_fwdports_stat_identity "$helper_tmp") || {
     rm -f -- "$helper_tmp" "$python_tmp"
     return 1
@@ -2391,7 +2678,7 @@ _fwdports_ettun_prepare_session_enumerator() {
   }
   helper_identity=$helper_owner:$helper_mode:$helper_device:$helper_inode
   helper_identity=$helper_identity:$helper_size:$helper_mtime
-  current_record=$(_fwdports_ettun_session_python_resolve) || {
+  _fwdports_ettun_session_python_record current_record || {
     rm -f -- "$helper_tmp" "$python_tmp"
     return 1
   }
@@ -2406,8 +2693,7 @@ _fwdports_ettun_prepare_session_enumerator() {
     $'identity\t'"$identity" \
     $'digest\t'"$python_digest" \
     $'helper-identity\t'"$helper_identity" \
-    $'helper-digest\t'"$helper_digest" >"$python_tmp" ||
-    ! chmod 0600 "$python_tmp"; then
+    $'helper-digest\t'"$helper_digest" >"$python_tmp"; then
     rm -f -- "$helper_tmp" "$python_tmp"
     return 1
   fi
@@ -2425,7 +2711,8 @@ fwdports_ettun_prepare_runtime() {
   local temp_dir=$runtime/ettun-tmp et_bin_dir=$runtime/et-bin
   local et_temp_dir=$runtime/et-tmp old_umask
 
-  module_dir=$(cd -P -- "$(dirname "${BASH_SOURCE[0]}")" && pwd -P) ||
+  module_dir=$(cd -P -- "$(_fwdports_dirname "${BASH_SOURCE[0]}")" &&
+    pwd -P) ||
     return 1
   gate_template=$module_dir/ettun-gate.sh
   et_gate_template=$module_dir/ettun-et-gate.sh
@@ -2456,17 +2743,17 @@ fwdports_ettun_prepare_runtime() {
     umask "$old_umask"
     return 1
   fi
-  gate_tmp=$(mktemp "$runtime/.ettun-gate.XXXXXXXX") || {
+  gate_tmp=$(_fwdports_private_tempfile "$runtime/.ettun-gate.XXXXXXXX") || {
     umask "$old_umask"
     return 1
   }
   if [[ $stock_et -eq 1 ]]; then
-    et_gate_tmp=$(mktemp "$runtime/.ettun-et-gate.XXXXXXXX") || {
+    et_gate_tmp=$(_fwdports_private_tempfile "$runtime/.ettun-et-gate.XXXXXXXX") || {
       umask "$old_umask"
       rm -f -- "$gate_tmp"
       return 1
     }
-    shim_tmp=$(mktemp "$et_bin_dir/.ssh.XXXXXXXX") || {
+    shim_tmp=$(_fwdports_private_tempfile "$et_bin_dir/.ssh.XXXXXXXX") || {
       umask "$old_umask"
       rm -f -- "$gate_tmp" "$et_gate_tmp"
       return 1
@@ -2507,7 +2794,7 @@ _fwdports_builtin_prepare_ssh() {
   fwdports_ssh_build_argv "$manifest" "$leg" "$target_override" \
     "$argv_file" "$target" || return 1
   fwdports_ssh_preflight_local_ports "$argv_file" || return 1
-  ssh_path=$(LC_ALL=C sed -n 's/^path\t//p' "$identity") || return 1
+  ssh_path=$(_fwdports_record_value "$identity" path) || return 1
   [[ -n $ssh_path ]] || return 1
   fwdports_ssh_effective_digest "$ssh_path" "$(<"$target")" "$argv_file" \
     "$digest" || return 1
@@ -2540,7 +2827,7 @@ _fwdports_prepare_et_ssh_gates() {
   # separate because those have different argv and lifecycle contracts.
   ssh_command=$(fwdports_ssh_command) || return 1
   fwdports_ssh_resolve "$ssh_command" "$ssh_source" || return 1
-  ssh_path=$(LC_ALL=C sed -n 's/^path\t//p' "$ssh_source") || return 1
+  ssh_path=$(_fwdports_record_value "$ssh_source" path) || return 1
   [[ -n $ssh_path ]] || return 1
 
   _fwdports_write_private_lines "$ambient_argv" || return 1
@@ -2623,7 +2910,8 @@ _fwdports_ettun_default_et_via() {
   local argv_file=$1 via
 
   [[ -f $argv_file && ! -L $argv_file ]] || return 1
-  via=$(LC_ALL=C sed -n '1p' "$argv_file") || return 1
+  via=
+  { IFS= read -r via || :; } <"$argv_file" || return 1
   _fwdports_et_safe_target "$via" || {
     printf '%s\n' \
       'fwdports: ettun default ET host is unsupported; select a validated transport adapter' \
@@ -2730,7 +3018,8 @@ _fwdports_builtin_prepare_ettun() {
     # The capability and dependency probes happened before the mutable source
     # was hashed. Repeat both against the immutable generation snapshot so a
     # source replacement during preparation cannot change the selected
-    # contract after validation.
+    # contract after validation. Every leg's snapshot answers for itself;
+    # the probe memo never covers these probes.
     _fwdports_ettun_transport_validate \
       "$runtime/ettun-transport-exec" || return 1
     snapshot_capabilities=$runtime/ettun-transport-snapshot-capabilities
@@ -2750,30 +3039,34 @@ _fwdports_builtin_prepare_ettun() {
 
 fwdports_autossh_resolve() {
   local requested=$1 output=$2 path stat_record owner mode _rest
-  local version_text old_umask tmp
+  local version_text='' old_umask tmp memo_key
 
-  path=$(_fwdports_canonical_executable "$requested") || {
+  _fwdports_canonical_executable_memo path "$requested" || {
     printf 'fwdports: autossh is not available\n' >&2
     return 1
   }
-  stat_record=$(_fwdports_stat_identity "$path") || return 1
+  stat_record=$(_fwdports_stat_memo_identity "$path") || return 1
   read -r owner mode _rest <<<"$stat_record"
   if [[ $owner != 0 && $owner != "$_FWDPORTS_EUID" ]] ||
     (((8#$mode & 022) != 0)); then
     printf 'fwdports: autossh executable has untrusted metadata\n' >&2
     return 1
   fi
-  version_text=$(LC_ALL=C "$path" -V 2>&1) || {
-    printf 'fwdports: cannot query autossh version\n' >&2
-    return 1
-  }
-  [[ $version_text == *autossh* ]] || {
-    printf 'fwdports: unrecognized autossh version output\n' >&2
-    return 1
-  }
+  memo_key=autossh-version$'\t'$path$'\t'$stat_record
+  if ! _fwdports_probe_memo_lookup version_text "$memo_key"; then
+    version_text=$(LC_ALL=C "$path" -V 2>&1) || {
+      printf 'fwdports: cannot query autossh version\n' >&2
+      return 1
+    }
+    [[ $version_text == *autossh* ]] || {
+      printf 'fwdports: unrecognized autossh version output\n' >&2
+      return 1
+    }
+    _fwdports_probe_memo_store "$memo_key" "$version_text"
+  fi
   old_umask=$(umask)
   umask 077
-  tmp=$(mktemp "${output}.tmp.XXXXXXXX") || {
+  tmp=$(_fwdports_private_tempfile "${output}.tmp.XXXXXXXX") || {
     umask "$old_umask"
     return 1
   }
@@ -2781,7 +3074,7 @@ fwdports_autossh_resolve() {
   if ! {
     printf 'path\t%s\n' "$path"
     printf 'version\t%s\n' "$version_text"
-  } >"$tmp" || ! chmod 0600 "$tmp" || ! mv -f -- "$tmp" "$output"; then
+  } >"$tmp" || ! mv -f -- "$tmp" "$output"; then
     rm -f -- "$tmp"
     return 1
   fi
@@ -2902,12 +3195,12 @@ fwdports_builtin_prepare() {
 
   old_umask=$(umask)
   umask 077
-  tmp=$(mktemp "$runtime/.driver-kind.XXXXXXXX") || {
+  tmp=$(_fwdports_private_tempfile "$runtime/.driver-kind.XXXXXXXX") || {
     umask "$old_umask"
     return 1
   }
   umask "$old_umask"
-  if ! printf '%s\n' "$driver" >"$tmp" || ! chmod 0600 "$tmp" ||
+  if ! printf '%s\n' "$driver" >"$tmp" ||
     ! mv -f -- "$tmp" "$kind_file"; then
     rm -f -- "$tmp"
     return 1

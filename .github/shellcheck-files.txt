@@ -13,6 +13,7 @@ program	lib/fwdports/et-gate.sh
 program	lib/fwdports/et-ssh-wrapper.sh
 program	lib/fwdports/ettun-et-gate.sh
 program	lib/fwdports/ettun-gate.sh
+program	lib/fwdports/fileio.sh
 program	lib/fwdports/health.sh
 program	lib/fwdports/runtime.sh
 program	lib/fwdports/ssh-gate.sh

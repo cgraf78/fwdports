@@ -33,6 +33,7 @@ LIBRARY_SOURCES=(
   "$ROOT/lib/fwdports/et-ssh-wrapper.sh"
   "$ROOT/lib/fwdports/ettun-et-gate.sh"
   "$ROOT/lib/fwdports/ettun-gate.sh"
+  "$ROOT/lib/fwdports/fileio.sh"
   "$ROOT/lib/fwdports/health.sh"
   "$ROOT/lib/fwdports/runtime.sh"
   "$ROOT/lib/fwdports/session-enumerator.py"

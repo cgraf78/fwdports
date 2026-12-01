@@ -3,6 +3,18 @@
 # module is rooted beneath a validated per-user directory and requires an
 # independently rechecked generation identity before it acts.
 
+# Process-free file helpers; the inventory checks fileio.sh separately.
+# shellcheck disable=SC1091
+case ${BASH_SOURCE[0]} in
+  */*) source "${BASH_SOURCE[0]%/*}/fileio.sh" ;;
+  *)
+    # Every entry point sources modules by path. Never fall back to the
+    # caller's working directory, which could supply its own fileio.sh.
+    printf 'fwdports: cannot locate fileio.sh beside runtime.sh\n' >&2
+    return 1
+    ;;
+esac
+
 # The effective UID for every ownership check, read from the kernel once when
 # the module is sourced. Trust checks run hundreds of times per lifecycle
 # command, and forking `id -u` for each one was a measurable share of start
@@ -29,40 +41,42 @@ _fwdports_runtime_trust_record() {
   fi
 }
 
-# Print one stat record for PATH using GNU_FORMAT (`stat -c`) or BSD_FORMAT
-# (`stat -f`). The platform's native flavor goes first: BSD stat rejects
-# `-c`, so the old GNU-first order spent a fork that always failed on macOS
-# for each of the hundreds of trust checks in one start or stop. The other
-# flavor stays as the fallback (for example, GNU coreutils ahead of the
-# system stat on a macOS PATH). An attempt counts only if it succeeds with
-# exactly one line: GNU reads `-f FORMAT` as --file-system plus a file
-# operand, which can succeed with multi-line file-system output if a file
-# named like the format exists in the working directory.
+# Print one stat record per PATH, in argument order, using GNU_FORMAT
+# (`stat -c`) or BSD_FORMAT (`stat -f`). The platform's native flavor goes
+# first: BSD stat rejects `-c`, so the old GNU-first order spent a fork that
+# always failed on macOS for each of the hundreds of trust checks in one
+# start or stop. The other flavor stays as the fallback (for example, GNU
+# coreutils ahead of the system stat on a macOS PATH). An attempt counts only
+# if it succeeds with exactly one line per path: GNU reads `-f FORMAT` as
+# --file-system plus a file operand, which can succeed with multi-line
+# file-system output if a file named like the format exists in the working
+# directory.
 _fwdports_runtime_stat() {
-  local gnu_format=$1 bsd_format=$2 path=$3 output
+  local gnu_format=$1 bsd_format=$2 output
+  shift 2
 
   case ${OSTYPE:-} in
     darwin* | *bsd*)
-      if output=$(LC_ALL=C stat -f "$bsd_format" "$path" 2>/dev/null) &&
-        [[ $output != *$'\n'* ]]; then
+      if output=$(LC_ALL=C stat -f "$bsd_format" "$@" 2>/dev/null) &&
+        _fwdports_stat_line_count_is "$output" "$#"; then
         :
       else
-        output=$(LC_ALL=C stat -c "$gnu_format" -- "$path" 2>/dev/null) ||
+        output=$(LC_ALL=C stat -c "$gnu_format" -- "$@" 2>/dev/null) ||
           return 1
       fi
       ;;
     *)
       # BSD stat treats `--` as a pathname rather than an option terminator.
-      if output=$(LC_ALL=C stat -c "$gnu_format" -- "$path" 2>/dev/null) &&
-        [[ $output != *$'\n'* ]]; then
+      if output=$(LC_ALL=C stat -c "$gnu_format" -- "$@" 2>/dev/null) &&
+        _fwdports_stat_line_count_is "$output" "$#"; then
         :
       else
-        output=$(LC_ALL=C stat -f "$bsd_format" "$path" 2>/dev/null) ||
+        output=$(LC_ALL=C stat -f "$bsd_format" "$@" 2>/dev/null) ||
           return 1
       fi
       ;;
   esac
-  [[ $output != *$'\n'* ]] || return 1
+  _fwdports_stat_line_count_is "$output" "$#" || return 1
   printf '%s\n' "$output"
 }
 
@@ -72,6 +86,25 @@ _fwdports_runtime_owner_mode() {
 
 _fwdports_runtime_identity() {
   _fwdports_runtime_stat '%u:%a:%d:%i:%s:%Y' '%u:%Lp:%d:%i:%z:%m' "$1"
+}
+
+# Print the _fwdports_runtime_identity record of every PATH, one line each,
+# from a single stat process, after applying _fwdports_runtime_trust_record
+# to each path's owner and mode. Authenticated reads check several nodes per
+# operation, and one process per node dominated start, stop, and status.
+# Fails silently when any path is unreadable or untrusted; callers then rerun
+# their original per-node checks, which name the failing node exactly.
+_fwdports_runtime_trusted_identities() {
+  local output record owner mode _rest
+
+  output=$(_fwdports_runtime_stat '%u:%a:%d:%i:%s:%Y' \
+    '%u:%Lp:%d:%i:%z:%m' "$@") || return 1
+  while IFS= read -r record; do
+    IFS=: read -r owner mode _rest <<<"$record"
+    _fwdports_runtime_trust_record "$owner" "$mode" >/dev/null 2>&1 ||
+      return 1
+  done <<<"$output"
+  printf '%s\n' "$output"
 }
 
 _fwdports_runtime_validate_node() {
@@ -86,7 +119,50 @@ _fwdports_runtime_validate_node() {
   fi
 }
 
+# Validate the anchor and every directory between it and PATH. When every
+# structural check passes, one stat process covers the whole chain; any
+# failure reruns the per-node walk, which reports the first failing node with
+# its original diagnostic and precedence.
 _fwdports_runtime_validate_parents() {
+  local path=$1 anchor=$2 parent relative current component old_ifs
+  local -a components=() nodes=()
+
+  parent=${path%/*}
+  [[ $parent != "$path" ]] || parent=/
+  case "$parent" in
+    "$anchor" | "$anchor"/*)
+      if [[ -d "$anchor" && ! -L "$anchor" ]]; then
+        nodes=("$anchor")
+        current=$anchor
+        if [[ $parent != "$anchor" ]]; then
+          relative=${parent#"$anchor"/}
+          old_ifs=$IFS
+          IFS=/ read -r -a components <<<"$relative"
+          IFS=$old_ifs
+          for component in "${components[@]}"; do
+            if [[ -z $component || $component == . || $component == .. ]]; then
+              nodes=()
+              break
+            fi
+            current=$current/$component
+            if [[ ! -d "$current" || -L "$current" ]]; then
+              nodes=()
+              break
+            fi
+            nodes+=("$current")
+          done
+        fi
+        if [[ -n ${nodes[0]+set} ]] &&
+          _fwdports_runtime_trusted_identities "${nodes[@]}" >/dev/null; then
+          return 0
+        fi
+      fi
+      ;;
+  esac
+  _fwdports_runtime_validate_parents_each "$path" "$anchor"
+}
+
+_fwdports_runtime_validate_parents_each() {
   local path=$1 anchor=$2 parent relative current component old_ifs
   local -a components=()
 
@@ -229,7 +305,7 @@ fwdports_snapshot_trusted_file() {
 
   old_umask=$(umask)
   umask 077
-  tmp=$(mktemp "$destination_parent/.fwdports.snapshot.XXXXXXXX") || {
+  tmp=$(_fwdports_private_tempfile "$destination_parent/.fwdports.snapshot.XXXXXXXX") || {
     umask "$old_umask"
     return 1
   }
@@ -239,6 +315,8 @@ fwdports_snapshot_trusted_file() {
     printf 'fwdports: cannot copy trusted source\n' >&2
     return 1
   fi
+  # Some cp implementations recreate the destination with the source's mode,
+  # so the copy is clamped explicitly rather than trusting the temporary file.
   case "$kind" in
     executable) chmod 0700 "$tmp" ;;
     file) chmod 0600 "$tmp" ;;
@@ -360,7 +438,7 @@ _fwdports_lock_write_owner() {
     printf 'pid\t%s\n' "$$"
     printf 'start\t%s\n' "$start"
     [[ -z $target ]] || printf 'target\t%s\n' "$target"
-  } >"$path" || ! chmod 0600 "$path"; then
+  } >"$path"; then
     return 1
   fi
 }
@@ -609,7 +687,7 @@ fwdports_lock_acquire() {
         stale_nonce=${stale_candidate##*/}
         old_umask=$(umask)
         umask 077
-        reclaim_candidate=$(mktemp "$candidates/reclaim.XXXXXXXX") || {
+        reclaim_candidate=$(_fwdports_private_tempfile "$candidates/reclaim.XXXXXXXX") || {
           umask "$old_umask"
           return 1
         }
@@ -666,7 +744,7 @@ fwdports_lock_acquire() {
 
   old_umask=$(umask)
   umask 077
-  candidate=$(mktemp "$candidates/candidate.XXXXXXXX") || {
+  candidate=$(_fwdports_private_tempfile "$candidates/candidate.XXXXXXXX") || {
     umask "$old_umask"
     if [[ -n $reclaim_candidate ]] &&
       ! _fwdports_lock_unpublish "$root" "$reclaim" \
@@ -850,7 +928,7 @@ fwdports_generation_create() {
 
   old_umask=$(umask)
   umask 077
-  manifest_tmp=$(mktemp "$generation/.manifest.XXXXXXXX") || {
+  manifest_tmp=$(_fwdports_private_tempfile "$generation/.manifest.XXXXXXXX") || {
     umask "$old_umask"
     rmdir "$generation" 2>/dev/null || true
     return 1
@@ -885,8 +963,7 @@ fwdports_generation_create() {
     printf 'fwdports: resolved profile is not canonical\n' >&2
     return 1
   fi
-  if ! chmod 0600 "$manifest_tmp" ||
-    ! mv -f -- "$manifest_tmp" "$generation/manifest"; then
+  if ! mv -f -- "$manifest_tmp" "$generation/manifest"; then
     rm -f -- "$manifest_tmp"
     rmdir "$generation" 2>/dev/null || true
     return 1
@@ -895,7 +972,19 @@ fwdports_generation_create() {
 }
 
 fwdports_generation_manifest_digest() {
-  local generation=$1 manifest nonce bound_generation
+  local record
+
+  record=$(fwdports_generation_manifest_record "$1") || return 1
+  printf '%s\n' "${record%%$'\t'*}"
+}
+
+# Print the manifest digest and the manifest's _fwdports_runtime_identity,
+# TAB-separated. The identity comes from the same stat that authenticated
+# the node before hashing, so callers that bracket an operation with digest
+# and identity checks need no further stat process.
+fwdports_generation_manifest_record() {
+  local generation=$1 manifest nonce bound_generation identities identity
+  local digest
 
   # Keep this assignment separate for Bash 3.2. In a combined `local`
   # declaration, `$generation` may resolve to a dynamically scoped caller
@@ -909,15 +998,23 @@ fwdports_generation_manifest_digest() {
     printf 'fwdports: generation manifest is unavailable\n' >&2
     return 1
   }
-  _fwdports_runtime_validate_node "$generation" generation || return 1
-  _fwdports_runtime_validate_node "$manifest" manifest || return 1
-  bound_generation=$(LC_ALL=C sed -n '2s/^generation\t//p' "$manifest") ||
+  if identities=$(_fwdports_runtime_trusted_identities "$generation" \
+    "$manifest"); then
+    identity=${identities#*$'\n'}
+  else
+    _fwdports_runtime_validate_node "$generation" generation || return 1
+    _fwdports_runtime_validate_node "$manifest" manifest || return 1
+    identity=$(_fwdports_runtime_identity "$manifest") || return 1
+  fi
+  # Line 2 binds the manifest to its directory.
+  bound_generation=$(_fwdports_line_value "$manifest" 2 generation) ||
     return 1
   [[ $bound_generation == "$nonce" ]] || {
     printf 'fwdports: manifest generation binding is invalid\n' >&2
     return 1
   }
-  _fwdports_runtime_sha256_file "$manifest"
+  digest=$(_fwdports_runtime_sha256_file "$manifest") || return 1
+  printf '%s\t%s\n' "$digest" "$identity"
 }
 
 fwdports_control_write() {
@@ -958,10 +1055,10 @@ fwdports_control_write() {
     return 1
   }
 
-  digest_before=$(fwdports_generation_manifest_digest "$generation") ||
+  digest_before=$(fwdports_generation_manifest_record "$generation") ||
     return 1
-  identity_before=$(_fwdports_runtime_identity "$generation/manifest") ||
-    return 1
+  identity_before=${digest_before#*$'\t'}
+  digest_before=${digest_before%%$'\t'*}
   if [[ $digest_before != "$expected_digest" ]]; then
     printf 'fwdports: generation manifest changed before control update\n' >&2
     return 1
@@ -976,7 +1073,7 @@ fwdports_control_write() {
   nonce=${generation##*/}
   old_umask=$(umask)
   umask 077
-  tmp=$(mktemp "$generation/.control.XXXXXXXX") || {
+  tmp=$(_fwdports_private_tempfile "$generation/.control.XXXXXXXX") || {
     umask "$old_umask"
     return 1
   }
@@ -990,7 +1087,7 @@ fwdports_control_write() {
     printf 'controller-pid\t%s\n' "$controller_pid"
     printf 'controller-start\t%s\n' "$controller_start"
     printf 'probe\t%s\n' "$probe"
-  } >"$tmp" || ! chmod 0600 "$tmp"; then
+  } >"$tmp"; then
     rm -f -- "$tmp"
     return 1
   fi
@@ -998,6 +1095,8 @@ fwdports_control_write() {
   # Recheck both bytes and inode metadata immediately before publication. A
   # same-UID peer is trusted by design, but this closes accidental replacement
   # races and ensures a stale controller cannot update a reused generation.
+  # The closing identity is read after the closing hash, so a replacement
+  # made while hashing is still caught.
   digest_after=$(fwdports_generation_manifest_digest "$generation") || {
     rm -f -- "$tmp"
     return 1
@@ -1031,8 +1130,11 @@ fwdports_control_read() {
       printf 'fwdports: generation control is unavailable\n' >&2
       return 1
     }
-    _fwdports_runtime_validate_node "$control" control || return 1
-    identity_before=$(_fwdports_runtime_identity "$control") || return 1
+    # One stat both authenticates the node and records its identity.
+    if ! identity_before=$(_fwdports_runtime_trusted_identities "$control"); then
+      _fwdports_runtime_validate_node "$control" control || return 1
+      identity_before=$(_fwdports_runtime_identity "$control") || return 1
+    fi
     line_number=0
     version=
     nonce=
@@ -1105,6 +1207,8 @@ _fwdports_generation_under_root() {
     printf 'fwdports: generation is outside the runtime root\n' >&2
     return 1
   }
+  ! _fwdports_runtime_trusted_identities "$generations" "$generation" \
+    >/dev/null || return 0
   _fwdports_runtime_validate_node "$generations" generations || return 1
   _fwdports_runtime_validate_node "$generation" generation || return 1
 }
@@ -1119,14 +1223,22 @@ fwdports_pointer_read() {
     return 1
   }
   [[ -d "$root" && ! -L "$root" ]] || return 1
-  _fwdports_runtime_validate_node "$root" 'runtime root' || return 1
   pointer=$root/$kind
-  [[ -f "$pointer" && ! -L "$pointer" ]] || {
-    printf 'fwdports: %s pointer is unavailable\n' "$kind" >&2
-    return 1
-  }
-  _fwdports_runtime_validate_node "$pointer" "$kind pointer" || return 1
-  identity_before=$(_fwdports_runtime_identity "$pointer") || return 1
+  # One stat authenticates the root and pointer and records the pointer's
+  # identity; the per-node sequence remains the exact-diagnostic fallback.
+  if [[ -f "$pointer" && ! -L "$pointer" ]] &&
+    identity_before=$(_fwdports_runtime_trusted_identities "$root" \
+      "$pointer"); then
+    identity_before=${identity_before#*$'\n'}
+  else
+    _fwdports_runtime_validate_node "$root" 'runtime root' || return 1
+    [[ -f "$pointer" && ! -L "$pointer" ]] || {
+      printf 'fwdports: %s pointer is unavailable\n' "$kind" >&2
+      return 1
+    }
+    _fwdports_runtime_validate_node "$pointer" "$kind pointer" || return 1
+    identity_before=$(_fwdports_runtime_identity "$pointer") || return 1
+  fi
   while IFS= read -r line || [[ -n $line ]]; do
     line_number=$((line_number + 1))
     IFS=$'\t' read -r key value extra <<<"$line"
@@ -1177,15 +1289,15 @@ fwdports_pointer_publish() {
     return 1
   }
   _fwdports_generation_under_root "$root" "$generation" || return 1
-  actual_digest=$(fwdports_generation_manifest_digest "$generation") ||
+  actual_digest=$(fwdports_generation_manifest_record "$generation") ||
     return 1
+  identity_before=${actual_digest#*$'\t'}
+  actual_digest=${actual_digest%%$'\t'*}
   [[ $actual_digest == "$expected_digest" ]] || {
     printf 'fwdports: generation manifest changed before pointer publish\n' >&2
     return 1
   }
   fwdports_control_read "$generation" "$expected_digest" >/dev/null ||
-    return 1
-  identity_before=$(_fwdports_runtime_identity "$generation/manifest") ||
     return 1
   pointer=$root/$kind
   if [[ -e "$pointer" || -L "$pointer" ]]; then
@@ -1197,7 +1309,7 @@ fwdports_pointer_publish() {
 
   old_umask=$(umask)
   umask 077
-  tmp=$(mktemp "$root/.$kind.XXXXXXXX") || {
+  tmp=$(_fwdports_private_tempfile "$root/.$kind.XXXXXXXX") || {
     umask "$old_umask"
     return 1
   }
@@ -1206,11 +1318,13 @@ fwdports_pointer_publish() {
     printf 'version\t1\n'
     printf 'generation\t%s\n' "${generation##*/}"
     printf 'manifest-digest\t%s\n' "$expected_digest"
-  } >"$tmp" || ! chmod 0600 "$tmp"; then
+  } >"$tmp"; then
     rm -f -- "$tmp"
     return 1
   fi
 
+  # The closing identity is read after the closing hash, so a replacement
+  # made while hashing is still caught.
   actual_digest=$(fwdports_generation_manifest_digest "$generation") || {
     rm -f -- "$tmp"
     return 1

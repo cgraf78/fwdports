@@ -21,6 +21,9 @@ These Bash 3.2-compatible modules and one Python helper implement reusable
   launches the generation-owned relay engine and transport snapshots.
 - `ettun-et-gate.sh` hardens and authenticates ettun's default ET transport,
   including the jump selected through ettun's public `--jump-host` option.
+- `fileio.sh` holds exec-free record reads and private temporary-file
+  creation. `runtime.sh`, `drivers.sh`, `tmux.sh`, and `core.sh` each source
+  it so they stay independently sourceable.
 - `health.sh` owns pure health and backoff state transitions.
 - `runtime.sh` owns XDG state, generations, locks, manifests, and pointers.
 - `tmux.sh` owns direct-argv session and pane operations.

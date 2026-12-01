@@ -4,6 +4,18 @@
 # validation and would make process ownership evidence describe a shell rather
 # than the lifetime process fwdports actually intends to supervise.
 
+# Process-free file helpers; the inventory checks fileio.sh separately.
+# shellcheck disable=SC1091
+case ${BASH_SOURCE[0]} in
+  */*) source "${BASH_SOURCE[0]%/*}/fileio.sh" ;;
+  *)
+    # Every entry point sources modules by path. Never fall back to the
+    # caller's working directory, which could supply its own fileio.sh.
+    printf 'fwdports: cannot locate fileio.sh beside tmux.sh\n' >&2
+    return 1
+    ;;
+esac
+
 FWDPORTS_TMUX_TRANSPORT_WINDOW=forwards
 FWDPORTS_TMUX_CONTROL_WINDOW=control
 
@@ -102,35 +114,31 @@ fwdports_tmux_create_session() {
   # Validate the relationship before returning any authority to the caller.
   # If validation fails, remove only the just-created ID on this private
   # socket; names and process patterns are never used as cleanup authority.
-  recorded_nonce=$(_fwdports_tmux_call "$tmux_path" "$socket" \
-    show-environment -t "$session_id" FWDPORTS_GENERATION) || {
+  # Retaining a dead pane lets the controller report the real exit status. It
+  # is set immediately while the lifetime fixture/process is still present;
+  # production runners remain foreground processes and do not self-daemonize.
+  # One tmux invocation runs the queries and the option in order and stops at
+  # the first failure, which aborts the session exactly as separate calls
+  # did; each tmux client costs an exec, which security tooling can make slow.
+  output=$(_fwdports_tmux_call "$tmux_path" "$socket" \
+    show-environment -t "$session_id" FWDPORTS_GENERATION \; \
+    display-message -p -t "$pane_id" '#{session_id}' \; \
+    set-option -p -t "$pane_id" remain-on-exit on) || {
     _fwdports_tmux_call "$tmux_path" "$socket" \
       kill-session -t "$session_id" 2>/dev/null || true
     return 1
   }
-  recorded_session=$(_fwdports_tmux_call "$tmux_path" "$socket" \
-    display-message -p -t "$pane_id" '#{session_id}') || {
-    _fwdports_tmux_call "$tmux_path" "$socket" \
-      kill-session -t "$session_id" 2>/dev/null || true
-    return 1
-  }
-  if [[ $recorded_nonce != "FWDPORTS_GENERATION=$nonce" ||
+  recorded_nonce=${output%%$'\n'*}
+  recorded_session=${output#*$'\n'}
+  recorded_session=${recorded_session%%$'\n'*}
+  if [[ $output != *$'\n'* ||
+    $recorded_nonce != "FWDPORTS_GENERATION=$nonce" ||
     $recorded_session != "$session_id" ]]; then
     _fwdports_tmux_call "$tmux_path" "$socket" \
       kill-session -t "$session_id" 2>/dev/null || true
     printf 'fwdports: tmux session ownership could not be verified\n' >&2
     return 1
   fi
-
-  # Retaining a dead pane lets the controller report the real exit status. It
-  # is set immediately while the lifetime fixture/process is still present;
-  # production runners remain foreground processes and do not self-daemonize.
-  _fwdports_tmux_call "$tmux_path" "$socket" \
-    set-option -p -t "$pane_id" remain-on-exit on >/dev/null || {
-    _fwdports_tmux_call "$tmux_path" "$socket" \
-      kill-session -t "$session_id" 2>/dev/null || true
-    return 1
-  }
   printf '%s\t%s\n' "$session_id" "$pane_id"
 }
 
@@ -174,54 +182,54 @@ fwdports_tmux_split_pane() {
     -d -P -F '#{pane_id}' -t "$session_id" -c "$start_directory" -- \
     "$@") || return 1
   [[ $pane_id =~ ^%[0-9]+$ ]] || return 1
+  # Query the new pane's session and retain it on exit in one invocation; a
+  # mismatch fails the split, and the caller aborts the whole session.
   recorded_session=$(_fwdports_tmux_call "$tmux_path" "$socket" \
-    display-message -p -t "$pane_id" '#{session_id}') || return 1
-  [[ $recorded_session == "$session_id" ]] || return 1
-  _fwdports_tmux_call "$tmux_path" "$socket" set-option -p \
-    -t "$pane_id" remain-on-exit on >/dev/null || return 1
+    display-message -p -t "$pane_id" '#{session_id}' \; \
+    set-option -p -t "$pane_id" remain-on-exit on) || return 1
+  [[ ${recorded_session%%$'\n'*} == "$session_id" ]] || return 1
   printf '%s\n' "$pane_id"
 }
 
 fwdports_tmux_configure_transport_pane() {
   local tmux_path=$1 socket=$2 session_id=$3 nonce=$4 pane_id=$5
-  local leg=$6 driver=$7 recorded_nonce recorded_session window_id spread
+  local leg=$6 driver=$7 output recorded_nonce recorded_session window_id
+  local spread
 
   [[ $session_id =~ ^\$[0-9]+$ &&
     $nonce =~ ^generation\.[A-Za-z0-9]+$ &&
     $pane_id =~ ^%[0-9]+$ &&
     $leg =~ ^[A-Za-z][A-Za-z0-9_-]*$ &&
     $driver =~ ^[A-Za-z][A-Za-z0-9_-]*$ ]] || return 1
-  recorded_nonce=$(_fwdports_tmux_call "$tmux_path" "$socket" \
-    show-environment -t "$session_id" FWDPORTS_GENERATION) || return 1
-  [[ $recorded_nonce == "FWDPORTS_GENERATION=$nonce" ]] || return 1
-  recorded_session=$(_fwdports_tmux_call "$tmux_path" "$socket" \
-    display-message -p -t "$pane_id" '#{session_id}') || return 1
-  [[ $recorded_session == "$session_id" ]] || return 1
-  window_id=$(_fwdports_tmux_call "$tmux_path" "$socket" \
-    display-message -p -t "$pane_id" '#{window_id}') || return 1
-  [[ $window_id =~ ^@[0-9]+$ ]] || return 1
+  # Authenticate the session and pane in one query before any mutation.
+  output=$(_fwdports_tmux_call "$tmux_path" "$socket" \
+    show-environment -t "$session_id" FWDPORTS_GENERATION \; \
+    display-message -p -t "$pane_id" $'#{session_id}\t#{window_id}') ||
+    return 1
+  [[ $output == *$'\n'* ]] || return 1
+  recorded_nonce=${output%%$'\n'*}
+  output=${output#*$'\n'}
+  output=${output%%$'\n'*}
+  recorded_session=${output%%$'\t'*}
+  window_id=${output#*$'\t'}
+  [[ $recorded_nonce == "FWDPORTS_GENERATION=$nonce" &&
+    $recorded_session == "$session_id" && $window_id =~ ^@[0-9]+$ ]] ||
+    return 1
 
   # A pane-scoped label makes similar transport logs distinguishable even when
   # a child later emits a terminal-title escape sequence. Keep the user's
   # border colors and other style choices while ensuring the label is visible
-  # on otherwise stock tmux configurations.
-  _fwdports_tmux_call "$tmux_path" "$socket" set-option -p \
-    -t "$pane_id" @fwdports_label "$leg [$driver]" || return 1
+  # on otherwise stock tmux configurations. tmux runs the sequence in order
+  # and stops at the first failing command, as the former separate calls did.
   _fwdports_tmux_call "$tmux_path" "$socket" \
-    select-pane -t "$pane_id" -T "$leg [$driver]" || return 1
-  _fwdports_tmux_call "$tmux_path" "$socket" \
-    rename-window -t "$window_id" "$FWDPORTS_TMUX_TRANSPORT_WINDOW" ||
-    return 1
-  _fwdports_tmux_call "$tmux_path" "$socket" set-option -w \
-    -t "$window_id" automatic-rename off || return 1
-  _fwdports_tmux_call "$tmux_path" "$socket" set-option -w \
-    -t "$window_id" allow-rename off || return 1
-  _fwdports_tmux_call "$tmux_path" "$socket" set-option -w \
-    -t "$window_id" pane-border-format ' #{@fwdports_label} ' || return 1
-  _fwdports_tmux_call "$tmux_path" "$socket" set-option -w \
-    -t "$window_id" pane-border-status top || return 1
-  _fwdports_tmux_call "$tmux_path" "$socket" select-layout \
-    -t "$window_id" even-vertical >/dev/null || return 1
+    set-option -p -t "$pane_id" @fwdports_label "$leg [$driver]" \; \
+    select-pane -t "$pane_id" -T "$leg [$driver]" \; \
+    rename-window -t "$window_id" "$FWDPORTS_TMUX_TRANSPORT_WINDOW" \; \
+    set-option -w -t "$window_id" automatic-rename off \; \
+    set-option -w -t "$window_id" allow-rename off \; \
+    set-option -w -t "$window_id" pane-border-format ' #{@fwdports_label} ' \; \
+    set-option -w -t "$window_id" pane-border-status top \; \
+    select-layout -t "$window_id" even-vertical >/dev/null || return 1
   spread=$(_fwdports_tmux_layout_spread "$tmux_path" "$socket" \
     "$window_id") || return 1
   if [[ $spread -gt 1 ]]; then
@@ -297,22 +305,21 @@ fwdports_tmux_create_control_window() {
         >&2
     return 1
   fi
+  # One query authenticates the new pane's placement and one sequence applies
+  # every option, stopping at the first failure as separate calls did.
   if recorded_session=$(_fwdports_tmux_call "$tmux_path" "$socket" \
-    display-message -p -t "$pane_id" '#{session_id}') &&
-    recorded_window=$(_fwdports_tmux_call "$tmux_path" "$socket" \
-      display-message -p -t "$pane_id" '#{window_id}') &&
+    display-message -p -t "$pane_id" $'#{session_id}\t#{window_id}') &&
+    recorded_window=${recorded_session%%$'\n'*} &&
+    recorded_window=${recorded_window#*$'\t'} &&
+    recorded_session=${recorded_session%%$'\t'*} &&
     [[ $recorded_session == "$session_id" &&
       $recorded_window == "$window_id" ]] &&
     _fwdports_tmux_call "$tmux_path" "$socket" \
-      rename-window -t "$window_id" "$FWDPORTS_TMUX_CONTROL_WINDOW" &&
-    _fwdports_tmux_call "$tmux_path" "$socket" \
-      select-pane -t "$pane_id" -T controller &&
-    _fwdports_tmux_call "$tmux_path" "$socket" set-option -w \
-      -t "$window_id" automatic-rename off &&
-    _fwdports_tmux_call "$tmux_path" "$socket" set-option -w \
-      -t "$window_id" allow-rename off &&
-    _fwdports_tmux_call "$tmux_path" "$socket" set-option -p \
-      -t "$pane_id" remain-on-exit on >/dev/null; then
+      rename-window -t "$window_id" "$FWDPORTS_TMUX_CONTROL_WINDOW" \; \
+      select-pane -t "$pane_id" -T controller \; \
+      set-option -w -t "$window_id" automatic-rename off \; \
+      set-option -w -t "$window_id" allow-rename off \; \
+      set-option -p -t "$pane_id" remain-on-exit on >/dev/null; then
     printf '%s\n' "$pane_id"
     return 0
   fi
@@ -388,6 +395,33 @@ _fwdports_process_snapshot() {
     "$parent_pid" "$pgid" "$sid" "$tty" "$stat"
 }
 
+# Print the _fwdports_process_snapshot record for PID with its
+# _fwdports_process_start_identity appended, TAB-separated. Where /proc
+# supplies the start time these are the same two calls. Elsewhere one ps
+# reports both: lstart is the last column, so `read` keeps its inner spacing
+# and trims the padding exactly as the standalone query's trim does.
+_fwdports_process_snapshot_start() {
+  local pid=$1 line observed_pid parent_pid pgid sid tty stat start record
+
+  [[ $pid =~ ^[0-9]+$ ]] || return 1
+  if [[ -r /proc/$pid/stat ]]; then
+    record=$(_fwdports_process_snapshot "$pid") || return 1
+    start=$(_fwdports_process_start_identity "$pid") || return 1
+    printf '%s\t%s\n' "$record" "$start"
+    return 0
+  fi
+  line=$(LC_ALL=C ps -o pid= -o ppid= -o pgid= -o sess= -o tty= -o stat= \
+    -o lstart= -p "$pid" 2>/dev/null) || return 1
+  read -r observed_pid parent_pid pgid sid tty stat start <<<"$line"
+  # lstart is always five words (weekday, month, day, time, year); any other
+  # count means a column went missing and the fields shifted.
+  [[ $observed_pid == "$pid" && $parent_pid =~ ^[0-9]+$ &&
+    $pgid =~ ^[0-9]+$ && $sid =~ ^[0-9]+$ && -n $tty && -n $stat &&
+    $start =~ ^[^[:space:]]+([[:space:]]+[^[:space:]]+){4}$ ]] || return 1
+  printf '%s\t%s\t%s\t%s\t%s\tbsd:%s\n' \
+    "$parent_pid" "$pgid" "$sid" "$tty" "$stat" "$start"
+}
+
 _fwdports_tmux_pane_snapshot() {
   local tmux_path=$1 socket=$2 pane_id=$3
 
@@ -427,14 +461,14 @@ fwdports_tmux_record_pane() {
   }
   _fwdports_runtime_validate_node "$parent" 'pane evidence parent' ||
     return 1
-  actual_digest=$(fwdports_generation_manifest_digest "$generation") ||
+  actual_digest=$(fwdports_generation_manifest_record "$generation") ||
     return 1
+  manifest_before=${actual_digest#*$'\t'}
+  actual_digest=${actual_digest%%$'\t'*}
   [[ $actual_digest == "$expected_digest" ]] || {
     printf 'fwdports: generation changed before pane observation\n' >&2
     return 1
   }
-  manifest_before=$(_fwdports_runtime_identity "$generation/manifest") ||
-    return 1
 
   recorded_nonce=$(_fwdports_tmux_call "$tmux_path" "$socket" \
     show-environment -t "$expected_session" FWDPORTS_GENERATION) || return 1
@@ -453,13 +487,20 @@ fwdports_tmux_record_pane() {
     return 1
   }
 
-  process_record=$(_fwdports_process_snapshot "$pane_pid") || {
-    printf 'fwdports: cannot inspect tmux pane leader\n' >&2
-    return 1
-  }
-  IFS=$'\t' read -r parent_pid pgid sid process_tty process_stat \
-    <<<"$process_record"
-  leader_start=$(_fwdports_process_start_identity "$pane_pid") || return 1
+  if process_record=$(_fwdports_process_snapshot_start "$pane_pid"); then
+    IFS=$'\t' read -r parent_pid pgid sid process_tty process_stat \
+      leader_start <<<"$process_record"
+  else
+    # Repeat the separate queries so a failure keeps its exact diagnostic.
+    process_record=$(_fwdports_process_snapshot "$pane_pid") || {
+      printf 'fwdports: cannot inspect tmux pane leader\n' >&2
+      return 1
+    }
+    IFS=$'\t' read -r parent_pid pgid sid process_tty process_stat \
+      <<<"$process_record"
+    leader_start=$(_fwdports_process_start_identity "$pane_pid") ||
+      return 1
+  fi
   process_tty=${process_tty#/dev/}
   [[ ${pane_tty#/dev/} == "$process_tty" ]] || {
     printf 'fwdports: tmux pane terminal does not match its leader\n' >&2
@@ -475,6 +516,8 @@ fwdports_tmux_record_pane() {
     printf 'fwdports: tmux pane changed while being observed\n' >&2
     return 1
   }
+  # The closing identity is read after the closing hash, so a replacement
+  # made while hashing is still caught.
   actual_digest=$(fwdports_generation_manifest_digest "$generation") ||
     return 1
   manifest_after=$(_fwdports_runtime_identity "$generation/manifest") ||
@@ -487,7 +530,7 @@ fwdports_tmux_record_pane() {
 
   old_umask=$(umask)
   umask 077
-  tmp=$(mktemp "$parent/.pane.XXXXXXXX") || {
+  tmp=$(_fwdports_private_tempfile "$parent/.pane.XXXXXXXX") || {
     umask "$old_umask"
     return 1
   }
@@ -505,7 +548,7 @@ fwdports_tmux_record_pane() {
     printf 'pgid\t%s\n' "$pgid"
     printf 'parent-pid\t%s\n' "$parent_pid"
     printf 'process-state\t%s\n' "$process_stat"
-  } >"$tmp" || ! chmod 0600 "$tmp" || ! mv -f -- "$tmp" "$output"; then
+  } >"$tmp" || ! mv -f -- "$tmp" "$output"; then
     rm -f -- "$tmp"
     return 1
   fi
@@ -523,8 +566,11 @@ _fwdports_pane_evidence_read() {
     printf 'fwdports: pane evidence is unavailable\n' >&2
     return 2
   }
-  _fwdports_runtime_validate_node "$evidence" 'pane evidence' || return 2
-  identity_before=$(_fwdports_runtime_identity "$evidence") || return 2
+  # One stat both authenticates the evidence and records its identity.
+  if ! identity_before=$(_fwdports_runtime_trusted_identities "$evidence"); then
+    _fwdports_runtime_validate_node "$evidence" 'pane evidence' || return 2
+    identity_before=$(_fwdports_runtime_identity "$evidence") || return 2
+  fi
   while IFS= read -r line || [[ -n $line ]]; do
     line_number=$((line_number + 1))
     IFS=$'\t' read -r key value extra <<<"$line"
@@ -579,11 +625,20 @@ fwdports_tmux_verify_pane() {
   # An absent private server/session/pane is ordinary liveness failure, not an
   # ownership violation. Existing but mismatched evidence is different: it is
   # retained and reported so status never turns ambiguity into signal rights.
-  _fwdports_tmux_call "$tmux_path" "$socket" has-session \
-    -t "$expected_session" 2>/dev/null || return 1
-  recorded_nonce=$(_fwdports_tmux_call "$tmux_path" "$socket" \
+  # The session check and nonce query normally share one tmux invocation.
+  # If it fails, repeat them separately to keep their distinct meanings: no
+  # session is ordinary liveness failure (1), while a session whose nonce
+  # cannot be read is ambiguous ownership (2).
+  if ! recorded_nonce=$(_fwdports_tmux_call "$tmux_path" "$socket" \
+    has-session -t "$expected_session" \; \
     show-environment -t "$expected_session" FWDPORTS_GENERATION \
-    2>/dev/null) || return 2
+    2>/dev/null); then
+    _fwdports_tmux_call "$tmux_path" "$socket" has-session \
+      -t "$expected_session" 2>/dev/null || return 1
+    recorded_nonce=$(_fwdports_tmux_call "$tmux_path" "$socket" \
+      show-environment -t "$expected_session" FWDPORTS_GENERATION \
+      2>/dev/null) || return 2
+  fi
   [[ $recorded_nonce == "FWDPORTS_GENERATION=$nonce" ]] || {
     printf 'fwdports: tmux session nonce changed\n' >&2
     return 2
@@ -631,10 +686,10 @@ fwdports_tmux_verify_pane() {
   }
   # tmux just proved this exact pane live. Failure to inspect its process is
   # therefore missing ownership evidence, not proof that the pane is dead.
-  process_record=$(_fwdports_process_snapshot "$expected_pid") || return 2
+  process_record=$(_fwdports_process_snapshot_start "$expected_pid") ||
+    return 2
   IFS=$'\t' read -r parent_pid pgid sid process_tty process_state \
-    <<<"$process_record"
-  current_start=$(_fwdports_process_start_identity "$expected_pid") || return 2
+    current_start <<<"$process_record"
   process_tty=${process_tty#/dev/}
   if [[ $current_start != "$expected_start" ||
     ${expected_tty#/dev/} != "$process_tty" ||
@@ -727,25 +782,27 @@ _fwdports_tmux_platform_is_darwin() {
   [[ ${OSTYPE:-} == darwin* ]]
 }
 
-_fwdports_tmux_stat_identity() {
-  # Every Darwin session scan runs this twice, so it shares runtime.sh's
-  # native-flavor-first stat order (this module already relies on runtime.sh).
-  _fwdports_runtime_stat '%u %a %d %i %s %Y' '%u %Lp %d %i %z %m' "$1"
-}
+# Print the colon-joined identity of each trusted PATH, one line per path,
+# from one stat process. Every Darwin session scan checks two files, so this
+# shares runtime.sh's native-flavor-first stat order (this module already
+# relies on runtime.sh).
+_fwdports_tmux_trusted_file_identities() {
+  local records record owner mode device inode size mtime extra uid
+  local identities=''
 
-_fwdports_tmux_trusted_file_identity() {
-  local path=$1 record owner mode device inode size mtime extra uid
-
-  record=$(_fwdports_tmux_stat_identity "$path") || return 2
-  read -r owner mode device inode size mtime extra <<<"$record"
+  records=$(_fwdports_runtime_stat '%u %a %d %i %s %Y' \
+    '%u %Lp %d %i %z %m' "$@") || return 2
   uid=$_FWDPORTS_EUID
-  [[ -z $extra && $owner =~ ^[0-9]+$ && $mode =~ ^[0-7]{3,4}$ &&
-    $device =~ ^[0-9]+$ && $inode =~ ^[0-9]+$ &&
-    $size =~ ^[0-9]+$ && $mtime =~ ^[0-9]+$ &&
-    ($owner == 0 || $owner == "$uid") ]] || return 2
-  (((8#$mode & 022) == 0)) || return 2
-  printf '%s:%s:%s:%s:%s:%s\n' \
-    "$owner" "$mode" "$device" "$inode" "$size" "$mtime"
+  while IFS= read -r record; do
+    read -r owner mode device inode size mtime extra <<<"$record"
+    [[ -z $extra && $owner =~ ^[0-9]+$ && $mode =~ ^[0-7]{3,4}$ &&
+      $device =~ ^[0-9]+$ && $inode =~ ^[0-9]+$ &&
+      $size =~ ^[0-9]+$ && $mtime =~ ^[0-9]+$ &&
+      ($owner == 0 || $owner == "$uid") ]] || return 2
+    (((8#$mode & 022) == 0)) || return 2
+    identities=$identities$owner:$mode:$device:$inode:$size:$mtime$'\n'
+  done <<<"$records"
+  printf '%s' "$identities"
 }
 
 # Volume device numbers are not stable across reboots or remounts: the same
@@ -781,6 +838,7 @@ _fwdports_tmux_identity_matches_recorded() {
 _fwdports_process_session_runtime() {
   local evidence=$1 runtime helper python_file key python_path identity digest
   local helper_identity helper_digest extra actual_identity actual_digest
+  local actual_identities
 
   runtime=${evidence%/*}
   helper=$runtime/session-enumerator.py
@@ -808,14 +866,16 @@ _fwdports_process_session_runtime() {
     ! -L $python_path && $identity != *$'\t'* &&
     $digest =~ ^[0-9a-f]{64}$ && $helper_identity != *$'\t'* &&
     $helper_digest =~ ^[0-9a-f]{64}$ ]] || return 2
-  actual_identity=$(_fwdports_tmux_trusted_file_identity "$python_path") ||
-    return 2
+  # Each scan rechecks both identities and digests; one stat process
+  # observes both files before either is hashed.
+  actual_identities=$(_fwdports_tmux_trusted_file_identities \
+    "$python_path" "$helper") || return 2
+  actual_identity=${actual_identities%%$'\n'*}
   _fwdports_tmux_identity_matches_recorded "$actual_identity" "$identity" ||
     return 2
   actual_digest=$(_fwdports_runtime_sha256_file "$python_path") || return 2
   [[ $actual_digest == "$digest" ]] || return 2
-  actual_identity=$(_fwdports_tmux_trusted_file_identity "$helper") ||
-    return 2
+  actual_identity=${actual_identities#*$'\n'}
   _fwdports_tmux_identity_matches_recorded "$actual_identity" \
     "$helper_identity" || return 2
   actual_digest=$(_fwdports_runtime_sha256_file "$helper") || return 2

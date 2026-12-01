@@ -329,10 +329,25 @@ control_window_rollback_case() {
     'while [[ ! -e "$2" ]]; do sleep 0.01; done' \
     >"$fixture"
   chmod 0700 "$fixture"
+  # Like tmux itself, apply the commands that precede the failing one in a
+  # sequence and then fail, so rollback starts from a partly configured
+  # window rather than an untouched one.
   printf '%s\n' \
     '#!/usr/bin/env bash' \
+    'applied=() current=()' \
     'for arg in "$@"; do' \
-    '  [[ $arg != automatic-rename ]] || exit 1' \
+    '  if [[ $arg == ";" ]]; then' \
+    '    applied+=("${current[@]}" ";")' \
+    '    current=()' \
+    '    continue' \
+    '  fi' \
+    '  current+=("$arg")' \
+    '  [[ $arg == automatic-rename ]] || continue' \
+    '  if [[ ${#applied[@]} -gt 0 ]]; then' \
+    '    "$FWDPORTS_TEST_REAL_TMUX" "${applied[@]}" >/dev/null 2>&1 &&' \
+    '      : >"$FWDPORTS_TEST_PARTIAL"' \
+    '  fi' \
+    '  exit 1' \
     'done' \
     'exec "$FWDPORTS_TEST_REAL_TMUX" "$@"' \
     >"$fake_tmux"
@@ -345,7 +360,8 @@ control_window_rollback_case() {
   wait_for_marker "$output" || true
 
   set +e
-  FWDPORTS_TEST_REAL_TMUX=$TMUX_BIN fwdports_tmux_create_control_window \
+  FWDPORTS_TEST_REAL_TMUX=$TMUX_BIN FWDPORTS_TEST_PARTIAL=$tmp/partial \
+    fwdports_tmux_create_control_window \
     "$fake_tmux" "$socket" "$session_id" generation.control01 "$tmp" \
     "$fixture" "$tmp/control-started" "$release" >/dev/null 2>&1
   status=$?
@@ -357,6 +373,8 @@ control_window_rollback_case() {
 
   _assert_exit "controller window rollback: setup failure is preserved" \
     1 "$status"
+  _assert_file "controller window rollback: setup was partly applied" \
+    "$tmp/partial"
   _assert_eq "controller window rollback: removes the unrecorded window" \
     forwards "$windows"
   _assert_eq "controller window rollback: preserves only the transport pane" \

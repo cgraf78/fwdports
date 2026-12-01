@@ -30,7 +30,7 @@ _fwdports_controller_write_ready() {
   }
   old_umask=$(umask)
   umask 077
-  tmp=$(mktemp "$generation/.controller.ready.XXXXXXXX") || {
+  tmp=$(_fwdports_private_tempfile "$generation/.controller.ready.XXXXXXXX") || {
     umask "$old_umask"
     return 1
   }
@@ -41,7 +41,7 @@ _fwdports_controller_write_ready() {
     printf 'manifest-digest\t%s\n' "$digest"
     printf 'controller-pid\t%s\n' "$controller_pid"
     printf 'controller-start\t%s\n' "$controller_start"
-  } >"$tmp" || ! chmod 0600 "$tmp" || ! mv -f -- "$tmp" "$ready"; then
+  } >"$tmp" || ! mv -f -- "$tmp" "$ready"; then
     rm -f -- "$tmp"
     return 1
   fi

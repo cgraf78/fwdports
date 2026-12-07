@@ -19,6 +19,8 @@ program	lib/fwdports/runtime.sh
 program	lib/fwdports/ssh-gate.sh
 program	lib/fwdports/tmux.sh
 program	scripts/checkout-installer.conf
+program	scripts/termux-build-tests.sh
+program	scripts/termux-ci.sh
 program	support/install-checkout.sh
 program	support/verify-stock-et-contract.sh
 program	test/autossh-driver-test

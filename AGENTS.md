@@ -8,6 +8,12 @@ port forwards running in one private tmux session. Its modules live in
 `session-enumerator.py` is the macOS-only Python helper. Configuration is
 parsed as records and never evaluated as shell.
 
+A full-parity Rust port is in progress (`docs/rust-port.md`): the crate in
+`src/` grows one slice per PR beside the Bash implementation, which stays the
+installed command until the cutover slice. A slice ports its Bash module's
+behavior and the cases of the suites that pin it as Rust tests; record any
+deliberate fail-closed difference in that doc's divergence ledger.
+
 ## Layout
 
 - `bin/fwdports`: the command; `lib/fwdports/`: its modules (not a sourced API).
@@ -36,6 +42,13 @@ parsed as records and never evaluated as shell.
   for real tmux cases. Termux uses its native tmux. Follow the
   [managed tmux update procedure](https://github.com/cgraf78/actions/blob/main/docs/workflow-api.md#updating-the-managed-tmux-build).
 - Single case: `bash test/<suite>-test <case>`. An unknown case fails.
+- Rust: `cargo test --locked`, `cargo fmt --check`, and
+  `cargo clippy --locked --all-targets --all-features -- -D warnings`.
+  Unit tests create scratch directories beside the test executable (never
+  the system temp directory, which Debian CI mounts noexec); use
+  `test_support::test_dir`. CI's Termux leg runs the cross-built test
+  executables in the emulator via `scripts/termux-build-tests.sh` and
+  `scripts/termux-ci.sh`.
 - `test/session-enumerator-test.py` runs from `test/process-tree-test`.
   `test/run` never runs ShellCheck; lint is CI-only (see below).
 - Stock Bash 3.2 (macOS): put a `bash` symlink to `/bin/bash` first on PATH,
@@ -70,8 +83,8 @@ parsed as records and never evaluated as shell.
 - `.github/cgraf78-actions.lock` and every `uses: cgraf78/actions/...@sha`
   move together, only via `consumer-ci/sync.sh`.
 - Workflow-pinning tests: `test/portability-test` pins `test.yml` text (the
-  `macos-bash32` job and `needs: [shell, macos-bash32, stock-et-contract]`)
-  and the retry trigger; `test/license-test` pins the LICENSE text. Edit them
+  `macos-bash32` job, `needs: [shell, macos-bash32, stock-et-contract, rust]`,
+  and `test "$RUST_RESULT" = success`) and the retry trigger; `test/license-test` pins the LICENSE text. Edit them
   together with the files they check.
 - `retry-infrastructure.yml` keys on the workflow name `Tests`; don't rename it.
 - Changes to ET argv must pass the stock-ET gate, whose contract ettun shares.

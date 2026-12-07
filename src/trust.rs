@@ -7,7 +7,7 @@
 //! separate link and canonical-target checks, so a dotfiles-managed link
 //! cannot bypass parent-chain validation.
 //!
-//! Policy is kept in pure functions over [`NodeInfo`] and [`TrustContext`] so
+//! Policy is kept in pure functions over `lstat` results and [`TrustContext`] so
 //! it can be tested for identities and platforms the test host does not have
 //! (a foreign owner, the macOS admin group, a Termux prefix). Only the thin
 //! `stat` and path-walking edges touch the filesystem.

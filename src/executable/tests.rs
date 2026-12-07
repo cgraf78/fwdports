@@ -27,7 +27,10 @@ fn setup(name: &str) -> (PathBuf, TrustContext) {
 }
 
 fn dir(path: &Path) -> PathBuf {
-    fs::create_dir_all(path).unwrap();
+    // One level at a time, never `create_dir_all`: intermediate
+    // directories would take the runner's umask, which is group-writable
+    // on some CI hosts and so (correctly) untrusted.
+    fs::create_dir(path).unwrap();
     chmod(path, 0o700);
     path.to_owned()
 }
@@ -97,31 +100,55 @@ fn executable_fifo_stops_the_search() {
     // `type -P` accepts any executable non-directory, so an executable FIFO
     // earlier on PATH shadows a later real tool.
     let (root, _) = setup("find-fifo");
-    let (fifo, path) = shadowing_fifo(&root);
+    let Some((fifo, path)) = shadowing_fifo(&root) else {
+        return;
+    };
     assert_eq!(find("tool", &path, &root), Ok(fifo));
 }
 
 #[test]
 fn shadowing_fifo_fails_resolution_instead_of_using_a_later_tool() {
     let (root, ctx) = setup("canonical-fifo");
-    let (fifo, path) = shadowing_fifo(&root);
+    let Some((fifo, path)) = shadowing_fifo(&root) else {
+        return;
+    };
     assert_eq!(
         canonical(OsStr::new("tool"), &env(Some(&path), &root), &ctx),
         Err(ExecutableError::NotRegularExecutable(fifo))
     );
 }
 
+#[test]
+fn unexecutable_fifo_is_skipped_like_any_non_executable() {
+    // A FIFO that fails `access(X_OK)` is skipped and the search moves on,
+    // as `type -P` did. (CI's Termux emulator refuses X_OK even on a 0700
+    // FIFO, so there this is the only FIFO behavior that exists.)
+    let (root, _) = setup("find-fifo-noexec");
+    let a = dir(&root.join("a"));
+    let c = dir(&root.join("c"));
+    make_fifo(&a.join("tool"), 0o600);
+    let want = tool(&c.join("tool"), 0o700);
+    assert_eq!(find("tool", &joined(&[&a, &c]), &root), Ok(want));
+}
+
+fn make_fifo(path: &Path, mode: u32) {
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: c_path is a valid NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), mode) }, 0);
+    // Explicitly, since the creation mode is filtered by the umask.
+    chmod(path, mode);
+}
+
 /// An executable FIFO `a/tool` before a real `c/tool`, and the PATH that
-/// lists them in that order.
-fn shadowing_fifo(root: &Path) -> (PathBuf, String) {
+/// lists them in that order; `None` where the platform will not treat a
+/// FIFO as executable, so the shadowing case cannot arise.
+fn shadowing_fifo(root: &Path) -> Option<(PathBuf, String)> {
     let a = dir(&root.join("a"));
     let c = dir(&root.join("c"));
     let fifo = a.join("tool");
-    let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
-    // SAFETY: c_path is a valid NUL-terminated path.
-    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o700) }, 0);
+    make_fifo(&fifo, 0o700);
     tool(&c.join("tool"), 0o700);
-    (fifo, joined(&[&a, &c]))
+    trust::is_executable(&fifo).then(|| (fifo, joined(&[&a, &c])))
 }
 
 #[test]
@@ -471,7 +498,7 @@ fn cwd_entry_result_joins_the_working_directory() {
 #[test]
 fn link_chain_through_directories_is_followed() {
     let (root, ctx) = setup("canonical-chain");
-    let real_dir = dir(&root.join("real/bin"));
+    let real_dir = dir(&dir(&root.join("real")).join("bin"));
     let real = tool(&real_dir.join("tool"), 0o700);
     let links = dir(&root.join("links"));
     symlink(&real, links.join("abs")).unwrap();

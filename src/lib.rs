@@ -10,6 +10,7 @@ pub mod digest;
 pub mod executable;
 pub mod fileio;
 mod pathtext;
+pub mod runtime;
 pub mod snapshot;
 pub mod trust;
 

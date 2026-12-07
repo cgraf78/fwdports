@@ -316,6 +316,20 @@ pub enum NodeRole {
     Parent,
     /// The directory a snapshot is written into.
     SnapshotParent,
+    /// The per-user runtime state directory.
+    RuntimeRoot,
+    /// The directory holding every generation.
+    Generations,
+    /// One generation directory.
+    Generation,
+    /// A generation's immutable manifest.
+    Manifest,
+    /// A generation's mutable control record.
+    Control,
+    /// The pointer to the generation being started.
+    PendingPointer,
+    /// The pointer to the running generation.
+    ActivePointer,
 }
 
 impl fmt::Display for NodeRole {
@@ -324,6 +338,13 @@ impl fmt::Display for NodeRole {
             Self::Path => "path",
             Self::Parent => "parent",
             Self::SnapshotParent => "snapshot parent",
+            Self::RuntimeRoot => "runtime root",
+            Self::Generations => "generations",
+            Self::Generation => "generation",
+            Self::Manifest => "manifest",
+            Self::Control => "control",
+            Self::PendingPointer => "pending pointer",
+            Self::ActivePointer => "active pointer",
         })
     }
 }
@@ -490,6 +511,15 @@ fn check_record(info: NodeInfo, ctx: &TrustContext) -> Result<(), RecordViolatio
     Ok(())
 }
 
+/// The basic rule applied to metadata the caller already holds, such as an
+/// open descriptor's `fstat`, so a check cannot race a path replacement.
+pub(crate) fn check_metadata(
+    meta: &fs::Metadata,
+    ctx: &TrustContext,
+) -> Result<(), RecordViolation> {
+    check_record(NodeInfo::from(meta), ctx)
+}
+
 /// The rule for a symlink itself: only its owner counts. Symlink mode bits
 /// are not portable (commonly 0777); the separately validated target
 /// carries the rest.
@@ -504,9 +534,24 @@ fn check_link_owner(info: NodeInfo, ctx: &TrustContext) -> Result<(), TrustError
 /// Validate one node by role, reporting the role and path as Bash did so
 /// the user learns which node failed.
 pub fn validate_node(path: &Path, role: NodeRole, ctx: &TrustContext) -> Result<(), TrustError> {
+    validate_node_identity(path, role, ctx).map(drop)
+}
+
+/// [`validate_node`], returning the identity from the same `lstat`.
+///
+/// A read that compares identities before and after must start from the
+/// metadata that was authenticated, not from a second `lstat` a
+/// replacement could slip in front of. (Bash got the same guarantee by
+/// printing both from one `stat` process.)
+pub fn validate_node_identity(
+    path: &Path,
+    role: NodeRole,
+    ctx: &TrustContext,
+) -> Result<FileIdentity, TrustError> {
     let untrusted = |violation| TrustError::UntrustedNode(role, path.to_owned(), violation);
-    let info = NodeInfo::lstat(path).ok_or_else(|| untrusted(RecordViolation::Uninspectable))?;
-    check_record(info, ctx).map_err(untrusted)
+    let meta = fs::symlink_metadata(path).map_err(|_| untrusted(RecordViolation::Uninspectable))?;
+    check_record(NodeInfo::from(&meta), ctx).map_err(untrusted)?;
+    Ok(FileIdentity::from(&meta))
 }
 
 /// Whether `path` is a directory and not a symlink (the shell's
@@ -570,7 +615,7 @@ fn is_unnormalized(path: &[u8]) -> bool {
 
 /// The shell's `cd -P -- DIR && pwd -P`: the canonical path of an existing
 /// directory the caller may search (`cd` needs search permission).
-fn canonical_dir(dir: &Path) -> Option<PathBuf> {
+pub(crate) fn canonical_dir(dir: &Path) -> Option<PathBuf> {
     let canonical = fs::canonicalize(dir).ok()?;
     (is_real_dir(&canonical) && is_executable(&canonical)).then_some(canonical)
 }

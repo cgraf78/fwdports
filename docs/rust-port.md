@@ -52,7 +52,17 @@ interface.
   stack as a `github:release` dependency.
 - **No live handoff:** the Rust binary may change the on-disk runtime format.
   A session started by the Bash version is treated as unowned after the
-  upgrade; run `fwdports start --force` once to replace it.
+  upgrade; run `fwdports start --force` once to replace it. The manifest,
+  control, and pointer records nonetheless keep Bash's exact bytes: the
+  manifest is part of the driver ABI, and unchanged records let the suites
+  that pin them carry over.
+- **Lifecycle lock:** `flock(2)` on `lifecycle.flock` in the runtime root,
+  held on a close-on-exec descriptor. The kernel releases it when the holder
+  exits, so Bash's symlink pointers, owner records, and stale-lock recovery
+  (`lifecycle.lock`, `reclaim.lock`, `lock-candidates/`) have no counterpart,
+  and the suite cases that pinned their internals are not ported. Exit
+  statuses keep Bash's meaning: 74 for an untrustworthy lock file, 75 for a
+  held lock.
 - **Termux:** kept while it stays cheap. CI builds the Android target and runs
   the Rust test executables inside the Termux emulator.
 
@@ -65,14 +75,14 @@ contract was stricter in Bash than written, which the table says.
 | Area | Bash behavior | Rust behavior |
 | --- | --- | --- |
 | Check ports | `08`/`09` print an arithmetic error and are accepted; leading-zero ports are range-checked as octal (`0177777` passes) but recorded as written; values past 2^63 wrap and can pass | Ports are canonical decimal `1`-`65535` with no leading zero |
-| NUL bytes | Silently dropped from a configuration line, joining its neighbors | Rejected as `config line N: invalid NUL byte` |
-| Non-ASCII values | The value allowlist's letter ranges follow the locale, so `hé` passes under a UTF-8 locale and fails under `LC_ALL=C` | Names and values are ASCII-only in every locale, matching Bash under `LC_ALL=C` |
+| NUL bytes | Silently dropped from a configuration line, joining its neighbors, and from runtime records by `read` | Rejected as `config line N: invalid NUL byte`; a runtime record containing one fails as an invalid record or binding |
+| Non-ASCII values | The value allowlist's letter ranges follow the locale, so `hé` passes under a UTF-8 locale and fails under `LC_ALL=C`; so did the target-override and generation-nonce patterns | Names, values, target overrides, and nonces are ASCII-only in every locale, matching Bash under `LC_ALL=C` |
 | Unicode blank lines | Under a UTF-8 locale, a line of Unicode whitespace (U+2003, U+3000, ...) is blank, and one followed by `#` is a comment | Only ASCII whitespace makes a line blank, matching Bash under `LC_ALL=C` |
 | Unicode digits | Under a UTF-8 locale, digits such as U+FF11 or U+0661 pass the port check (with an arithmetic error) and are recorded raw | Ports are ASCII digits only |
 | Unreadable configuration | The read error is printed by the shell and resolution continues with no profiles, reporting `profile not found` | Reported as `cannot read config: PATH` |
 | Directory at a published path | `mv -f` moves the new record or snapshot into the directory (or into a symlinked directory) and reports success | Publication fails; a symlink at the path is replaced, never followed |
-| Helper-tool stderr | Failing `mktemp`, `mv`, `cp`, `chmod`, `stat`, `readlink`, or `cd` print their own error line before any fwdports diagnostic | Only the fwdports diagnostic is printed |
-| Silent failures | Several trust, resolution, and snapshot failures returned a status with no fwdports message: an unreadable link, an executable that is not found, a link chain that is too deep or broken, a result that is not a regular executable, a Termux prefix that does not resolve, a snapshot whose temporary file cannot be created (Linux printed only `mktemp`'s error; macOS printed `cannot create temporary file: TEMPLATE`), protected, or renamed into place, and a source that cannot be identified after the copy | Each failure carries a diagnostic (`cannot read symbolic link: PATH`, `executable not found`, `cannot follow symbolic links: PATH`, `not a regular executable file: PATH`, `cannot resolve the Termux prefix`, `cannot create snapshot in DIR: ERROR`, `cannot protect snapshot: PATH: ERROR`, `cannot publish snapshot: PATH: ERROR`, and `trusted source changed while being copied`) that callers may print; the outcome is unchanged |
+| Helper-tool stderr | Failing `mktemp`, `mkdir`, `mv`, `cp`, `rm`, `chmod`, `stat`, `readlink`, or `cd` print their own error line before any fwdports diagnostic | Only the fwdports diagnostic is printed, ending with the operating-system error where there is one |
+| Silent failures | Several trust, resolution, and snapshot failures returned a status with no fwdports message: an unreadable link, an executable that is not found, a link chain that is too deep or broken, a result that is not a regular executable, a Termux prefix that does not resolve, a snapshot whose temporary file cannot be created (Linux printed only `mktemp`'s error; macOS printed `cannot create temporary file: TEMPLATE`), protected, or renamed into place, a source that cannot be identified after the copy, a control record with a phase, desire, PID, or probe outside its set, a pointer read whose runtime root is missing, and a runtime node whose metadata cannot be reread mid-operation | Each failure carries a diagnostic (`cannot read symbolic link: PATH`, `executable not found`, `cannot follow symbolic links: PATH`, `not a regular executable file: PATH`, `cannot resolve the Termux prefix`, `cannot create snapshot in DIR: ERROR`, `cannot protect snapshot: PATH: ERROR`, `cannot publish snapshot: PATH: ERROR`, `trusted source changed while being copied`, `generation control has an invalid value`, `runtime root is unavailable`, and `cannot inspect PATH: ERROR`) that callers may print; the outcome is unchanged |
 | Sticky ancestors on macOS | BSD `stat -f %Lp` omits special bits, so the sticky-directory exception never applied and an executable under `/private/tmp` was rejected; ancestor diagnostics showed `777` for a `1777` directory | The exception in `docs/design.md` applies on every platform, as it did on Linux; this is the one entry that accepts more than shipped Bash, and only on macOS. Modes in diagnostics include special bits everywhere |
 | Modes without owner bits | The mode text had to match `^[0-7]{3,4}$`: GNU `stat %a` printed `1044` and passed it, while macOS printed `44` and failed it as `path mode is invalid` | A mode with no owner permission bit is invalid on every platform, whatever its special bits; Linux is stricter than before |
 | Unset `PATH` | `type -P` fell back to a compiled-in default path that includes `.` | Nothing is found |
@@ -80,3 +90,6 @@ contract was stricter in Bash than written, which the table says.
 | Trailing newlines in paths | Command substitution stripped trailing newlines from `readlink` targets, `type -P` results, and the `cd -P ... && pwd -P` canonicalization of anchors, link-target directories, executable directories, and the Termux prefix, so a link to `tool<newline>` was resolved as `tool` | Paths are used byte for byte |
 | Non-UTF-8 paths in diagnostics | Printed as raw bytes | Invalid UTF-8 is shown as U+FFFD; the check itself still uses the exact bytes |
 | Snapshot source | `cp` read whatever the path named; only a before/after comparison of owner, mode, device, inode, size, and whole-second mtime caught a swap | The source's final component is opened without following a link and must be the inode identified before the copy, and the comparison adds ctime and sub-second timestamps |
+| Symlinked generations directory | `mkdir -p` and `chmod` passed through it, so a start created its generation in the link's target, where every later check refused it | Refused when the generation is created, as `generations directory is not a regular directory` |
+| Controller fields in the control record | An empty controller start identity was written, producing a record the reader then rejected; any run of digits was accepted as a controller PID, and the start identity could be any bytes | An empty start identity is refused at write; a PID must fit in 32 bits and the start identity must be UTF-8, otherwise the read fails with `generation control has an invalid value` |
+| Lock filesystems without `flock` | The symlink lock worked on any filesystem with symlinks | Where `flock` is unsupported (some network filesystems), every lifecycle command fails with `cannot lock lifecycle lock: ERROR` |

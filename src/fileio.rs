@@ -16,12 +16,15 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 /// Mode of every generated record: readable and writable by the owner only.
 pub const PRIVATE_FILE_MODE: u32 = 0o600;
+
+/// Mode of every runtime directory: usable by the owner only.
+pub const PRIVATE_DIR_MODE: u32 = 0o700;
 
 /// Characters used for temporary-name suffixes, matching `mktemp`'s alphabet.
 const SUFFIX_ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -135,6 +138,15 @@ pub(crate) enum SealError {
     Protect(io::Error),
 }
 
+/// For callers that report every staging failure the same way.
+impl From<SealError> for io::Error {
+    fn from(err: SealError) -> Self {
+        match err {
+            SealError::Sync(err) | SealError::Protect(err) => err,
+        }
+    }
+}
+
 impl TempFile {
     /// Create `PREFIX` followed by eight random characters with `O_EXCL`
     /// and mode 0600, retrying on collisions.
@@ -194,6 +206,37 @@ impl SealedTempFile {
         self.path = None;
         Ok(())
     }
+}
+
+/// Create the directory `PREFIX` followed by eight random characters,
+/// mode 0700, like `mktemp -d`, retrying on collisions.
+///
+/// The mode is applied explicitly after creation because the creation mode
+/// is filtered by the umask, which this process cannot safely change while
+/// other threads run.
+pub(crate) fn create_private_dir(prefix: &Path) -> io::Result<PathBuf> {
+    for _ in 0..CREATE_ATTEMPTS {
+        let mut name = OsString::from(prefix.as_os_str());
+        name.push(random_suffix());
+        let path = PathBuf::from(name);
+        match fs::DirBuilder::new().mode(PRIVATE_DIR_MODE).create(&path) {
+            Ok(()) => {
+                if let Err(err) =
+                    fs::set_permissions(&path, Permissions::from_mode(PRIVATE_DIR_MODE))
+                {
+                    let _ = fs::remove_dir(&path);
+                    return Err(err);
+                }
+                return Ok(path);
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "no unused directory name",
+    ))
 }
 
 /// Remove a temporary that was never persisted. A removal failure is

@@ -10,12 +10,15 @@
 //! deferred write errors surface, but the directory is not synced, so a
 //! power loss can still lose the rename itself. Bash made the same tradeoff.
 
+use std::collections::hash_map::RandomState;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File, OpenOptions, Permissions};
+use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 /// Mode of every generated record: readable and writable by the owner only.
 pub const PRIVATE_FILE_MODE: u32 = 0o600;
@@ -118,7 +121,7 @@ fn create_sibling(dest: &Path) -> io::Result<(PathBuf, File)> {
     for _ in 0..CREATE_ATTEMPTS {
         let mut name = OsString::from(dest.as_os_str());
         name.push(".tmp.");
-        name.push(random_suffix()?);
+        name.push(random_suffix());
         let tmp = PathBuf::from(name);
         match OpenOptions::new()
             .write(true)
@@ -137,49 +140,34 @@ fn create_sibling(dest: &Path) -> io::Result<(PathBuf, File)> {
     ))
 }
 
-/// Eight characters from the kernel's random source.
+/// Eight unpredictable characters.
 ///
 /// Unpredictability matters only a little: it keeps a cooperating writer
 /// from guessing and pre-creating the name, and O_EXCL plus retries handle
-/// collisions anyway.
-fn random_suffix() -> io::Result<String> {
-    let mut bytes = [0u8; SUFFIX_LEN];
-    fill_random(&mut bytes)?;
-    Ok(bytes
-        .iter()
-        .map(|b| SUFFIX_ALPHABET[usize::from(*b) % SUFFIX_ALPHABET.len()] as char)
-        .collect())
-}
-
-/// Fill `buf` from the kernel without opening a device file, so a chroot
-/// or sandbox lacking `/dev` (where Bash's `mktemp` still worked) can
-/// publish too.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn fill_random(buf: &mut [u8]) -> io::Result<()> {
-    let mut filled = 0;
-    while filled < buf.len() {
-        // SAFETY: the pointer and length describe the unfilled tail of buf.
-        let n =
-            unsafe { libc::getrandom(buf[filled..].as_mut_ptr().cast(), buf.len() - filled, 0) };
-        if n < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err);
-        }
-        filled += n as usize;
-    }
-    Ok(())
-}
-
-/// Fill `buf` from the kernel without opening a device file; see the Linux
-/// variant. `arc4random_buf` cannot fail.
-#[cfg(target_os = "macos")]
-fn fill_random(buf: &mut [u8]) -> io::Result<()> {
-    // SAFETY: the pointer and length describe buf.
-    unsafe { libc::arc4random_buf(buf.as_mut_ptr().cast(), buf.len()) };
-    Ok(())
+/// collisions anyway. `RandomState` keys come from the OS random source via
+/// the standard library, which already handles each platform: a direct
+/// `getrandom` call does not link on Android before API 28, and reading
+/// `/dev/urandom` would fail in a chroot without `/dev` where Bash's
+/// `mktemp` worked. Each `RandomState::new()` yields distinct keys, and the
+/// time and PID inputs separate processes that share none.
+fn random_suffix() -> String {
+    let mut hasher = RandomState::new().build_hasher();
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    hasher.write_u128(now);
+    hasher.write_u32(std::process::id());
+    // 64 bits cover 62^8 (about 2^47.6), so eight base-62 digits are all
+    // drawn from fresh bits.
+    let mut value = hasher.finish();
+    let base = SUFFIX_ALPHABET.len() as u64;
+    (0..SUFFIX_LEN)
+        .map(|_| {
+            let digit = SUFFIX_ALPHABET[(value % base) as usize] as char;
+            value /= base;
+            digit
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -358,8 +346,17 @@ mod tests {
 
     #[test]
     fn suffixes_use_mktemp_alphabet() {
-        let suffix = random_suffix().unwrap();
+        let suffix = random_suffix();
         assert_eq!(suffix.len(), SUFFIX_LEN);
         assert!(suffix.bytes().all(|b| SUFFIX_ALPHABET.contains(&b)));
+    }
+
+    #[test]
+    fn consecutive_suffixes_differ() {
+        // Back-to-back calls in one thread share a clock tick and PID; only
+        // the per-call RandomState keys separate them.
+        let suffixes: std::collections::HashSet<String> =
+            (0..1000).map(|_| random_suffix()).collect();
+        assert_eq!(suffixes.len(), 1000);
     }
 }

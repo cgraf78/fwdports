@@ -8,9 +8,13 @@
 set -euo pipefail
 
 stage=.termux-ci/tests
+# Creating scratch directories beside the executables fails with EROFS
+# inside the emulator, so point test_support at the app's own TMPDIR, which
+# is writable and, unlike Debian's /tmp, allows exec.
+FWDPORTS_TEST_TMPDIR=$(mktemp -d "${TMPDIR:?TMPDIR must be set}/fwdports-tests.XXXXXXXX")
+export FWDPORTS_TEST_TMPDIR
 ran=0
 for executable in "$stage"/*; do
-  # Test scratch directories are created beside each executable; skip them.
   [[ -f $executable && -x $executable ]] || continue
   printf '== %s\n' "$executable"
   "$executable"

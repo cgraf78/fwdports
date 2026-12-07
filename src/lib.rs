@@ -6,7 +6,12 @@
 //! as its Bash counterpart so the two can be compared directly during review.
 
 pub mod config;
+pub mod digest;
+pub mod executable;
 pub mod fileio;
+mod pathtext;
+pub mod snapshot;
+pub mod trust;
 
 #[cfg(test)]
 mod test_support;

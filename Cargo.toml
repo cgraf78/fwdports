@@ -1,0 +1,28 @@
+[package]
+name = "fwdports"
+# Cargo requires SemVer here. Releases are cut from tags at the cutover
+# slice; until then this crate is not installed and the version is only
+# what local builds print.
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+description = "Keep declared port forwards running in one private tmux session"
+publish = false
+
+[lib]
+name = "fwdports"
+
+# Each dependency must earn its place: this binary makes ownership and
+# signalling decisions, so its trusted computing base stays small and
+# reviewable.
+[dependencies]
+# std exposes no O_NOFOLLOW/O_NONBLOCK constants, geteuid, getgroups,
+# umask, or rlimits. libc supplies the platform ABI definitions instead of
+# hand-copied per-OS layouts.
+libc = "0.2"
+
+# Promote warnings to errors in every local build, not only in CI's Clippy
+# run, so regressions surface at edit time.
+[lints.rust]
+warnings = "deny"

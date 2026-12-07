@@ -1,0 +1,4 @@
+# Cargo build output.
+/target/
+# Test executables staged by scripts/termux-build-tests.sh for the emulator.
+/.termux-ci/

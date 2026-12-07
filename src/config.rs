@@ -18,7 +18,7 @@
 use std::fmt;
 use std::fs;
 use std::io::{self, Read};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::fileio::{self, PublishError, PublishStage};
@@ -519,19 +519,12 @@ pub fn resolve(config: &Path, profile: &str) -> Result<ResolvedProfile, ConfigEr
 /// that window is reported as unreadable.
 fn read_checked(config: &Path, checked: &fs::Metadata) -> Result<Vec<u8>, ConfigError> {
     let read_error = |err| ConfigError::Read(config.to_owned(), err);
-    let mut file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
-        .open(config)
-        .map_err(|err| match err.raw_os_error() {
-            Some(libc::ELOOP) => ConfigError::NotRegularFile(config.to_owned()),
-            _ => read_error(err),
-        })?;
+    let mut file = fileio::open_regular(config).map_err(|err| match err {
+        fileio::OpenError::NotRegular => ConfigError::NotRegularFile(config.to_owned()),
+        fileio::OpenError::Io(err) => read_error(err),
+    })?;
     let opened = file.metadata().map_err(read_error)?;
-    if !opened.file_type().is_file()
-        || opened.dev() != checked.dev()
-        || opened.ino() != checked.ino()
-    {
+    if opened.dev() != checked.dev() || opened.ino() != checked.ino() {
         return Err(ConfigError::NotRegularFile(config.to_owned()));
     }
     let mut bytes = Vec::new();

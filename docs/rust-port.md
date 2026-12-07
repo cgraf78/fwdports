@@ -59,7 +59,8 @@ interface.
 ## Intentional divergences
 
 Bash behaviors that are defects rather than contract. Each one fails closed
-where Bash silently accepted or rewrote input.
+where Bash silently accepted or rewrote input, except where the documented
+contract was stricter in Bash than written, which the table says.
 
 | Area | Bash behavior | Rust behavior |
 | --- | --- | --- |
@@ -69,5 +70,13 @@ where Bash silently accepted or rewrote input.
 | Unicode blank lines | Under a UTF-8 locale, a line of Unicode whitespace (U+2003, U+3000, ...) is blank, and one followed by `#` is a comment | Only ASCII whitespace makes a line blank, matching Bash under `LC_ALL=C` |
 | Unicode digits | Under a UTF-8 locale, digits such as U+FF11 or U+0661 pass the port check (with an arithmetic error) and are recorded raw | Ports are ASCII digits only |
 | Unreadable configuration | The read error is printed by the shell and resolution continues with no profiles, reporting `profile not found` | Reported as `cannot read config: PATH` |
-| Directory at a published path | `mv -f` moves the new file into the directory (or into a symlinked directory) and reports success | Publication fails; a symlink at the path is replaced, never followed |
-| Helper-tool stderr | Failing `mktemp`/`mv`/`stat` print their own error line before the fwdports diagnostic | Only the fwdports diagnostic is printed |
+| Directory at a published path | `mv -f` moves the new record or snapshot into the directory (or into a symlinked directory) and reports success | Publication fails; a symlink at the path is replaced, never followed |
+| Helper-tool stderr | Failing `mktemp`, `mv`, `cp`, `chmod`, `stat`, `readlink`, or `cd` print their own error line before any fwdports diagnostic | Only the fwdports diagnostic is printed |
+| Silent failures | Several trust, resolution, and snapshot failures returned a status with no fwdports message: an unreadable link, an executable that is not found, a link chain that is too deep or broken, a result that is not a regular executable, a Termux prefix that does not resolve, a snapshot whose temporary file cannot be created (Linux printed only `mktemp`'s error; macOS printed `cannot create temporary file: TEMPLATE`), protected, or renamed into place, and a source that cannot be identified after the copy | Each failure carries a diagnostic (`cannot read symbolic link: PATH`, `executable not found`, `cannot follow symbolic links: PATH`, `not a regular executable file: PATH`, `cannot resolve the Termux prefix`, `cannot create snapshot in DIR: ERROR`, `cannot protect snapshot: PATH: ERROR`, `cannot publish snapshot: PATH: ERROR`, and `trusted source changed while being copied`) that callers may print; the outcome is unchanged |
+| Sticky ancestors on macOS | BSD `stat -f %Lp` omits special bits, so the sticky-directory exception never applied and an executable under `/private/tmp` was rejected; ancestor diagnostics showed `777` for a `1777` directory | The exception in `docs/design.md` applies on every platform, as it did on Linux; this is the one entry that accepts more than shipped Bash, and only on macOS. Modes in diagnostics include special bits everywhere |
+| Modes without owner bits | The mode text had to match `^[0-7]{3,4}$`: GNU `stat %a` printed `1044` and passed it, while macOS printed `44` and failed it as `path mode is invalid` | A mode with no owner permission bit is invalid on every platform, whatever its special bits; Linux is stricter than before |
+| Unset `PATH` | `type -P` fell back to a compiled-in default path that includes `.` | Nothing is found |
+| `~user` and other tilde forms in `PATH` | `type -P` searched `~user` as that user's home, `~+` as `$PWD`, `~-` as `$OLDPWD`, and `~` with `HOME` unset as the current user's home from the password database | `~` and `~/...` expand from `HOME` (an empty expansion means the working directory, as in Bash); any other tilde form, or `~` without `HOME`, fails with `cannot expand PATH entry: ENTRY` when the search reaches it |
+| Trailing newlines in paths | Command substitution stripped trailing newlines from `readlink` targets, `type -P` results, and the `cd -P ... && pwd -P` canonicalization of anchors, link-target directories, executable directories, and the Termux prefix, so a link to `tool<newline>` was resolved as `tool` | Paths are used byte for byte |
+| Non-UTF-8 paths in diagnostics | Printed as raw bytes | Invalid UTF-8 is shown as U+FFFD; the check itself still uses the exact bytes |
+| Snapshot source | `cp` read whatever the path named; only a before/after comparison of owner, mode, device, inode, size, and whole-second mtime caught a swap | The source's final component is opened without following a link and must be the inode identified before the copy, and the comparison adds ctime and sub-second timestamps |

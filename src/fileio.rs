@@ -93,51 +93,198 @@ impl std::error::Error for PublishError {
 pub fn publish_private(dest: &Path, contents: &[u8]) -> Result<(), PublishError> {
     let fail = |stage| move |source| PublishError { stage, source };
 
-    let (tmp, mut file) = create_sibling(dest).map_err(fail(PublishStage::Create))?;
-    // From here on the temporary file belongs to this invocation; remove it on
-    // every failure so a failed publish leaves nothing behind.
-    let result = (|| {
-        file.write_all(contents)
-            .map_err(fail(PublishStage::Write))?;
-        // Some filesystems (NFS, quota-limited ones) report ENOSPC, EDQUOT,
-        // or EIO only at sync or close. Syncing here surfaces them before the
-        // rename can publish a truncated file; close alone discards its error.
-        file.sync_data().map_err(fail(PublishStage::Write))?;
-        file.set_permissions(Permissions::from_mode(PRIVATE_FILE_MODE))
-            .map_err(fail(PublishStage::Protect))?;
-        drop(file);
-        fs::rename(&tmp, dest).map_err(fail(PublishStage::Rename))
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
+    let mut prefix = OsString::from(dest.as_os_str());
+    prefix.push(".tmp.");
+    let mut tmp = TempFile::create(Path::new(&prefix)).map_err(fail(PublishStage::Create))?;
+    tmp.file()
+        .write_all(contents)
+        .map_err(fail(PublishStage::Write))?;
+    let sealed = tmp.seal(PRIVATE_FILE_MODE).map_err(|err| match err {
+        SealError::Sync(source) => fail(PublishStage::Write)(source),
+        SealError::Protect(source) => fail(PublishStage::Protect)(source),
+    })?;
+    sealed.persist(dest).map_err(fail(PublishStage::Rename))
 }
 
-/// Create `DEST.tmp.XXXXXXXX` beside `dest` with `O_EXCL`, retrying on
-/// collisions. Keeping the temporary in the destination directory keeps the
-/// final rename on one filesystem, which is what makes it atomic.
-fn create_sibling(dest: &Path) -> io::Result<(PathBuf, File)> {
-    for _ in 0..CREATE_ATTEMPTS {
-        let mut name = OsString::from(dest.as_os_str());
-        name.push(".tmp.");
-        name.push(random_suffix());
-        let tmp = PathBuf::from(name);
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(PRIVATE_FILE_MODE)
-            .open(&tmp)
-        {
-            Ok(file) => return Ok((tmp, file)),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
+/// A private temporary file this invocation created. Dropping it removes
+/// the file, so every early return leaves nothing behind; the only way to
+/// keep it is [`seal`](Self::seal) followed by [`SealedTempFile::persist`],
+/// which makes "renamed into place unsynced" unrepresentable.
+///
+/// Create it in the destination's directory: the final rename is atomic
+/// only within one filesystem.
+pub(crate) struct TempFile {
+    /// `None` once ownership moved to a [`SealedTempFile`].
+    path: Option<PathBuf>,
+    file: File,
+}
+
+/// A [`TempFile`] whose data is synced and whose final mode is set, ready
+/// to be renamed into place. Dropping it removes the file.
+pub(crate) struct SealedTempFile {
+    /// `None` once renamed into place.
+    path: Option<PathBuf>,
+}
+
+/// Which step of [`TempFile::seal`] failed.
+#[derive(Debug)]
+pub(crate) enum SealError {
+    /// The data could not be synced (a deferred write error).
+    Sync(io::Error),
+    /// The final mode could not be applied.
+    Protect(io::Error),
+}
+
+impl TempFile {
+    /// Create `PREFIX` followed by eight random characters with `O_EXCL`
+    /// and mode 0600, retrying on collisions.
+    pub(crate) fn create(prefix: &Path) -> io::Result<Self> {
+        for _ in 0..CREATE_ATTEMPTS {
+            let mut name = OsString::from(prefix.as_os_str());
+            name.push(random_suffix());
+            let path = PathBuf::from(name);
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(PRIVATE_FILE_MODE)
+                .open(&path)
+            {
+                Ok(file) => {
+                    return Ok(Self {
+                        path: Some(path),
+                        file,
+                    });
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "no unused temporary name",
+        ))
+    }
+
+    /// The open, writable file.
+    pub(crate) fn file(&mut self) -> &mut File {
+        &mut self.file
+    }
+
+    /// Sync the data, apply `mode` explicitly (a restrictive umask can strip
+    /// owner bits from the creation mode), and close the file. On failure
+    /// the temporary is removed.
+    pub(crate) fn seal(mut self, mode: u32) -> Result<SealedTempFile, SealError> {
+        sync(&self.file).map_err(SealError::Sync)?;
+        self.file
+            .set_permissions(Permissions::from_mode(mode))
+            .map_err(SealError::Protect)?;
+        // Closing after a sync cannot lose written data, so its error
+        // (which `File` discards) carries nothing the sync did not.
+        Ok(SealedTempFile {
+            path: self.path.take(),
+        })
+    }
+}
+
+impl SealedTempFile {
+    /// Rename the file over `dest`. On failure the temporary is removed.
+    pub(crate) fn persist(mut self, dest: &Path) -> io::Result<()> {
+        let path = self.path.as_ref().expect("set until persisted");
+        fs::rename(path, dest)?;
+        self.path = None;
+        Ok(())
+    }
+}
+
+/// Remove a temporary that was never persisted. A removal failure is
+/// ignored: the original error is what the caller reports, and the name is
+/// random, so a leftover cannot collide with later work.
+fn remove_leftover(path: Option<&PathBuf>) {
+    if let Some(path) = path {
+        let _ = fs::remove_file(path);
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        remove_leftover(self.path.as_ref());
+    }
+}
+
+impl Drop for SealedTempFile {
+    fn drop(&mut self) {
+        remove_leftover(self.path.as_ref());
+    }
+}
+
+/// Flush a file's data to the device before it is renamed into place.
+///
+/// Some filesystems (NFS, quota-limited ones) report ENOSPC, EDQUOT, or EIO
+/// only at sync or close; syncing surfaces them before a rename can publish
+/// a truncated file, where close would discard the error. On macOS the
+/// standard library's sync issues `F_FULLFSYNC`, a full device-cache flush
+/// that costs tens of milliseconds per file and buys power-loss durability
+/// this module does not claim, so plain `fsync(2)` is used there.
+fn sync(file: &File) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        loop {
+            // SAFETY: the descriptor is owned by `file` and open for the call.
+            if unsafe { libc::fsync(file.as_raw_fd()) } == 0 {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            // Retry a signal interruption, as the standard library does.
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
         }
     }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "no unused temporary name",
-    ))
+    #[cfg(not(target_os = "macos"))]
+    file.sync_data()
+}
+
+/// Why [`open_regular`] refused a path.
+#[derive(Debug)]
+pub(crate) enum OpenError {
+    /// The path names a symlink (refused, not followed), FIFO, device,
+    /// socket, or directory.
+    NotRegular,
+    /// The open or `fstat` failed for another reason.
+    Io(io::Error),
+}
+
+impl From<OpenError> for io::Error {
+    fn from(err: OpenError) -> Self {
+        match err {
+            OpenError::NotRegular => {
+                io::Error::new(io::ErrorKind::InvalidInput, "not a regular file")
+            }
+            OpenError::Io(err) => err,
+        }
+    }
+}
+
+/// Open `path` for reading only if it is a regular file, without following
+/// a final symlink, blocking on a FIFO, or acquiring a controlling
+/// terminal. The type is checked on the open descriptor, so the caller
+/// inspects the very file it will read.
+pub(crate) fn open_regular(path: &Path) -> Result<File, OpenError> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
+        .map_err(|err| match err.raw_os_error() {
+            // O_NOFOLLOW reports a final symlink as ELOOP.
+            Some(libc::ELOOP) => OpenError::NotRegular,
+            _ => OpenError::Io(err),
+        })?;
+    let meta = file.metadata().map_err(OpenError::Io)?;
+    if !meta.file_type().is_file() {
+        return Err(OpenError::NotRegular);
+    }
+    Ok(file)
 }
 
 /// Eight unpredictable characters.
@@ -349,6 +496,108 @@ mod tests {
         let suffix = random_suffix();
         assert_eq!(suffix.len(), SUFFIX_LEN);
         assert!(suffix.bytes().all(|b| SUFFIX_ALPHABET.contains(&b)));
+    }
+
+    #[test]
+    fn dropped_temp_file_is_removed() {
+        let dir = test_dir("tempfile-drop");
+        let tmp = TempFile::create(&dir.join("x.")).unwrap();
+        assert_eq!(entries(&dir).len(), 1);
+        drop(tmp);
+        assert_eq!(entries(&dir), Vec::<String>::new());
+    }
+
+    #[test]
+    fn dropped_sealed_temp_file_is_removed() {
+        let dir = test_dir("tempfile-sealed-drop");
+        let sealed = TempFile::create(&dir.join("x."))
+            .unwrap()
+            .seal(0o600)
+            .unwrap();
+        drop(sealed);
+        assert_eq!(entries(&dir), Vec::<String>::new());
+    }
+
+    #[test]
+    fn sealed_temp_file_gets_the_requested_mode() {
+        let dir = test_dir("tempfile-seal-mode");
+        TempFile::create(&dir.join("x."))
+            .unwrap()
+            .seal(0o700)
+            .unwrap()
+            .persist(&dir.join("out"))
+            .unwrap();
+        assert_eq!(
+            fs::metadata(dir.join("out")).unwrap().mode() & 0o7777,
+            0o700
+        );
+    }
+
+    #[test]
+    fn persisted_temp_file_is_kept_at_destination() {
+        let dir = test_dir("tempfile-persist");
+        let mut tmp = TempFile::create(&dir.join("x.")).unwrap();
+        tmp.file().write_all(b"data").unwrap();
+        tmp.seal(0o600).unwrap().persist(&dir.join("out")).unwrap();
+        assert_eq!(entries(&dir), ["out"]);
+        assert_eq!(fs::read(dir.join("out")).unwrap(), b"data");
+    }
+
+    #[test]
+    fn failed_persist_removes_the_temporary() {
+        let dir = test_dir("tempfile-persist-fail");
+        fs::create_dir(dir.join("out")).unwrap();
+        fs::write(dir.join("out").join("keep"), b"x").unwrap();
+        let sealed = TempFile::create(&dir.join("x."))
+            .unwrap()
+            .seal(0o600)
+            .unwrap();
+        assert!(sealed.persist(&dir.join("out")).is_err());
+        assert_eq!(entries(&dir), ["out"]);
+    }
+
+    #[test]
+    fn open_regular_reads_a_regular_file() {
+        let dir = test_dir("open-regular");
+        fs::write(dir.join("f"), b"x").unwrap();
+        assert!(open_regular(&dir.join("f")).is_ok());
+    }
+
+    #[test]
+    fn open_regular_refuses_a_symlink() {
+        let dir = test_dir("open-regular-link");
+        fs::write(dir.join("f"), b"x").unwrap();
+        std::os::unix::fs::symlink("f", dir.join("l")).unwrap();
+        assert!(matches!(
+            open_regular(&dir.join("l")),
+            Err(OpenError::NotRegular)
+        ));
+    }
+
+    #[test]
+    fn open_regular_reports_a_missing_file_as_io() {
+        let dir = test_dir("open-regular-missing");
+        assert!(matches!(
+            open_regular(&dir.join("absent")),
+            Err(OpenError::Io(err)) if err.kind() == io::ErrorKind::NotFound
+        ));
+    }
+
+    #[test]
+    fn open_regular_refuses_a_fifo_without_blocking() {
+        let dir = test_dir("open-regular-fifo");
+        let fifo = dir.join("p");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: c_path is a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        // Without O_NONBLOCK this open would wait forever for a writer.
+        assert!(matches!(open_regular(&fifo), Err(OpenError::NotRegular)));
+    }
+
+    #[test]
+    fn open_regular_refuses_a_directory() {
+        let dir = test_dir("open-regular-dir");
+        assert!(matches!(open_regular(&dir), Err(OpenError::NotRegular)));
     }
 
     #[test]

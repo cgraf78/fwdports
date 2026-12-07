@@ -25,8 +25,7 @@ static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
 pub fn test_dir(name: &str) -> PathBuf {
     let base = match std::env::var_os("FWDPORTS_TEST_TMPDIR") {
         Some(dir) => PathBuf::from(dir),
-        None => std::env::current_exe()
-            .expect("test executable path")
+        None => test_exe()
             .parent()
             .expect("test executable directory")
             .join("fwdports-test-tmp"),
@@ -38,6 +37,23 @@ pub fn test_dir(name: &str) -> PathBuf {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create test directory");
     dir
+}
+
+/// The running test executable.
+///
+/// Termux runs app binaries through Android's system linker
+/// (`/system/bin/linker64 PROGRAM ...`), so there `current_exe` names the
+/// read-only linker, not the test binary; argv[0] still names the program.
+/// Everywhere else `current_exe` is the reliable source.
+fn test_exe() -> PathBuf {
+    let exe = std::env::current_exe().expect("test executable path");
+    let via_linker = exe
+        .file_name()
+        .is_some_and(|name| name.as_encoded_bytes().starts_with(b"linker"));
+    match std::env::args_os().next() {
+        Some(arg0) if via_linker => PathBuf::from(arg0),
+        _ => exe,
+    }
 }
 
 /// Remove directories left by earlier test processes that have exited.
@@ -88,7 +104,7 @@ pub fn isolated(name: &str, body: impl FnOnce()) {
     // ran exactly one test: a filter that matches nothing (a misspelled
     // `isolated_test!` name) also exits 0. A pipe also keeps a file-size
     // limit set by the body from failing the harness's own output.
-    let output = Command::new(std::env::current_exe().expect("test executable path"))
+    let output = Command::new(test_exe())
         .args([name, "--exact", "--test-threads=1", "--nocapture"])
         .env(ISOLATED_TEST_ENV, name)
         .stderr(Stdio::inherit())

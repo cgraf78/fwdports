@@ -134,7 +134,11 @@ fn unexecutable_fifo_is_skipped_like_any_non_executable() {
 fn make_fifo(path: &Path, mode: u32) {
     let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
     // SAFETY: c_path is a valid NUL-terminated path.
-    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), mode) }, 0);
+    // `mode_t` is 16 bits on macOS and 32 elsewhere.
+    assert_eq!(
+        unsafe { libc::mkfifo(c_path.as_ptr(), mode as libc::mode_t) },
+        0
+    );
     // Explicitly, since the creation mode is filtered by the umask.
     chmod(path, mode);
 }

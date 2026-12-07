@@ -14,8 +14,10 @@ set -euo pipefail
 target_dir=${RUNNER_TEMP:?RUNNER_TEMP must be set}/fwdports-termux-target
 stage=.termux-ci/tests
 
+# json-render-diagnostics keeps compiler errors readable on stderr; plain
+# json would hide them inside the captured artifact stream.
 artifacts=$(cargo test --locked --no-run --target "$RUST_TARGET" \
-  --target-dir "$target_dir" --message-format=json)
+  --target-dir "$target_dir" --message-format=json-render-diagnostics)
 # Keep only test harnesses. `--no-run` also reports ordinary binary targets
 # with an executable path, and running those with no arguments is not a test.
 executables=$(printf '%s\n' "$artifacts" |

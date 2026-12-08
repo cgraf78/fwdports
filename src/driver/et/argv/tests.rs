@@ -3,7 +3,7 @@
 //! `target_grammar_case`.
 
 use super::*;
-use crate::driver::et::tests::{check, id, records, set};
+use crate::driver::et::tests::{check, id, other_leg, records, set};
 use crate::driver::tests::{Bin, chmod};
 use crate::test_support::test_dir;
 use std::path::PathBuf;
@@ -23,7 +23,7 @@ fn keyed(record: &Record, matches: impl Fn(&str) -> bool) -> bool {
     matches!(record, Record::Set { key, .. } if matches(key.as_str()))
 }
 
-fn edge(records: &[Record], log: &Path) -> Result<Launch, ArgvError> {
+fn edge(records: &[Record], log: &Path) -> Result<Launch<OsString>, ArgvError> {
     build(records, &id("edge"), None, log)
 }
 
@@ -42,6 +42,35 @@ fn with(key: &str, value: &str) -> Vec<Record> {
             _ => record,
         })
         .collect()
+}
+
+#[test]
+fn every_option_passed_is_a_probed_capability() {
+    // `resolve` refuses a client whose help lacks one, so an option added
+    // here without probing for it would reach an ET that ignores it.
+    let (_runtime, log) = log_dir("et-argv-capabilities");
+    let launch = edge(&records(18080), &log).unwrap();
+    let options = launch
+        .argv
+        .iter()
+        .filter_map(|a| a.to_str())
+        .filter(|a| a.starts_with("--"))
+        .map(|a| a.split('=').next().unwrap());
+    for option in options.chain(["--jumphost"]) {
+        assert!(
+            crate::driver::et::CAPABILITIES.contains(&option),
+            "{option}"
+        );
+    }
+}
+
+#[test]
+fn other_legs_records_are_ignored() {
+    let (_runtime, log) = log_dir("et-argv-other-leg");
+    let alone = edge(&records(18080), &log).unwrap();
+    let mut shared = records(18080);
+    shared.extend(other_leg(18081));
+    assert_eq!(edge(&shared, &log).unwrap(), alone);
 }
 
 #[test]
@@ -119,6 +148,23 @@ fn an_existing_private_log_directory_is_reused() {
 }
 
 #[test]
+fn a_non_utf8_log_path_is_created_and_published_byte_for_byte() {
+    use std::ffi::OsStr;
+    let (runtime, _) = log_dir("et-argv-raw-path");
+    let log = runtime.join(OsStr::from_bytes(b"log-\xff"));
+    let argv = runtime.join("argv");
+    edge(&records(18080), &log)
+        .unwrap()
+        .publish(&argv, &runtime.join("target"))
+        .unwrap();
+    assert_eq!(
+        fs::read(argv).unwrap().split(|&b| b == b'\n').nth(2),
+        Some(log.as_os_str().as_bytes())
+    );
+    assert!(log.is_dir());
+}
+
+#[test]
 fn a_repeated_local_forward_is_refused() {
     let mut records = records(18080);
     records.push(set("local-forward", "127.0.0.1:18081:127.0.0.1:8081"));
@@ -135,6 +181,17 @@ fn a_repeated_remote_forward_is_refused() {
     assert_eq!(
         err(&records).to_string(),
         "ET supports at most one remote-forward per leg"
+    );
+}
+
+#[test]
+fn a_malformed_repeat_reports_its_syntax_first() {
+    // Bash checked each forward's syntax before counting it.
+    let mut records = records(18080);
+    records.push(set("local-forward", "18081:127.0.0.1:8081"));
+    assert_eq!(
+        err(&records).to_string(),
+        "ET local-forward must use four-part network syntax"
     );
 }
 

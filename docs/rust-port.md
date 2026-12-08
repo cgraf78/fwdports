@@ -60,8 +60,8 @@ with the runner in slice 8, which decides how a gate reaches the binary.
 The digest covers what OpenSSH expands for the gate's arguments, which
 does not include a remote command or options such as `-E`, so the runner
 must pass the gate the generation's own published argv and target rather
-than arguments it receives, and must exec under umask 077 as Bash's gate
-script ran.
+than arguments it receives. The command a passed gate returns sets umask
+077 in the child, as Bash's gate script did before its exec.
 
 Slice 7 ports ET resolution, argv construction, the ProxyJump route, the
 SSH bootstrap gates, the `et` leg's preparation and dependency check, and
@@ -69,8 +69,14 @@ the ET launch gate and bootstrap shim as functions of the binary. As with
 the SSH gate, the generation-local executables that enter them (Bash's
 copied `et-gate` and `et-bin/ssh`) are published with the runner in slice
 8; preparation creates the shim and temporary directories, and the launch
-gate refuses a generation whose shim is missing. The assertions on the
-recorded driver kind and those two executables move with them.
+gate refuses a generation whose shim is missing. ET and the bootstrap SSH
+run under umask 077, set by the commands the gates return. The shim entry
+must find its runtime from its own location (the parent of the `et-bin`
+directory holding it), as Bash's wrapper did, never from the environment
+ET passes down, which a launch does not set and would otherwise name
+another generation's gates. The assertions on the recorded driver kind,
+on those two executables, and on ET's exit status passing through the
+launch move with them.
 
 Generation-time helpers that Bash ships as separate scripts (the SSH, ET, and
 ettun gates, the ET SSH wrapper, the built-in runner, and the Darwin session
@@ -160,14 +166,17 @@ contract was stricter in Bash than written, which the table says.
 | SSH gate identity | The SSH and ET gates compared the `ssh` or `et` file's device, inode, mode, size, and whole-second modification time | It also compares the owner, the sub-second modification time, and the change time, so a replacement that restores the old metadata, or a `chmod` and back, is drift too |
 | Duplicate local ports | Built-in local forwards were compared as written, so `8080` and `08080` passed as different ports although both bind 8080 | Ports are compared as numbers, and the diagnostic names the port in plain decimal (`local forward port 8080 is claimed more than once`, where Bash echoed `08080`) |
 | autossh version record | The whole `autossh -V` output was recorded, so a multi-line answer broke the one-line `version` record | The first line naming autossh is recorded, without trailing whitespace; output that is not UTF-8 is read lossily |
-| Unrecordable executable paths | An `ssh` or autossh path containing a newline was written into its record and split it | Resolution refuses it (`OpenSSH executable path cannot be recorded`) |
+| Unrecordable executable paths | An `ssh`, autossh, or `et` path containing a newline was written into its record and split it | Resolution refuses it (`OpenSSH executable path cannot be recorded`, `Eternal Terminal executable path cannot be recorded`) |
 | Dependency diagnostics | An unavailable `ssh` or `et` reported only the requested name; an autossh that could not be inspected, an ET binary that could not be hashed, an ET log directory or runtime directory that could not be created, and a write of an ET record failed silently or with only the tool's error | The cause is reported (`OpenSSH executable is not available: ssh: executable not found`, `autossh is not available: executable not found`, `cannot identify autossh executable`, `Eternal Terminal executable is not available: et: executable not found`, `cannot hash Eternal Terminal executable: ERROR`, `cannot create ET log directory: ERROR`, `cannot prepare ET runtime directories: ERROR`, `cannot write ET launch: ERROR`) |
 | Version probes | `ssh -V`, `autossh -V`, `ssh -G`, `et --version`, and `et --help` inherited the caller's standard input | They run with no input, so a probe can never read from or block on the user's terminal |
 | Oversized OpenSSH versions | A version number beyond signed 64 bits wrapped in Bash's arithmetic to an arbitrary value, usually negative and so refused, sometimes positive and accepted | Any number beyond signed 64 bits is refused (`OpenSSH 7.6 or newer is required`) |
 | SSH gate records and arguments | The gate followed a symlink at `ssh-identity` or `ssh-digest`, and passed arguments that are not text through to `ssh -G` | A linked record is binary drift, and an argument that is not text (the argv grammar is ASCII) is configuration drift |
 | ET gate records | The ET launch gate and the bootstrap shim followed a symlink at `et-source`, `et-target`, `et-argv`, or `et-ssh-argv` (only the route file was checked), and the shim exited 70 without a message when they were unusable | A linked record is binary drift (`et-source`) or generation drift; the shim reports `ET SSH bootstrap files are unusable`, still with status 70 |
 | ET log path | A log path holding a tab or line break was written into `et-argv`, which the launch gate then refused as generation drift | Preparation refuses it (`ET log path cannot be recorded`) |
-| ET version output | `et --version` and `et --help` were read with stdout and stderr interleaved | stdout is read before stderr; ET answers on one stream, and output on both is refused by the whole-output version match either way |
+| ET version output | `et --version` and `et --help` were read with stdout and stderr interleaved | stdout is read before stderr. ET answers on one stream; for `--version` output on both is refused by the whole-output match either way, and the `--help` check looks for each option on its own, so the order cannot matter |
+| ET runtime path | A runtime below a state directory whose name holds `:` split ET's `PATH` there, so ET found the ambient `ssh` instead of the shim and bootstrapped with no hardening and no gate | Preparation refuses the runtime (`ET runtime path cannot lead PATH: it must be absolute without ':'`), and the launch gate treats one as generation drift |
+| ET bootstrap shim shape | A direct-route call needed only two arguments, and the hardened options were whatever `et-ssh-argv` held | The destination may not be empty or start with `-`, the remote command may not be empty (as for a ProxyJump call), and `et-ssh-argv` must hold exactly the compiled-in options; anything else fails closed |
+| ET `PATH` fallback | With `PATH` unset, `${PATH:-/usr/bin:/bin}` gave Bash's compiled-in default, which on some builds includes `.` | `/usr/bin:/bin` follows the shim directory whether `PATH` is unset or empty |
 | Loopback listener probe | `nc -z` decided whether an empty or failed inspection hid a listener, and whether eviction had freed the port; without `nc` the probe reported the port closed, so eviction succeeded even with a listener still bound | A native TCP connection to `127.0.0.1` decides, so the probe always runs; diagnostics say `listener details (connect)` instead of `(nc)` |
 | `/proc` listener lookup | Eviction's fallback needed `ls` and parsed its listing of `/proc/*/fd` | `/proc` is read directly, so the fallback needs no `ls` |
 | Eviction diagnostics | Inspector failures and surviving PIDs were printed as they happened, even when a later phase reclaimed the port | Only a failed eviction is reported: the surviving PIDs if any were seen, otherwise that the listener has no visible PID, followed by the inspector failure when there was one |

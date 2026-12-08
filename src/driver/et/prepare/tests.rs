@@ -3,7 +3,7 @@
 //! and `publication_rollback_case`.
 
 use super::*;
-use crate::driver::et::tests::{Fakes, id, records, set};
+use crate::driver::et::tests::{Fakes, id, other_leg, records, set};
 use crate::driver::ssh::gate;
 use crate::driver::tests::reserved_port;
 use std::net::TcpListener;
@@ -123,6 +123,24 @@ fn the_override_replaces_the_host_everywhere() {
 }
 
 #[test]
+fn a_runtime_with_a_colon_is_refused_before_anything_is_written() {
+    let scene = Scene::new("et-prepare-colon");
+    let runtime = scene.fakes.runtime("run:time");
+    let err = prepare(
+        &records(scene.port),
+        &id("edge"),
+        &runtime,
+        None,
+        &scene.commands,
+        &scene.fakes.bin.ctx,
+        &scene.tools,
+    )
+    .unwrap_err();
+    assert!(matches!(err, PrepareError::RuntimePath), "{err:?}");
+    assert_eq!(fs::read_dir(&runtime).unwrap().count(), 0);
+}
+
+#[test]
 fn an_unresolvable_client_stops_before_anything_is_written() {
     let mut scene = Scene::new("et-prepare-no-et");
     scene.commands.et = scene.fakes.bin.root.join("missing").into_os_string();
@@ -154,6 +172,27 @@ fn an_occupied_port_stops_before_the_bootstrap() {
     assert!(matches!(err, PrepareError::Port(_)), "{err:?}");
     assert!(scene.has(files::ARGV), "the launch is published first");
     assert!(!scene.has(files::SSH_ARGV));
+}
+
+#[test]
+fn only_the_leg_s_own_local_forwards_are_preflighted() {
+    // Another leg's local forward, and this leg's remote forward, may name
+    // a port that is taken here.
+    let scene = Scene::new("et-prepare-other-forwards");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let taken = listener.local_addr().unwrap().port();
+    let mut shared: Vec<Record> = records(scene.port)
+        .into_iter()
+        .map(|record| match &record {
+            Record::Set { key, .. } if key.as_str() == "remote-forward" => set(
+                "remote-forward",
+                &format!("127.0.0.1:{taken}:127.0.0.1:9090"),
+            ),
+            _ => record,
+        })
+        .collect();
+    shared.extend(other_leg(taken));
+    scene.prepare(&shared).unwrap();
 }
 
 #[test]

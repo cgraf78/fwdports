@@ -2,10 +2,11 @@
 
 use crate::config::{Identifier, Record};
 use crate::driver::ET;
+use crate::driver::keys::{HOST, LOCAL_FORWARD, REMOTE_FORWARD};
 use crate::driver::launch::Launch;
-use crate::driver::ports::LOCAL_FORWARD;
-use crate::driver::ssh::argv::{ForwardKind, driver};
+use crate::driver::{ForwardKind, driver};
 use crate::pathtext;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
 use std::io;
@@ -13,12 +14,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-/// The option keys an ET leg accepts.
-mod key {
-    pub const HOST: &str = "host";
-    pub const PORT: &str = "port";
-    pub const REMOTE_FORWARD: &str = "remote-forward";
-}
+/// The ET server port option key, which only this driver reads.
+const PORT: &str = "port";
 
 /// Why an ET leg's argv could not be built.
 #[derive(Debug)]
@@ -53,16 +50,12 @@ pub enum ArgvError {
 
 impl fmt::Display for ArgvError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let name = |kind: &ForwardKind| match kind {
-            ForwardKind::Local => "local-forward",
-            ForwardKind::Remote => "remote-forward",
-        };
         match self {
             Self::Forward(kind) => {
-                write!(f, "ET {} must use four-part network syntax", name(kind))
+                write!(f, "ET {} must use four-part network syntax", kind.key())
             }
             Self::RepeatedForward(kind) => {
-                write!(f, "ET supports at most one {} per leg", name(kind))
+                write!(f, "ET supports at most one {} per leg", kind.key())
             }
             Self::UnknownKey(leg, key) => write!(f, "unknown ET key for leg {leg}: {key}"),
             Self::NotEt(leg) => write!(f, "leg is not an ET driver: {leg}"),
@@ -194,7 +187,7 @@ pub fn build(
     leg: &Identifier,
     target_override: Option<&str>,
     log_dir: &Path,
-) -> Result<Launch, ArgvError> {
+) -> Result<Launch<OsString>, ArgvError> {
     let (mut host, mut server_port_text) = (None, None);
     let (mut local, mut remote) = (None, None);
     for record in records {
@@ -206,10 +199,10 @@ pub fn build(
         }
         let value = value.as_str();
         match key.as_str() {
-            key::HOST => host = Some(value),
-            key::PORT => server_port_text = Some(value),
+            HOST => host = Some(value),
+            PORT => server_port_text = Some(value),
             LOCAL_FORWARD => claim(&mut local, value, ForwardKind::Local)?,
-            key::REMOTE_FORWARD => claim(&mut remote, value, ForwardKind::Remote)?,
+            REMOTE_FORWARD => claim(&mut remote, value, ForwardKind::Remote)?,
             _ => return Err(ArgvError::UnknownKey(leg.clone(), key.clone())),
         }
     }
@@ -247,14 +240,14 @@ pub fn build(
     }
     let log_dir = private_log_dir(log_dir)?;
 
-    let mut argv: Vec<String> = [
-        "--no-terminal",
-        "--logdir",
+    let mut argv: Vec<OsString> = [
+        OsStr::new("--no-terminal"),
+        OsStr::new("--logdir"),
         log_dir,
-        "--logtostdout",
-        "--telemetry=false",
+        OsStr::new("--logtostdout"),
+        OsStr::new("--telemetry=false"),
     ]
-    .map(str::to_owned)
+    .map(OsStr::to_owned)
     .into();
     let options = [
         ("--port", server_port_text),
@@ -263,7 +256,7 @@ pub fn build(
     ];
     for (option, value) in options {
         if let Some(value) = value {
-            argv.extend([option.to_owned(), value.to_owned()]);
+            argv.extend([OsString::from(option), OsString::from(value)]);
         }
     }
     Ok(Launch {
@@ -306,8 +299,8 @@ fn checked(records: &[Record], leg: &Identifier, spec: &str) -> bool {
 }
 
 /// Create `log_dir` private if needed, after checking that it and its
-/// parent are real directories, and return it as text for the argv.
-fn private_log_dir(log_dir: &Path) -> Result<&str, ArgvError> {
+/// parent are real directories, preserving its bytes for the argv.
+fn private_log_dir(log_dir: &Path) -> Result<&OsStr, ArgvError> {
     let bytes = log_dir.as_os_str().as_bytes();
     let parent = pathtext::dirname(bytes);
     let real_dir = |path: &Path| fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
@@ -318,10 +311,9 @@ fn private_log_dir(log_dir: &Path) -> Result<&str, ArgvError> {
         return Err(ArgvError::LogParent);
     }
     // ET's options are one argv line each.
-    let text = log_dir
-        .to_str()
-        .filter(|t| !t.contains(['\n', '\r', '\t']))
-        .ok_or(ArgvError::UnrecordableLog)?;
+    if bytes.iter().any(|b| b"\n\r\t\0".contains(b)) {
+        return Err(ArgvError::UnrecordableLog);
+    }
     match fs::symlink_metadata(log_dir) {
         Ok(meta) if meta.is_dir() => {}
         Ok(_) => return Err(ArgvError::LogPath),
@@ -331,7 +323,7 @@ fn private_log_dir(log_dir: &Path) -> Result<&str, ArgvError> {
         Err(err) => return Err(ArgvError::LogDir(err)),
     }
     fs::set_permissions(log_dir, fs::Permissions::from_mode(0o700)).map_err(ArgvError::LogDir)?;
-    Ok(text)
+    Ok(log_dir.as_os_str())
 }
 
 #[cfg(test)]

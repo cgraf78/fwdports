@@ -74,29 +74,29 @@ pub fn plan(ssh: &Path, target: &str) -> Result<Option<Route>, RouteError> {
     const NO_ARGS: [&str; 0] = [];
     let expansion = expand(ssh, &NO_ARGS, target).ok_or(RouteError::Config)?;
     let [user, proxyjump, proxycommand] = values(&expansion, ["user", "proxyjump", "proxycommand"]);
-    if !set(proxyjump) {
+    if !set(&proxyjump) {
         return Ok(None);
     }
-    if set(proxycommand) {
+    if set(&proxycommand) {
         return Err(RouteError::WithProxyCommand);
     }
-    if !word(proxyjump, b"_.-") {
+    if !word(&proxyjump, b"_.-") {
         return Err(RouteError::NotOneAlias);
     }
-    if !word(user, b"._-") {
+    if !word(&user, b"._-") {
         return Err(RouteError::DestinationUser);
     }
-    let jump = expand(ssh, &NO_ARGS, proxyjump).ok_or(RouteError::JumpConfig)?;
+    let jump = expand(ssh, &NO_ARGS, &proxyjump).ok_or(RouteError::JumpConfig)?;
     let [jump_user, hostname, port, nested_jump, nested_command] = values(
         &jump,
         ["user", "hostname", "port", "proxyjump", "proxycommand"],
     );
-    if set(nested_jump) || set(nested_command) {
+    if set(&nested_jump) || set(&nested_command) {
         return Err(RouteError::Nested);
     }
     // ET's relay call names `USER@HOSTNAME` with no port, so only the
     // default port can be the endpoint the jump alias means.
-    if !word(jump_user, b"._-") || !word(hostname, b"._%-") || port != "22" {
+    if !word(&jump_user, b"._-") || !word(&hostname, b"._%-") || port != "22" {
         return Err(RouteError::Endpoint);
     }
     let destination = if target.contains('@') {
@@ -107,7 +107,7 @@ pub fn plan(ssh: &Path, target: &str) -> Result<Option<Route>, RouteError> {
     Ok(Some(Route {
         target: target.to_owned(),
         destination,
-        jump_selector: proxyjump.to_owned(),
+        jump_selector: proxyjump,
         jump_endpoint: format!("{jump_user}@{hostname}"),
     }))
 }
@@ -115,14 +115,19 @@ pub fn plan(ssh: &Path, target: &str) -> Result<Option<Route>, RouteError> {
 /// The last value of each of `keys` in an `ssh -G` expansion, empty when
 /// absent. Only complete lines count, as Bash's `while read` loop read
 /// them; OpenSSH ends every line.
-fn values<'a, const N: usize>(expansion: &'a [u8], keys: [&str; N]) -> [&'a str; N] {
-    let mut found = [""; N];
-    let text = std::str::from_utf8(expansion).unwrap_or("");
+///
+/// The expansion is read lossily, as Bash's `read` took raw bytes: a
+/// stray non-UTF-8 byte in an unrelated setting (an `IdentityFile` path,
+/// say) must not hide the route. A value that is not ASCII fails the
+/// grammar checks that follow either way.
+fn values<const N: usize>(expansion: &[u8], keys: [&str; N]) -> [String; N] {
+    let mut found: [String; N] = std::array::from_fn(|_| String::new());
+    let text = String::from_utf8_lossy(expansion);
     let complete = text.rfind('\n').map_or("", |end| &text[..end]);
     for line in complete.split('\n') {
         let (keyword, value) = setting(line);
         if let Some(at) = keys.iter().position(|k| *k == keyword) {
-            found[at] = value;
+            value.clone_into(&mut found[at]);
         }
     }
     found
@@ -214,17 +219,16 @@ pub fn read(path: &Path, target: &str) -> Result<Option<Route>, Unbound> {
 /// ${kind:-} ]]` loop read: every newline-terminated line, empty ones
 /// included, and an unterminated last line only if it has a key.
 fn records(bytes: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+    // With no newline there is no terminated body at all: an empty one
+    // would still split into one empty record.
     let (body, last) = match bytes.iter().rposition(|b| *b == b'\n') {
-        Some(end) => (&bytes[..end], &bytes[end + 1..]),
-        None => (&bytes[..0], bytes),
-    };
-    let terminated = if bytes.contains(&b'\n') {
-        Some(record::fields(body))
-    } else {
-        None
+        Some(end) => (Some(&bytes[..end]), &bytes[end + 1..]),
+        None => (None, bytes),
     };
     let unterminated = record::fields(last).filter(|(key, _)| !key.is_empty());
-    terminated.into_iter().flatten().chain(unterminated)
+    body.into_iter()
+        .flat_map(record::fields)
+        .chain(unterminated)
 }
 
 #[cfg(test)]

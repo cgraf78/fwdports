@@ -2,12 +2,10 @@
 //! `ambient_policy_case` through the gates it prepares.
 
 use super::*;
-use crate::driver::et::tests::Fakes;
+use crate::driver::et::tests::{Fakes, JUMP, JUMP_ENDPOINT, TARGET};
+use crate::driver::ssh::config::Ambient;
 use std::ffi::OsString;
 use std::fs;
-
-const TARGET: &str = "hostname gateway.example.net\nuser example\nport 22\nproxyjump jump\n";
-const JUMP: &str = "hostname jump.example.net\nuser jumper\nport 22\n";
 
 fn args(list: &[&str]) -> Vec<OsString> {
     list.iter().map(OsString::from).collect()
@@ -67,10 +65,7 @@ fn the_hardened_options_refuse_sharing_forwards_and_commands() {
 
 #[test]
 fn a_jump_route_binds_each_endpoint() {
-    let fakes = Fakes::new("et-bootstrap-jump");
-    fakes.configure("edge-alias", TARGET);
-    fakes.configure("jump", JUMP);
-    fakes.configure("jumper@jump.example.net", JUMP);
+    let fakes = Fakes::routed("et-bootstrap-jump");
     let runtime = fakes.runtime("runtime");
     prepare(&runtime, "edge-alias", &fakes.commands(), &fakes.bin.ctx).unwrap();
     assert!(
@@ -117,13 +112,45 @@ fn ambient_settings_et_cannot_carry_are_refused() {
             &fakes.bin.ctx,
         )
         .unwrap_err();
-        let refused = matches!(&err, BootstrapError::Config(_) | BootstrapError::Route(_));
-        assert!(refused, "{line}: {err:?}");
+        assert!(matches!(&err, BootstrapError::Config(_)), "{line}: {err:?}");
         assert!(
             !runtime
                 .join(files::AMBIENT_GATE)
                 .join(gate::DIGEST_FILE)
                 .exists()
+        );
+    }
+}
+
+#[test]
+fn every_routed_gate_refuses_what_et_cannot_carry() {
+    // The hardened options hide some ambient settings (`ForwardAgent=no`
+    // overrides `forwardagent yes`), so each endpoint's own policy is the
+    // only defence; `setenv` is refused under the ET policies alone.
+    for (name, text, gate_name) in [
+        ("edge-alias", TARGET, files::AMBIENT_GATE),
+        ("jump", JUMP, files::JUMP_AMBIENT_GATE),
+        ("example@edge-alias", TARGET, files::BOOTSTRAP_GATE),
+        (
+            "jumper@jump.example.net",
+            JUMP_ENDPOINT,
+            files::JUMP_BOOTSTRAP_GATE,
+        ),
+    ] {
+        let fakes = Fakes::routed("et-bootstrap-routed-policy");
+        fakes.configure(name, &format!("{text}setenv SAMPLE=value\n"));
+        let runtime = fakes.runtime("runtime");
+        let err = prepare(&runtime, "edge-alias", &fakes.commands(), &fakes.bin.ctx).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                BootstrapError::Config(ConfigError::Ambient(Ambient::SetEnv))
+            ),
+            "{name}: {err:?}"
+        );
+        assert!(
+            !runtime.join(gate_name).join(gate::DIGEST_FILE).exists(),
+            "{name}"
         );
     }
 }

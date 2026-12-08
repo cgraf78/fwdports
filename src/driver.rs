@@ -9,6 +9,7 @@ pub mod listeners;
 pub mod ports;
 pub mod ssh;
 
+use crate::config::{Identifier, Record};
 use crate::executable::{self, ExecutableError};
 use crate::trust::TrustContext;
 use std::ffi::{OsStr, OsString};
@@ -36,6 +37,43 @@ pub const BUILTIN: [&str; 4] = [SSH, AUTOSSH, ET, ETTUN];
 /// Whether `driver` names a built-in driver.
 pub fn is_builtin(driver: &str) -> bool {
     BUILTIN.contains(&driver)
+}
+
+/// The option keys more than one built-in driver reads.
+pub mod keys {
+    /// The destination.
+    pub const HOST: &str = "host";
+    /// A local forward.
+    pub const LOCAL_FORWARD: &str = "local-forward";
+    /// A remote forward.
+    pub const REMOTE_FORWARD: &str = "remote-forward";
+}
+
+/// Which forward a refusal concerns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForwardKind {
+    /// `local-forward`.
+    Local,
+    /// `remote-forward`.
+    Remote,
+}
+
+impl ForwardKind {
+    /// The option key the forward is set with.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Local => keys::LOCAL_FORWARD,
+            Self::Remote => keys::REMOTE_FORWARD,
+        }
+    }
+}
+
+/// `leg`'s driver: its last `leg` record, as Bash's loop left it.
+pub(crate) fn driver<'a>(records: &'a [Record], leg: &Identifier) -> Option<&'a str> {
+    records.iter().rev().find_map(|record| match record {
+        Record::Leg { leg: l, driver } if l == leg => Some(driver.as_str()),
+        _ => None,
+    })
 }
 
 /// The dependency executables a leg asks for, as the environment selects
@@ -125,7 +163,10 @@ fn vet(meta: &fs::Metadata, ctx: &TrustContext) -> Result<(), Vetting> {
 /// their reading: one owner for the keys and the line format that the
 /// resolvers write and the SSH gate reads back.
 mod record {
-    use std::path::Path;
+    use crate::trust::{self, FileIdentity};
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
 
     /// The canonical executable path.
     pub const PATH: &str = "path";
@@ -163,6 +204,36 @@ mod record {
         })
     }
 
+    /// The `path`, `identity`, and `digest` values of the executable
+    /// record at `file`, read without following a link. The last of each
+    /// wins, as Bash's loop left them; the path and identity must be
+    /// non-empty, and the identity and digest text.
+    pub fn executable(file: &Path) -> Option<(PathBuf, String, Option<String>)> {
+        let bytes = crate::runtime::read_regular(file).ok()?;
+        let (mut path, mut identity, mut digest) = (None, None, None);
+        for (key, value) in fields(&bytes) {
+            let text = || std::str::from_utf8(value).ok().map(str::to_owned);
+            if key == PATH.as_bytes() {
+                path = Some(PathBuf::from(OsStr::from_bytes(value)));
+            } else if key == IDENTITY.as_bytes() {
+                identity = text();
+            } else if key == DIGEST.as_bytes() {
+                digest = text();
+            }
+        }
+        let path = path.filter(|p| !p.as_os_str().is_empty())?;
+        let identity = identity.filter(|i| !i.is_empty())?;
+        Some((path, identity, digest))
+    }
+
+    /// Whether the executable at `path` still has the recorded
+    /// `identity`, which covers its inode, owner, mode, size, and times.
+    pub fn unchanged(path: &Path, identity: &str) -> bool {
+        path.is_file()
+            && trust::is_executable(path)
+            && FileIdentity::lstat(path).is_ok_and(|now| now.record() == identity)
+    }
+
     fn trim_tabs(bytes: &[u8]) -> &[u8] {
         let start = bytes
             .iter()
@@ -197,6 +268,22 @@ fn probe(path: &Path) -> Command {
     let mut command = Command::new(path);
     command.env("LC_ALL", "C").stdin(Stdio::null());
     command
+}
+
+/// Make `command` run its program under umask 077, as Bash's gate
+/// scripts set it before their exec: whatever the caller's umask, the
+/// files a gated transport creates (logs, temporary files, sockets) are
+/// then private to the user.
+fn private_umask(command: &mut Command) -> &mut Command {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: umask(2) cannot fail and is async-signal-safe, so it may run
+    // in the child between fork and exec.
+    unsafe {
+        command.pre_exec(|| {
+            libc::umask(0o077);
+            Ok(())
+        })
+    }
 }
 
 /// Run `path ARGS` as a [`probe`], capturing its output.

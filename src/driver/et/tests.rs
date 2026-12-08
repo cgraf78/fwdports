@@ -49,10 +49,48 @@ pub(crate) fn records(local_port: u16) -> Vec<Record> {
     ]
 }
 
+/// Another `et` leg, `other`, whose records must never leak into
+/// `edge`'s: its own host and server port, forwards bound at `port`, and
+/// a key the ET driver does not know.
+pub(crate) fn other_leg(port: u16) -> Vec<Record> {
+    let set = |key: &str, value: &str| Record::Set {
+        leg: id("other"),
+        key: id(key),
+        value: Value::parse(value).unwrap(),
+    };
+    vec![
+        Record::Leg {
+            leg: id("other"),
+            driver: id("et"),
+        },
+        set("host", "other.example.com"),
+        set("port", "2299"),
+        set("local-forward", &format!("127.0.0.1:{port}:127.0.0.1:80")),
+        set("remote-forward", "127.0.0.1:19091:127.0.0.1:91"),
+        set("identity-file", "/tmp/id"),
+    ]
+}
+
+/// The routed fixture's view of the destination alias: it jumps through
+/// `jump`.
+pub(crate) const TARGET: &str =
+    "hostname gateway.example.net\nuser example\nport 22\nproxyjump jump\n";
+
+/// The routed fixture's view of the jump alias.
+pub(crate) const JUMP: &str = "hostname jump.example.net\nuser jumper\nport 22\n";
+
+/// The routed fixture's view of the jump endpoint the alias expands to,
+/// which differs from the alias's, so a gate bound to the wrong one of
+/// the two is caught.
+pub(crate) const JUMP_ENDPOINT: &str =
+    "hostname jump.example.net\nuser jumper\nport 22\nhostkeyalias jump-endpoint\n";
+
 /// A fixture with a fake ET client and a fake OpenSSH whose `ssh -G`
 /// prints, for the last argument that names a file in `config/`, that
-/// file, and otherwise `effective`. Every `-G` call's arguments are
-/// appended to `ssh-log`, and any other call to `launches`.
+/// file, and otherwise `effective`. The value after `-J` is not a
+/// destination: as real OpenSSH does, it replaces the file's
+/// `proxyjump`. Every `-G` call's arguments are appended to `ssh-log`,
+/// and any other call to `launches`.
 pub(crate) struct Fakes {
     pub bin: Bin,
     pub et: PathBuf,
@@ -74,10 +112,16 @@ impl Fakes {
             &format!(
                 "case $1 in\n\
                  -V) echo 'OpenSSH_9.9p1 test' >&2 ;;\n\
-                 -G) cfg='{root}/effective'\n\
-                     for a; do [ -f '{root}/config/'\"$a\" ] && cfg='{root}/config/'\"$a\"; done\n\
+                 -G) cfg='{root}/effective'; jump=; prev=\n\
+                     for a; do\n\
+                       if [ \"$prev\" = -J ]; then jump=$a\n\
+                       elif [ -f '{root}/config/'\"$a\" ]; then cfg='{root}/config/'\"$a\"; fi\n\
+                       prev=$a\n\
+                     done\n\
                      printf '%s\\n' \"$@\" >>'{root}/ssh-log'\n\
-                     cat \"$cfg\" ;;\n\
+                     if [ -n \"$jump\" ]; then\n\
+                       grep -v '^proxyjump ' \"$cfg\"; echo \"proxyjump $jump\"\n\
+                     else cat \"$cfg\"; fi ;;\n\
                  *) echo \"$*\" >>'{root}/launches' ;;\n\
                  esac\n"
             ),
@@ -89,9 +133,11 @@ impl Fakes {
     }
 
     /// Rewrite the fake ET to answer `--version` with `version` and
-    /// `--help` with `capabilities`, one per line.
+    /// `--help` with `capabilities`, one per line. A launch, which starts
+    /// with `--no-terminal`, creates `et-ran`.
     pub fn write_et(&self, version: &str, capabilities: &[&str]) {
-        let help: String = capabilities.iter().map(|c| format!("  {c}\n")).collect();
+        let help: String = capabilities.iter().flat_map(|c| ["  ", c, "\n"]).collect();
+        let root = self.bin.root.display();
         let _ = fs::remove_file(&self.et);
         self.bin.script(
             "et",
@@ -99,9 +145,23 @@ impl Fakes {
                 "case $1 in\n\
                  --version) printf '%s\\n' '{version}' ;;\n\
                  --help) printf '%s' '{help}' ;;\n\
+                 --no-terminal) : >'{root}/et-ran' ;;\n\
                  esac\n"
             ),
         );
+    }
+
+    /// A fixture whose destination alias `edge-alias` jumps through
+    /// `jump`, mapped as Bash's fixture mapped them: the alias and the
+    /// destination with its user (`example@edge-alias`) print [`TARGET`],
+    /// the jump alias [`JUMP`], and its endpoint [`JUMP_ENDPOINT`].
+    pub fn routed(name: &str) -> Self {
+        let fakes = Self::new(name);
+        fakes.configure("edge-alias", TARGET);
+        fakes.configure("example@edge-alias", TARGET);
+        fakes.configure("jump", JUMP);
+        fakes.configure("jumper@jump.example.net", JUMP_ENDPOINT);
+        fakes
     }
 
     /// Make `ssh -G` print `text` when its arguments include `name`.
@@ -207,6 +267,7 @@ fn version_output_other_than_one_release_is_unrecognized() {
         "et version 7.0",
         "et version 7.0.0+",
         "et version 7.0.0+a..b",
+        "et version 7.0.0+a_b",
         "et version 7.0.0 ",
         "et version7.0.0",
         "etversion 7.0.0",
@@ -239,6 +300,18 @@ fn version_whitespace_is_any_posix_space() {
          esac\n",
     );
     assert_eq!(fakes.resolve().unwrap().version(), "7.0.0");
+    for spaces in [r"\v", r"\f", r"\r"] {
+        fakes.bin.script(
+            "et",
+            &format!(
+                "case $1 in\n\
+                 --version) printf 'et{spaces}version{spaces}7.0.0\\n' ;;\n\
+                 --help) printf '%s\\n' --port --tunnel --reversetunnel --jumphost --logdir --logtostdout --no-terminal --telemetry ;;\n\
+                 esac\n"
+            ),
+        );
+        assert_eq!(fakes.resolve().unwrap().version(), "7.0.0", "{spaces}");
+    }
 }
 
 #[test]

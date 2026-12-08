@@ -19,7 +19,6 @@ use crate::digest::{self, Sha256};
 use crate::driver::record;
 use crate::driver::ssh::gate::{self as ssh_gate, GateError};
 use crate::fileio;
-use crate::trust::FileIdentity;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
@@ -100,11 +99,11 @@ impl std::error::Error for LaunchError {}
 /// route are complete, every endpoint's plain SSH configuration is
 /// unchanged, and the shim and temporary directories exist.
 ///
-/// ET runs with a fixed `TERM`, a private temporary directory in place of
-/// the generic variables it consults even with telemetry off, and the
-/// shim first on its `PATH`. Drift is recorded in [`files::DRIFT`] (best
-/// effort: the refusal stands either way), and a pass clears an old
-/// record.
+/// ET runs under umask 077 with a fixed `TERM`, a private temporary
+/// directory in place of the generic variables it consults even with
+/// telemetry off, and the shim first on its `PATH`. Drift is recorded in
+/// [`files::DRIFT`] (best effort: the refusal stands either way), and a
+/// pass clears an old record.
 pub fn launch(runtime: &Path) -> Result<Command, LaunchError> {
     // The environment names the directory, so it is canonical, as Bash's
     // `cd -P` made it.
@@ -139,10 +138,10 @@ pub fn launch(runtime: &Path) -> Result<Command, LaunchError> {
         return Err(drift(Drift::Generation));
     }
 
-    let path = shim_path(&bin, std::env::var_os("PATH"));
+    let path = shim_path(&bin, std::env::var_os("PATH")).ok_or_else(|| drift(Drift::Generation))?;
     let _ = fs::remove_file(runtime.join(files::DRIFT));
     let mut command = Command::new(et);
-    command
+    crate::driver::private_umask(&mut command)
         .env("TERM", TERM)
         .env("TMPDIR", &tmp)
         .env("TMP", &tmp)
@@ -156,49 +155,50 @@ pub fn launch(runtime: &Path) -> Result<Command, LaunchError> {
 }
 
 /// ET's `PATH`: the shim directory `bin`, then the `ambient` `PATH`, or
-/// the system directories when it is unset or empty, as Bash's
-/// `${PATH:-/usr/bin:/bin}` chose.
-fn shim_path(bin: &Path, ambient: Option<OsString>) -> OsString {
+/// `/usr/bin:/bin` when it is unset or empty. Bash's
+/// `${PATH:-/usr/bin:/bin}` gave the same for an empty `PATH`; for an
+/// unset one Bash first substituted its compiled-in default, which on
+/// some builds includes `.`, so the fixed directories are the safer
+/// choice.
+///
+/// `None` when `bin` cannot be one `PATH` entry (see [`path_entry`]).
+fn shim_path(bin: &Path, ambient: Option<OsString>) -> Option<OsString> {
+    if !path_entry(bin) {
+        return None;
+    }
     let mut path = bin.as_os_str().to_owned();
     path.push(":");
     match ambient.filter(|p| !p.is_empty()) {
         Some(ambient) => path.push(ambient),
         None => path.push("/usr/bin:/bin"),
     }
-    path
+    Some(path)
+}
+
+/// Whether `dir` reads back as exactly one `PATH` entry: absolute, and
+/// free of the `:` that separates entries. A runtime below a state
+/// directory with a `:` in its name would otherwise split into a prefix
+/// directory and a relative one, and ET's lookup of `ssh` would skip the
+/// shim and find the ambient client, with no hardening and no gate.
+pub(crate) fn path_entry(dir: &Path) -> bool {
+    let bytes = dir.as_os_str().as_bytes();
+    bytes.starts_with(b"/") && !bytes.contains(&b':')
 }
 
 /// The recorded ET path when its file still has the recorded identity
 /// and digest.
 fn verified_et(runtime: &Path) -> Option<PathBuf> {
-    let bytes = crate::runtime::read_regular(&runtime.join(files::SOURCE)).ok()?;
-    let (mut path, mut identity, mut expected) = (None, None, None);
-    for (key, value) in record::fields(&bytes) {
-        if key == record::PATH.as_bytes() {
-            path = Some(PathBuf::from(OsStr::from_bytes(value)));
-        } else if key == record::IDENTITY.as_bytes() {
-            identity = Some(value);
-        } else if key == record::DIGEST.as_bytes() {
-            expected = Some(value);
-        }
-    }
-    let path = path.filter(|p| !p.as_os_str().is_empty())?;
-    let identity = identity.filter(|i| !i.is_empty())?;
-    let expected = Sha256::from_hex(std::str::from_utf8(expected?).ok()?)?;
-    if !path.is_file() || !crate::trust::is_executable(&path) {
-        return None;
-    }
-    let current = FileIdentity::lstat(&path).ok()?.record();
-    if current.as_bytes() != identity {
+    let (path, identity, digest) = record::executable(&runtime.join(files::SOURCE))?;
+    let expected = Sha256::from_hex(&digest?)?;
+    if !record::unchanged(&path, &identity) {
         return None;
     }
     (digest::sha256_file(&path).ok()? == expected).then_some(path)
 }
 
 /// The recorded target (without its trailing newlines, as `$(<file)`
-/// read it) and the argv lines, each non-empty and free of tabs and
-/// carriage returns, with at least one of each.
-fn launch_files(runtime: &Path) -> Option<(String, Vec<String>)> {
+/// read it) and the argv lines, each non-empty and safe to pass to exec.
+fn launch_files(runtime: &Path) -> Option<(String, Vec<OsString>)> {
     let target = read_text(&runtime.join(files::TARGET))?;
     let target = target.trim_end_matches('\n').to_owned();
     let argv = lines(&runtime.join(files::ARGV))?;
@@ -207,23 +207,24 @@ fn launch_files(runtime: &Path) -> Option<(String, Vec<String>)> {
 
 /// The lines of the generation file at `path`, read as Bash's
 /// `while read || [[ -n $element ]]` loop read them: each must be
-/// non-empty with no tab or carriage return, and there must be one.
-fn lines(path: &Path) -> Option<Vec<String>> {
-    let text = read_text(path)?;
-    if text.is_empty() {
-        return None;
-    }
-    let body = text.strip_suffix('\n').unwrap_or(&text);
-    let lines: Vec<String> = body.split('\n').map(str::to_owned).collect();
-    lines
-        .iter()
-        .all(|l| !l.is_empty() && !l.contains(['\t', '\r']))
-        .then_some(lines)
+/// non-empty and safe to pass to exec. Preserve raw bytes for path options.
+fn lines(path: &Path) -> Option<Vec<OsString>> {
+    let bytes = crate::runtime::read_regular(path).ok()?;
+    let body = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+    body.split(|&b| b == b'\n')
+        .map(|line| {
+            (!line.is_empty() && !line.iter().any(|b| b"\t\r\0".contains(b)))
+                .then(|| OsStr::from_bytes(line).to_owned())
+        })
+        .collect()
 }
 
 /// The generation file at `path` as text, read without following a link.
 fn read_text(path: &Path) -> Option<String> {
     let bytes = crate::runtime::read_regular(path).ok()?;
+    if bytes.contains(&0) {
+        return None;
+    }
     String::from_utf8(bytes).ok()
 }
 
@@ -304,7 +305,11 @@ pub fn shim(runtime: &Path, args: &[OsString]) -> Result<Command, ShimError> {
     let runtime = fs::canonicalize(runtime).map_err(|_| ShimError::Generation)?;
     let target = read_text(&runtime.join(files::TARGET)).ok_or(ShimError::Generation)?;
     let target = target.trim_end_matches('\n');
-    let hardened = lines(&runtime.join(files::SSH_ARGV)).ok_or(ShimError::Generation)?;
+    // The record must hold exactly the compiled-in options: an option that
+    // `ssh -G` does not print would otherwise slip past the digest.
+    let hardened = lines(&runtime.join(files::SSH_ARGV))
+        .filter(|h| *h == super::bootstrap::SSH_ARGV)
+        .ok_or(ShimError::Generation)?;
     let route =
         route::read(&runtime.join(files::ROUTE), target).map_err(|_| ShimError::Generation)?;
 
@@ -332,13 +337,19 @@ pub fn shim(runtime: &Path, args: &[OsString]) -> Result<Command, ShimError> {
                 _ => return Err(ShimError::Shape { routed: true }),
             }
         }
-        None if args.len() == 2 => {
+        // As through a jump, the destination may not be an option and the
+        // remote command may not be empty; Bash checked only the count.
+        None if matches!(args, [destination, command]
+            if !destination.is_empty()
+                && !destination.as_bytes().starts_with(b"-")
+                && !command.is_empty()) =>
+        {
             check_ambient(&runtime, target, None).map_err(ShimError::Ssh)?;
             files::BOOTSTRAP_GATE
         }
         None => return Err(ShimError::Shape { routed: false }),
     };
-    let mut gated: Vec<OsString> = hardened.into_iter().map(OsString::from).collect();
+    let mut gated = hardened;
     gated.extend_from_slice(args);
     ssh_gate::command(&runtime.join(gate), &gated).map_err(ShimError::Ssh)
 }

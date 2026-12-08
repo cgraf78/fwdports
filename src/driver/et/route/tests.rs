@@ -2,18 +2,8 @@
 //! `proxy_jump_generation_case` (route half).
 
 use super::*;
-use crate::driver::et::tests::Fakes;
+use crate::driver::et::tests::{Fakes, JUMP, TARGET};
 use std::fs;
-
-const TARGET: &str = "hostname gateway.example.net\nuser example\nport 22\nproxyjump jump\n";
-const JUMP: &str = "hostname jump.example.net\nuser jumper\nport 22\n";
-
-fn routed(name: &str) -> Fakes {
-    let fakes = Fakes::new(name);
-    fakes.configure("edge-alias", TARGET);
-    fakes.configure("jump", JUMP);
-    fakes
-}
 
 fn route() -> Route {
     Route {
@@ -34,7 +24,7 @@ fn a_destination_without_a_jump_is_direct() {
 
 #[test]
 fn a_one_hop_jump_records_both_endpoints() {
-    let fakes = routed("et-route-jump");
+    let fakes = Fakes::routed("et-route-jump");
     assert_eq!(plan(&fakes.ssh, "edge-alias"), Ok(Some(route())));
     assert_eq!(
         String::from_utf8(route().record()).unwrap(),
@@ -45,15 +35,26 @@ fn a_one_hop_jump_records_both_endpoints() {
 
 #[test]
 fn a_target_with_a_user_is_its_own_destination() {
-    let fakes = routed("et-route-user");
+    let fakes = Fakes::routed("et-route-user");
     fakes.configure("other@edge-alias", TARGET);
     let route = plan(&fakes.ssh, "other@edge-alias").unwrap().unwrap();
     assert_eq!(route.destination, "other@edge-alias");
 }
 
 #[test]
+fn a_non_utf8_byte_in_another_setting_keeps_the_route() {
+    // Bash's `read` took raw bytes, so a Latin-1 key path left the
+    // ProxyJump readable.
+    let fakes = Fakes::routed("et-route-non-utf8");
+    let mut config = TARGET.as_bytes().to_vec();
+    config.extend_from_slice(b"identityfile /home/u/.ssh/caf\xe9\n");
+    fs::write(fakes.bin.root.join("config").join("edge-alias"), config).unwrap();
+    assert_eq!(plan(&fakes.ssh, "edge-alias"), Ok(Some(route())));
+}
+
+#[test]
 fn the_last_value_of_a_setting_wins() {
-    let fakes = routed("et-route-last");
+    let fakes = Fakes::routed("et-route-last");
     fakes.configure("edge-alias", &format!("{TARGET}user later\n"));
     let route = plan(&fakes.ssh, "edge-alias").unwrap().unwrap();
     assert_eq!(route.destination, "later@edge-alias");
@@ -69,7 +70,7 @@ fn an_unterminated_last_line_is_not_read() {
 
 #[test]
 fn a_jump_with_a_proxy_command_is_refused() {
-    let fakes = routed("et-route-proxycommand");
+    let fakes = Fakes::routed("et-route-proxycommand");
     fakes.configure("edge-alias", &format!("{TARGET}proxycommand nc %h %p\n"));
     let err = plan(&fakes.ssh, "edge-alias").unwrap_err();
     assert_eq!(
@@ -80,8 +81,8 @@ fn a_jump_with_a_proxy_command_is_refused() {
 
 #[test]
 fn only_one_plain_alias_is_supported() {
-    let fakes = routed("et-route-alias");
-    for jump in ["jump,other", "user@jump", "jump:22", "ssh://jump"] {
+    let fakes = Fakes::routed("et-route-alias");
+    for jump in ["jump,other", "user@jump", "jump:22", "ssh://jump", "ju%mp"] {
         fakes.configure(
             "edge-alias",
             &TARGET.replace("proxyjump jump", &format!("proxyjump {jump}")),
@@ -97,7 +98,7 @@ fn only_one_plain_alias_is_supported() {
 
 #[test]
 fn the_destination_user_must_be_plain() {
-    let fakes = routed("et-route-dest-user");
+    let fakes = Fakes::routed("et-route-dest-user");
     for user in ["", "user name", "a%b"] {
         let text = TARGET.replace("user example\n", &format!("user {user}\n"));
         fakes.configure("edge-alias", &text);
@@ -108,7 +109,7 @@ fn the_destination_user_must_be_plain() {
 
 #[test]
 fn a_nested_jump_is_refused() {
-    let fakes = routed("et-route-nested");
+    let fakes = Fakes::routed("et-route-nested");
     for nested in ["proxyjump other", "proxycommand nc %h %p"] {
         fakes.configure("jump", &format!("{JUMP}{nested}\n"));
         let err = plan(&fakes.ssh, "edge-alias").unwrap_err();
@@ -121,7 +122,7 @@ fn a_nested_jump_is_refused() {
 
 #[test]
 fn the_jump_endpoint_must_be_plain_on_port_22() {
-    let fakes = routed("et-route-endpoint");
+    let fakes = Fakes::routed("et-route-endpoint");
     for text in [
         JUMP.replace("port 22", "port 2222"),
         JUMP.replace("user jumper", "user a%b"),
@@ -139,8 +140,17 @@ fn the_jump_endpoint_must_be_plain_on_port_22() {
 }
 
 #[test]
+fn a_jump_hostname_may_carry_a_scope() {
+    // `%` is accepted in the endpoint's host, as Bash's class had it.
+    let fakes = Fakes::routed("et-route-scope");
+    fakes.configure("jump", &JUMP.replace("jump.example.net", "fe80%eth0"));
+    let route = plan(&fakes.ssh, "edge-alias").unwrap().unwrap();
+    assert_eq!(route.jump_endpoint, "jumper@fe80%eth0");
+}
+
+#[test]
 fn a_failing_expansion_is_reported_for_each_endpoint() {
-    let fakes = routed("et-route-fails");
+    let fakes = Fakes::routed("et-route-fails");
     let failing = fakes.bin.script("failing-ssh", "exit 255\n");
     assert_eq!(plan(&failing, "edge-alias"), Err(RouteError::Config));
     let jump_fails = fakes.bin.script(
@@ -184,6 +194,8 @@ fn only_the_four_complete_records_read() {
         good.replace("jump-endpoint\tjumper@jump.example.net\n", ""),
         format!("{good}extra\tvalue\n"),
         good.replace("jump-selector\tjump", "jump-selector\t"),
+        good.replace("destination\texample@edge-alias", "destination\t"),
+        good.replace("jump-endpoint\tjumper@jump.example.net", "jump-endpoint\t"),
         good.replace("destination", "dest"),
         format!("{good}\n"),
         format!("\n{good}"),

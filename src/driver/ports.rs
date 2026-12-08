@@ -2,11 +2,9 @@
 //! refusing a profile whose built-in legs claim one twice.
 
 use super::is_builtin;
+use super::keys::LOCAL_FORWARD;
 use crate::config::{Identifier, Record};
 use std::fmt;
-
-/// The option key of a local forward.
-pub const LOCAL_FORWARD: &str = "local-forward";
 
 /// The local port a `local-forward` spec binds, in OpenSSH's forms:
 /// `PORT:HOST:HOSTPORT`, `ADDRESS:PORT:...`, and `[ADDRESS]:PORT:...`.

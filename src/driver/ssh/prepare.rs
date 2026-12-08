@@ -10,7 +10,7 @@ use super::{NoStockSsh, Openssh, ResolveError};
 use crate::config::{Identifier, Record};
 use crate::driver::autossh;
 use crate::driver::listeners::{self, PortError, Tools};
-use crate::driver::{AUTOSSH, Commands, SSH};
+use crate::driver::{AUTOSSH, Commands, SSH, driver};
 use crate::fileio::PublishError;
 use crate::trust::TrustContext;
 use std::fmt;
@@ -92,7 +92,7 @@ pub fn prepare(
     let digest = config::effective_digest(ssh.path(), &launch.target, &launch.argv, Policy::Ssh)
         .map_err(PrepareError::Config)?;
     gate::prepare(runtime, &ssh, digest).map_err(PrepareError::Gate)?;
-    if argv::driver(records, leg) == Some(AUTOSSH) {
+    if driver(records, leg) == Some(AUTOSSH) {
         resolve_autossh(commands, ctx)?
             .publish(&runtime.join(AUTOSSH_FILE))
             .map_err(PrepareError::AutosshRecord)?;
@@ -113,7 +113,7 @@ pub fn check_dependencies(
     commands: &Commands,
     ctx: &TrustContext,
 ) -> Result<(), PrepareError> {
-    let autossh = match argv::driver(records, leg) {
+    let autossh = match driver(records, leg) {
         Some(SSH) => false,
         Some(AUTOSSH) => true,
         _ => return Err(PrepareError::Argv(ArgvError::NotSsh(leg.clone()))),

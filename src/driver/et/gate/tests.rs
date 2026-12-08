@@ -2,15 +2,12 @@
 //! `generation_gates_case` and `proxy_jump_generation_case` (gate half).
 
 use super::*;
-use crate::driver::et::tests::{Fakes, records};
+use crate::driver::et::tests::{Fakes, JUMP, TARGET, records};
 use crate::driver::listeners::Tools;
 use crate::driver::tests::reserved_port;
 use crate::test_support::write_script;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
-
-const TARGET: &str = "hostname gateway.example.net\nuser example\nport 22\nproxyjump jump\n";
-const JUMP: &str = "hostname jump.example.net\nuser jumper\nport 22\n";
 
 /// A prepared ET generation, with the shim the runner will publish
 /// standing in as a script.
@@ -26,11 +23,7 @@ impl Generation {
     }
 
     fn routed(name: &str) -> Self {
-        let fakes = Fakes::new(name);
-        fakes.configure("edge-alias", TARGET);
-        fakes.configure("jump", JUMP);
-        fakes.configure("jumper@jump.example.net", JUMP);
-        Self::prepare(fakes, "edge-alias")
+        Self::prepare(Fakes::routed(name), "edge-alias")
     }
 
     fn prepare(fakes: Fakes, host: &str) -> Self {
@@ -65,6 +58,14 @@ impl Generation {
         self.runtime.join(name)
     }
 
+    /// The published ET options, which every launch must pass whole.
+    fn argv_lines(&self) -> Vec<String> {
+        let text = fs::read_to_string(self.path(files::ARGV)).unwrap();
+        let lines: Vec<String> = text.lines().map(str::to_owned).collect();
+        assert!(lines.len() > 5, "{lines:?}");
+        lines
+    }
+
     fn drift(&self) -> Option<String> {
         fs::read_to_string(self.path(files::DRIFT)).ok()
     }
@@ -73,6 +74,10 @@ impl Generation {
         let args: Vec<OsString> = list.iter().map(OsString::from).collect();
         shim(&self.runtime, &args)
     }
+}
+
+fn mode(path: &Path) -> u32 {
+    fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
 
 fn args(command: &Command) -> Vec<String> {
@@ -86,7 +91,7 @@ fn env(command: &Command, name: &str) -> Option<OsString> {
     command
         .get_envs()
         .find(|(k, _)| *k == name)
-        .and_then(|(_, v)| v.map(OsStr::to_owned))
+        .and_then(|(_, v)| v.map(std::ffi::OsStr::to_owned))
 }
 
 fn hardened_then(rest: &[&str]) -> Vec<String> {
@@ -105,10 +110,9 @@ fn a_matching_generation_launches_et_with_a_fixed_environment() {
     fs::write(generation.path(files::DRIFT), "et-binary-drift\n").unwrap();
     let command = launch(&generation.runtime).unwrap();
     assert_eq!(command.get_program(), generation.fakes.et.as_os_str());
-    let argv = args(&command);
-    assert_eq!(argv.last().unwrap(), "shell.example.com");
-    assert_eq!(argv[0], "--no-terminal");
-    assert!(argv.contains(&"--telemetry=false".to_owned()));
+    let mut want = generation.argv_lines();
+    want.push("shell.example.com".to_owned());
+    assert_eq!(args(&command), want);
     let tmp = generation.path(files::TMP_DIR);
     assert_eq!(env(&command, "TERM").unwrap(), TERM);
     for name in ["TMPDIR", "TMP", "TEMP"] {
@@ -121,13 +125,47 @@ fn a_matching_generation_launches_et_with_a_fixed_environment() {
 }
 
 #[test]
-fn an_unset_or_empty_path_falls_back_to_the_system_directories() {
+fn et_runs_under_a_private_umask() {
+    crate::isolated_test!(et_runs_under_a_private_umask, {
+        // SAFETY: umask has no preconditions; this runs in its own process.
+        unsafe { libc::umask(0o022) };
+        let generation = Generation::direct("et-gate-umask");
+        let status = launch(&generation.runtime).unwrap().status().unwrap();
+        assert!(status.success());
+        assert_eq!(mode(&generation.fakes.bin.root.join("et-ran")), 0o600);
+    });
+}
+
+#[test]
+fn an_unset_or_empty_path_falls_back_to_fixed_system_directories() {
     let bin = Path::new("/run/gen/et-bin");
     for ambient in [None, Some(OsString::new())] {
-        assert_eq!(shim_path(bin, ambient), "/run/gen/et-bin:/usr/bin:/bin");
+        let path = shim_path(bin, ambient).unwrap();
+        assert_eq!(path, "/run/gen/et-bin:/usr/bin:/bin");
     }
     let ambient = Some(OsString::from("/opt/bin:/usr/bin"));
-    assert_eq!(shim_path(bin, ambient), "/run/gen/et-bin:/opt/bin:/usr/bin");
+    let path = shim_path(bin, ambient).unwrap();
+    assert_eq!(path, "/run/gen/et-bin:/opt/bin:/usr/bin");
+}
+
+#[test]
+fn a_shim_directory_that_is_not_one_path_entry_has_no_path() {
+    for bin in ["/state:x/gen/et-bin", "gen/et-bin", ""] {
+        assert_eq!(shim_path(Path::new(bin), None), None, "{bin}");
+    }
+}
+
+#[test]
+fn a_runtime_with_a_colon_is_generation_drift() {
+    // ET's `PATH` would split there and skip the shim, so the launch is
+    // refused even though every record matches.
+    let generation = Generation::direct("et-gate-colon");
+    let moved = generation.runtime.with_file_name("gen:eration");
+    fs::rename(&generation.runtime, &moved).unwrap();
+    let err = launch(&moved).unwrap_err();
+    assert_eq!(err, LaunchError::Drift(Drift::Generation));
+    let drift = fs::read_to_string(moved.join(files::DRIFT)).unwrap();
+    assert_eq!(drift, "et-generation-drift\n");
 }
 
 #[test]
@@ -212,6 +250,8 @@ fn missing_or_malformed_launch_files_are_generation_drift() {
         (files::ARGV, Some("--no-terminal\n\n--logtostdout\n")),
         (files::ARGV, Some("--no-terminal\t\n")),
         (files::ARGV, Some("--no-terminal\r\n")),
+        (files::ARGV, Some("--telemetry=false\0\n")),
+        (files::TARGET, Some("shell.example.com\0\n")),
         (files::ROUTE, None),
         (files::ROUTE, Some("target\tother\n")),
     ] {
@@ -232,16 +272,58 @@ fn missing_or_malformed_launch_files_are_generation_drift() {
 }
 
 #[test]
-fn a_linked_route_is_generation_drift() {
-    let generation = Generation::direct("et-gate-route-link");
-    let route = generation.path(files::ROUTE);
-    let real = generation.path("route-elsewhere");
-    fs::rename(&route, &real).unwrap();
-    std::os::unix::fs::symlink(&real, &route).unwrap();
+fn a_non_utf8_et_log_argument_is_passed_whole() {
+    use std::ffi::OsStr;
+    let generation = Generation::direct("et-gate-raw-path");
+    fs::write(
+        generation.path(files::ARGV),
+        b"--logdir\n/fixture/log-\xff\n",
+    )
+    .unwrap();
+    let command = launch(&generation.runtime).unwrap();
     assert_eq!(
-        launch(&generation.runtime).unwrap_err(),
-        LaunchError::Drift(Drift::Generation)
+        command.get_args().nth(1),
+        Some(OsStr::from_bytes(b"/fixture/log-\xff"))
     );
+}
+
+impl Generation {
+    /// Replace the record `name` with a link to its own bytes moved
+    /// elsewhere, so only the link itself differs.
+    fn link(&self, name: &str) {
+        let record = self.path(name);
+        let real = self.path(&format!("{name}-elsewhere"));
+        fs::rename(&record, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &record).unwrap();
+    }
+}
+
+#[test]
+fn a_linked_launch_record_is_drift() {
+    // Records are read without following links, unlike Bash's `-f` tests.
+    for (name, drift) in [
+        (files::SOURCE, Drift::Binary),
+        (files::TARGET, Drift::Generation),
+        (files::ARGV, Drift::Generation),
+        (files::ROUTE, Drift::Generation),
+    ] {
+        let generation = Generation::direct("et-gate-link");
+        generation.link(name);
+        let err = launch(&generation.runtime).unwrap_err();
+        assert_eq!(err, LaunchError::Drift(drift), "{name}");
+    }
+}
+
+#[test]
+fn a_linked_bootstrap_record_fails_with_status_70() {
+    for name in [files::TARGET, files::SSH_ARGV, files::ROUTE] {
+        let generation = Generation::direct("et-shim-link");
+        generation.link(name);
+        let err = generation
+            .shim(&["example@shell.example.com", "x"])
+            .unwrap_err();
+        assert_eq!(err, ShimError::Generation, "{name}");
+    }
 }
 
 #[test]
@@ -300,9 +382,10 @@ fn a_missing_runtime_cannot_launch() {
 fn a_jump_route_launches_et_through_its_alias() {
     let generation = Generation::routed("et-gate-jump");
     let command = launch(&generation.runtime).unwrap();
-    let argv = args(&command);
-    assert_eq!(argv[..2], ["--jumphost", "jump"]);
-    assert_eq!(argv.last().unwrap(), "edge-alias");
+    let mut want = vec!["--jumphost".to_owned(), "jump".to_owned()];
+    want.extend(generation.argv_lines());
+    want.push("edge-alias".to_owned());
+    assert_eq!(args(&command), want);
 }
 
 #[test]
@@ -320,19 +403,19 @@ fn jump_route_drift_refuses_the_launch() {
 }
 
 #[test]
-fn a_jump_selector_with_a_tab_is_generation_drift() {
-    let generation = Generation::routed("et-gate-jump-tab");
-    let route = generation.path(files::ROUTE);
-    let text = fs::read_to_string(&route).unwrap();
-    fs::write(
-        &route,
-        text.replace("jump-selector\tjump", "jump-selector\tju\tmp"),
-    )
-    .unwrap();
-    assert_eq!(
-        launch(&generation.runtime).unwrap_err(),
-        LaunchError::Drift(Drift::Generation)
-    );
+fn a_jump_selector_with_a_tab_or_carriage_return_is_generation_drift() {
+    for selector in ["ju\tmp", "ju\rmp"] {
+        let generation = Generation::routed("et-gate-jump-tab");
+        let route = generation.path(files::ROUTE);
+        let text = fs::read_to_string(&route).unwrap();
+        let replacement = format!("jump-selector\t{selector}");
+        fs::write(&route, text.replace("jump-selector\tjump", &replacement)).unwrap();
+        assert_eq!(
+            launch(&generation.runtime).unwrap_err(),
+            LaunchError::Drift(Drift::Generation),
+            "{selector:?}"
+        );
+    }
 }
 
 // ---- bootstrap shim
@@ -348,6 +431,23 @@ fn a_direct_bootstrap_runs_hardened_through_the_gate() {
         args(&command),
         hardened_then(&["example@shell.example.com", "echo safe-bootstrap"])
     );
+}
+
+#[test]
+fn the_bootstrap_runs_under_a_private_umask() {
+    crate::isolated_test!(the_bootstrap_runs_under_a_private_umask, {
+        // SAFETY: umask has no preconditions; this runs in its own process.
+        unsafe { libc::umask(0o022) };
+        let generation = Generation::direct("et-shim-umask");
+        let status = generation
+            .shim(&["example@shell.example.com", "echo safe-bootstrap"])
+            .unwrap()
+            .status()
+            .unwrap();
+        assert!(status.success());
+        // The fake ssh creates `launches` when the gate runs it.
+        assert_eq!(mode(&generation.fakes.bin.root.join("launches")), 0o600);
+    });
 }
 
 #[test]
@@ -376,7 +476,15 @@ fn an_unknown_direct_shape_fails_before_the_gate() {
     let generation = Generation::direct("et-shim-shape");
     // Bash checked the shape before the plain configuration.
     generation.fakes.set_effective("remotecommand drifted\n");
-    for list in [&["only"][..], &["a", "b", "c"], &[]] {
+    let shapes = [
+        &["only"][..],
+        &["a", "b", "c"],
+        &[],
+        &["-oProxyCommand=x", "echo"],
+        &["", "echo"],
+        &["example@shell.example.com", ""],
+    ];
+    for list in shapes {
         let err = generation.shim(list).unwrap_err();
         assert_eq!(err, ShimError::Shape { routed: false }, "{list:?}");
         assert_eq!(err.exit_code(), 78);
@@ -396,6 +504,8 @@ fn unusable_bootstrap_files_fail_with_status_70() {
         (files::SSH_ARGV, None),
         (files::SSH_ARGV, Some("")),
         (files::SSH_ARGV, Some("-T\n\n")),
+        // Well-formed, but not the compiled-in options.
+        (files::SSH_ARGV, Some("-T\n")),
         (files::TARGET, None),
         (files::ROUTE, None),
         (files::ROUTE, Some("target\tother\n")),

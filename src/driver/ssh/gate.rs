@@ -14,7 +14,6 @@ use super::config::{expand, normalize};
 use crate::digest::{self, Sha256};
 use crate::driver::record;
 use crate::fileio::{self, PublishError};
-use crate::trust::FileIdentity;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
@@ -138,11 +137,12 @@ pub fn check(dir: &Path, args: &[OsString]) -> Result<PathBuf, GateError> {
     }
 }
 
-/// The command a passed gate runs: the recorded `ssh` with `args`.
+/// The command a passed gate runs: the recorded `ssh` with `args`, under
+/// umask 077.
 pub fn command(dir: &Path, args: &[OsString]) -> Result<Command, GateError> {
     check(dir, args).map(|ssh| {
         let mut command = Command::new(ssh);
-        command.args(args);
+        crate::driver::private_umask(&mut command).args(args);
         command
     })
 }
@@ -151,9 +151,7 @@ pub fn command(dir: &Path, args: &[OsString]) -> Result<Command, GateError> {
 fn verify(dir: &Path, args: &[OsString]) -> Result<PathBuf, Drift> {
     let (path, identity) = recorded(dir).ok_or(Drift::Binary)?;
     let expected = recorded_digest(dir).ok_or(Drift::Binary)?;
-    let usable = path.is_file() && crate::trust::is_executable(&path);
-    let current = FileIdentity::lstat(&path).ok().map(|i| i.record());
-    if !usable || current.as_deref() != Some(identity.as_str()) {
+    if !record::unchanged(&path, &identity) {
         return Err(Drift::Binary);
     }
     // The arguments already end with the target, so none is appended.
@@ -175,19 +173,7 @@ fn verify(dir: &Path, args: &[OsString]) -> Result<PathBuf, Drift> {
 /// last line of each key wins, as Bash's loop left it. The records are
 /// read without following a link: they are the generation's own files.
 fn recorded(dir: &Path) -> Option<(PathBuf, String)> {
-    use std::os::unix::ffi::OsStrExt;
-    let bytes = crate::runtime::read_regular(&dir.join(IDENTITY_FILE)).ok()?;
-    let (mut path, mut identity) = (None, None);
-    for (key, value) in record::fields(&bytes) {
-        if key == record::PATH.as_bytes() {
-            path = Some(PathBuf::from(std::ffi::OsStr::from_bytes(value)));
-        } else if key == record::IDENTITY.as_bytes() {
-            identity = std::str::from_utf8(value).ok().map(str::to_owned);
-        }
-    }
-    let path = path.filter(|p| !p.as_os_str().is_empty())?;
-    let identity = identity.filter(|i| !i.is_empty())?;
-    Some((path, identity))
+    record::executable(&dir.join(IDENTITY_FILE)).map(|(path, identity, _)| (path, identity))
 }
 
 /// The digest in [`DIGEST_FILE`]: 64 lowercase hex digits, then any

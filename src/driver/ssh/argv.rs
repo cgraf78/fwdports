@@ -1,15 +1,13 @@
 //! A leg's OpenSSH argv, built from its resolved records.
 
 use crate::config::{Identifier, Record};
+use crate::driver::keys::{HOST, LOCAL_FORWARD, REMOTE_FORWARD};
 use crate::driver::launch::Launch;
-use crate::driver::ports::LOCAL_FORWARD;
-use crate::driver::{AUTOSSH, SSH};
+use crate::driver::{AUTOSSH, ForwardKind, SSH, driver};
 use std::fmt;
 
 /// The option keys an SSH-family leg accepts.
 mod key {
-    pub const HOST: &str = "host";
-    pub const REMOTE_FORWARD: &str = "remote-forward";
     pub const IDENTITY_FILE: &str = "identity-file";
     pub const CONNECT_TIMEOUT: &str = "connect-timeout";
     pub const SERVER_ALIVE_INTERVAL: &str = "server-alive-interval";
@@ -45,15 +43,6 @@ const FIXED: [&str; 18] = [
     "PermitLocalCommand=no",
 ];
 
-/// Which forward a refusal concerns.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ForwardKind {
-    /// `local-forward`.
-    Local,
-    /// `remote-forward`.
-    Remote,
-}
-
 /// Why a leg's argv could not be built.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ArgvError {
@@ -76,11 +65,8 @@ pub enum ArgvError {
 impl fmt::Display for ArgvError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::UnsafeForward(leg, ForwardKind::Local) => {
-                write!(f, "unsafe local-forward for leg {leg}")
-            }
-            Self::UnsafeForward(leg, ForwardKind::Remote) => {
-                write!(f, "unsafe remote-forward for leg {leg}")
+            Self::UnsafeForward(leg, kind) => {
+                write!(f, "unsafe {} for leg {leg}", kind.key())
             }
             Self::UnknownKey(leg, key) => write!(f, "unknown SSH key for leg {leg}: {key}"),
             Self::NotSsh(leg) => write!(f, "leg is not an SSH driver: {leg}"),
@@ -150,13 +136,13 @@ pub fn build(
             Record::Set { leg: l, key, value } if l == leg => {
                 let value = value.as_str();
                 match key.as_str() {
-                    key::HOST => host = Some(value),
+                    HOST => host = Some(value),
                     LOCAL_FORWARD if safe_forward(value) => local.push(value),
                     LOCAL_FORWARD => {
                         return Err(ArgvError::UnsafeForward(leg.clone(), ForwardKind::Local));
                     }
-                    key::REMOTE_FORWARD if safe_forward(value) => remote.push(value),
-                    key::REMOTE_FORWARD => {
+                    REMOTE_FORWARD if safe_forward(value) => remote.push(value),
+                    REMOTE_FORWARD => {
                         return Err(ArgvError::UnsafeForward(leg.clone(), ForwardKind::Remote));
                     }
                     other => match options.iter_mut().find(|(k, _)| *k == other) {
@@ -215,14 +201,6 @@ pub fn build(
     Ok(Launch {
         argv,
         target: target.to_owned(),
-    })
-}
-
-/// `leg`'s driver: its last `leg` record, as Bash's loop left it.
-pub(crate) fn driver<'a>(records: &'a [Record], leg: &Identifier) -> Option<&'a str> {
-    records.iter().rev().find_map(|record| match record {
-        Record::Leg { leg: l, driver } if l == leg => Some(driver.as_str()),
-        _ => None,
     })
 }
 

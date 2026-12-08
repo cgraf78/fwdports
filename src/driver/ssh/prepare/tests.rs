@@ -3,6 +3,7 @@
 use super::*;
 use crate::config::Value;
 use crate::driver::tests::{Bin, reserved_port};
+use std::ffi::OsString;
 use std::fs;
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -57,6 +58,7 @@ impl Scene {
             commands: Commands {
                 ssh: Some(ssh.into_os_string()),
                 autossh: autossh.into_os_string(),
+                et: "et".into(),
             },
             tools: Tools {
                 ss: Some(ss),
@@ -291,23 +293,6 @@ fn a_failed_autossh_record_names_autossh() {
     let err = scene.prepare(&records("autossh", scene.port)).unwrap_err();
     assert!(matches!(err, PrepareError::AutosshRecord(_)), "{err:?}");
     assert!(err.to_string().starts_with("cannot write autossh record: "));
-}
-
-#[test]
-fn commands_come_from_the_environment() {
-    crate::isolated_test!(commands_come_from_the_environment, {
-        // SAFETY: the isolated child runs this one test on one thread.
-        unsafe {
-            std::env::set_var(super::super::COMMAND_ENV, "/opt/ssh");
-            std::env::set_var(autossh::COMMAND_ENV, "/opt/autossh");
-        }
-        let commands = Commands::from_env();
-        assert_eq!(
-            commands.ssh.as_deref(),
-            Some(std::ffi::OsStr::new("/opt/ssh"))
-        );
-        assert_eq!(commands.autossh, "/opt/autossh");
-    });
 }
 
 #[test]

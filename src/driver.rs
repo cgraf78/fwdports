@@ -3,13 +3,15 @@
 //! stays a separately validated argv element all the way to exec.
 
 pub mod autossh;
+pub mod et;
+pub mod launch;
 pub mod listeners;
 pub mod ports;
 pub mod ssh;
 
 use crate::executable::{self, ExecutableError};
 use crate::trust::TrustContext;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt;
@@ -34,6 +36,36 @@ pub const BUILTIN: [&str; 4] = [SSH, AUTOSSH, ET, ETTUN];
 /// Whether `driver` names a built-in driver.
 pub fn is_builtin(driver: &str) -> bool {
     BUILTIN.contains(&driver)
+}
+
+/// The dependency executables a leg asks for, as the environment selects
+/// them. One owner for the selection keeps every driver's preparation and
+/// dependency check reading the same variables.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Commands {
+    /// The requested `ssh`, or `None` for the platform's own.
+    pub ssh: Option<OsString>,
+    /// The requested `autossh`.
+    pub autossh: OsString,
+    /// The requested Eternal Terminal client.
+    pub et: OsString,
+}
+
+impl Commands {
+    /// The commands this process's environment selects.
+    pub fn from_env() -> Self {
+        Self {
+            ssh: std::env::var_os(ssh::COMMAND_ENV),
+            autossh: autossh::command_from_env(),
+            et: et::command_from_env(),
+        }
+    }
+
+    /// The trusted OpenSSH [`Self::ssh`] selects.
+    pub fn openssh(&self, ctx: &TrustContext) -> Result<ssh::Openssh, ssh::Unresolved> {
+        let requested = ssh::command(self.ssh.clone(), ctx).map_err(ssh::Unresolved::NoSsh)?;
+        ssh::resolve(&requested, ctx).map_err(ssh::Unresolved::Ssh)
+    }
 }
 
 /// Why a dependency executable was not located, in the order the checks
@@ -101,6 +133,8 @@ mod record {
     pub const IDENTITY: &str = "identity";
     /// The version the executable reported.
     pub const VERSION: &str = "version";
+    /// The executable's SHA-256 digest.
+    pub const DIGEST: &str = "digest";
 
     /// Whether a path fits one record line.
     pub fn recordable(path: &Path) -> bool {

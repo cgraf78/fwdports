@@ -152,7 +152,7 @@ fn without_forwards(argv: &[String]) -> Result<Vec<&str>, ConfigError> {
 /// What `ssh -G ARGS TARGET` prints, or `None` if it fails. Its stderr
 /// is discarded: diagnostics can echo configuration this module keeps
 /// private.
-pub(super) fn expand<S: AsRef<str>>(ssh: &Path, args: &[S], target: &str) -> Option<Vec<u8>> {
+pub(crate) fn expand<S: AsRef<str>>(ssh: &Path, args: &[S], target: &str) -> Option<Vec<u8>> {
     let all = std::iter::once("-G")
         .chain(args.iter().map(AsRef::as_ref))
         .chain(std::iter::once(target));
@@ -166,11 +166,7 @@ fn refuse_ambient(expansion: &[u8], policy: Policy) -> Result<(), ConfigError> {
     // Split at newlines only: a carriage return stays in the value, as it
     // did for Bash's `read`, so `remotecommand none\r` is not `none`.
     for line in text.split('\n') {
-        // Bash's `read -r keyword remainder`: the first word, then the rest
-        // with surrounding whitespace removed.
-        let line = line.trim_start_matches([' ', '\t']);
-        let (keyword, remainder) = line.split_once([' ', '\t']).unwrap_or((line, ""));
-        let remainder = remainder.trim_matches([' ', '\t']);
+        let (keyword, remainder) = setting(line);
         let set = !remainder.is_empty() && remainder != "none";
         let refusal = match keyword {
             "localforward" | "remoteforward" | "dynamicforward" => Some(Ambient::Forwarding),
@@ -188,6 +184,15 @@ fn refuse_ambient(expansion: &[u8], policy: Policy) -> Result<(), ConfigError> {
         }
     }
     Ok(())
+}
+
+/// One `ssh -G` line as Bash's `read -r keyword remainder` split it: the
+/// first word, then the rest with surrounding blanks removed. A carriage
+/// return is not a blank there, so it stays in the value.
+pub(crate) fn setting(line: &str) -> (&str, &str) {
+    let line = line.trim_start_matches([' ', '\t']);
+    let (keyword, remainder) = line.split_once([' ', '\t']).unwrap_or((line, ""));
+    (keyword, remainder.trim_matches([' ', '\t']))
 }
 
 /// `expansion` with each line's trailing whitespace (carriage returns

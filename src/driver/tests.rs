@@ -224,3 +224,19 @@ fn probes_run_in_the_c_locale_without_input() {
     let output = run_captured(&tool, ["-V"]).unwrap();
     assert_eq!(output.stdout, b"C\n");
 }
+
+#[test]
+fn commands_come_from_the_environment() {
+    crate::isolated_test!(commands_come_from_the_environment, {
+        // SAFETY: the isolated child runs this one test on one thread.
+        unsafe {
+            std::env::set_var(ssh::COMMAND_ENV, "/opt/ssh");
+            std::env::set_var(autossh::COMMAND_ENV, "/opt/autossh");
+            std::env::set_var(et::COMMAND_ENV, "/opt/et");
+        }
+        let commands = Commands::from_env();
+        assert_eq!(commands.ssh.as_deref(), Some(OsStr::new("/opt/ssh")));
+        assert_eq!(commands.autossh, "/opt/autossh");
+        assert_eq!(commands.et, "/opt/et");
+    });
+}

@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   shell:
-    uses: cgraf78/actions/.github/workflows/shell-ci.yml@14bf72e1944695b51fb9cb0af158742c4a27022b
+    uses: cgraf78/actions/.github/workflows/shell-ci.yml@54058ae8eb8edd83e935fee08047d54f2191b33f
     with:
       # Process groups, tmux direct argv, and BSD command adapters materially
       # differ on macOS, Linux, and Termux, so every PR gets the full shared
@@ -52,7 +52,7 @@ jobs:
           persist-credentials: false
 
       - name: Install pinned tmux for the stock Bash runner
-        uses: cgraf78/actions/.github/actions/shell-ci-prereqs@14bf72e1944695b51fb9cb0af158742c4a27022b
+        uses: cgraf78/actions/.github/actions/shell-ci-prereqs@54058ae8eb8edd83e935fee08047d54f2191b33f
         with:
           matrix-name: macOS
           profiles: tmux-pinned
@@ -95,7 +95,7 @@ jobs:
           /bin/bash test/harness-test missing-summary
 
   rust:
-    uses: cgraf78/actions/.github/workflows/rust-ci.yml@14bf72e1944695b51fb9cb0af158742c4a27022b
+    uses: cgraf78/actions/.github/workflows/rust-ci.yml@54058ae8eb8edd83e935fee08047d54f2191b33f
     with:
       # The native port must hold the same platform promises as the shell
       # implementation it replaces, so it runs the full matrix on every PR.
@@ -121,11 +121,16 @@ jobs:
           export FWDPORTS_TEST_TMPDIR
         fi
         cargo test --locked
-      # Release packaging arrives with the cutover slice. Until then the
-      # Android smoke proves the release profile compiles for the device ABI;
-      # linking is first exercised once the crate gains its binary target.
+      # Exercise the exact archive producers that run on a tagged release.
+      # Desktop smoke runs the packaged executable, while the Android host
+      # smoke verifies its ABI before the separate app-side test suite.
+      package-smoke-musl-target: x86_64-unknown-linux-musl
+      package-smoke-command: |
+        CDPATH=. scripts/package-release.sh "$RUST_TARGET" linux-x86_64-musl
+        scripts/smoke-release.sh linux-x86_64-musl
       android-package-smoke-command: |
-        cargo build --release --locked --target "$RUST_TARGET"
+        scripts/package-release.sh "$RUST_TARGET" "$ASSET_PLATFORM"
+        scripts/smoke-release.sh "$ASSET_PLATFORM"
       # The emulator has no Cargo. Cross-build the test executables outside
       # the checkout (in-tree target/ hardlinks break the emulator's tree
       # copy) and transport only the binaries, so the unit tests run against
@@ -148,7 +153,7 @@ jobs:
           persist-credentials: false
 
       - name: Download the publisher's pinned arm64 artifact
-        uses: cgraf78/actions/.github/actions/download-release-asset@14bf72e1944695b51fb9cb0af158742c4a27022b
+        uses: cgraf78/actions/.github/actions/download-release-asset@54058ae8eb8edd83e935fee08047d54f2191b33f
         with:
           repository: MisterTea/EternalTerminal
           tag: et-v7.0.0
@@ -216,4 +221,4 @@ jobs:
 
       # Workflow `uses:` refs must be literals. This gate proves those literals
       # still match the repository's one reviewed actions dependency lock.
-      - uses: cgraf78/actions/.github/actions/verify-consumer-sync@14bf72e1944695b51fb9cb0af158742c4a27022b
+      - uses: cgraf78/actions/.github/actions/verify-consumer-sync@54058ae8eb8edd83e935fee08047d54f2191b33f

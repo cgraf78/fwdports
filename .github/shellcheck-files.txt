@@ -19,6 +19,14 @@ program	lib/fwdports/runtime.sh
 program	lib/fwdports/ssh-gate.sh
 program	lib/fwdports/tmux.sh
 program	scripts/checkout-installer.conf
+program	scripts/package-release.sh
+program	scripts/release-lib.sh
+program	scripts/release-smoke-hook.sh
+program	scripts/release-tag.sh
+program	scripts/release-version.sh
+program	scripts/release.conf
+program	scripts/release.sh
+program	scripts/smoke-release.sh
 program	scripts/termux-build-tests.sh
 program	scripts/termux-ci.sh
 program	support/install-checkout.sh
@@ -39,6 +47,7 @@ program	test/install-test
 program	test/lib/test.sh
 program	test/license-test
 program	test/process-tree-test
+program	test/release-test
 program	test/portability-test
 program	test/runtime-security-test
 program	test/run

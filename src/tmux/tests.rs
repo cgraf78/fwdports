@@ -40,6 +40,32 @@ fn wrapped(test: &TestServer, name: &str, body: &str) -> Server {
     Server::new(path, test.server.socket())
 }
 
+/// A waiting pane command as `ctl` arguments.
+fn waiter_args(test: &TestServer, marker: &str) -> Vec<String> {
+    test.waiter(&test.dir.join(marker))
+        .into_iter()
+        .map(|a| a.into_string().unwrap())
+        .collect()
+}
+
+/// Add a window named `other` to `session`, running a waiting pane.
+fn other_window(test: &TestServer, session: SessionId) {
+    let target = format!("{session}:");
+    let mut args = vec!["new-window", "-d", "-t", &target, "-n", "other", "--"];
+    let command = waiter_args(test, "other-window");
+    args.extend(command.iter().map(String::as_str));
+    test.ctl(&args);
+}
+
+/// Start a second session, `other`, with no nonce; returns its pane.
+fn other_session(test: &TestServer) -> PaneId {
+    let mut args = vec!["new-session", "-d", "-s", "other", "--"];
+    let command = waiter_args(test, "other-session");
+    args.extend(command.iter().map(String::as_str));
+    test.ctl(&args);
+    PaneId::parse(&test.ctl(&["display-message", "-p", "-t", "other:", "#{pane_id}"])).unwrap()
+}
+
 #[test]
 fn ids_parse_their_sigil_and_number() {
     assert_eq!(SessionId::parse("$0").unwrap().to_string(), "$0");
@@ -47,11 +73,25 @@ fn ids_parse_their_sigil_and_number() {
     assert_eq!(WindowId::parse("@7").unwrap().to_string(), "@7");
 }
 
-#[test]
-fn ids_reject_other_spellings() {
-    for text in ["$", "$+1", "$-1", "$1x", " $1", "1", "%1", "$4294967296"] {
-        assert_eq!(SessionId::parse(text), None, "{text:?}");
-    }
+/// One test per rejected session ID spelling.
+macro_rules! rejected_session_ids {
+    ($($name:ident: $text:literal,)+) => {$(
+        #[test]
+        fn $name() {
+            assert_eq!(SessionId::parse($text), None);
+        }
+    )+};
+}
+
+rejected_session_ids! {
+    session_id_without_a_number_is_rejected: "$",
+    session_id_with_a_plus_sign_is_rejected: "$+1",
+    session_id_with_a_minus_sign_is_rejected: "$-1",
+    session_id_with_a_trailing_letter_is_rejected: "$1x",
+    session_id_with_leading_space_is_rejected: " $1",
+    session_id_without_its_sigil_is_rejected: "1",
+    session_id_with_another_sigil_is_rejected: "%1",
+    session_id_beyond_32_bits_is_rejected: "$4294967296",
 }
 
 #[test]
@@ -702,14 +742,7 @@ fn focus_pane_selects_the_recorded_window_and_pane() {
         &pane.to_string(),
         "#{window_id}",
     ]);
-    test.ctl(&[
-        "new-window",
-        "-d",
-        "-t",
-        &format!("{session}:"),
-        "-n",
-        "other",
-    ]);
+    other_window(&test, session);
     test.ctl(&["select-window", "-t", &format!("{session}:other")]);
 
     session::focus_pane(&test.server, session, NONCE, pane).unwrap();
@@ -729,14 +762,7 @@ fn focus_pane_selects_the_recorded_window_and_pane() {
 #[test]
 fn focus_pane_refuses_a_session_holding_another_nonce() {
     let (test, session, pane) = started("tmux-focus-nonce");
-    test.ctl(&[
-        "new-window",
-        "-d",
-        "-t",
-        &format!("{session}:"),
-        "-n",
-        "other",
-    ]);
+    other_window(&test, session);
     test.ctl(&["select-window", "-t", &format!("{session}:other")]);
 
     let err = session::focus_pane(&test.server, session, "generation.other", pane).unwrap_err();
@@ -786,19 +812,13 @@ fn pane_location_hides_a_custom_window_name() {
 fn pane_location_reports_a_retained_dead_pane() {
     let (test, session, pane) = started("tmux-location-dead");
     fs::write(&test.release, "").unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !session::pane_location(&test.server, session, pane).is_some_and(|l| l.dead) {
-        assert!(std::time::Instant::now() < deadline, "pane never died");
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    test.wait_dead(session, pane);
 }
 
 #[test]
 fn pane_location_refuses_a_pane_of_another_session() {
     let (test, session, _) = started("tmux-location-other");
-    test.ctl(&["new-session", "-d", "-s", "other"]);
-    let other =
-        PaneId::parse(&test.ctl(&["display-message", "-p", "-t", "other:", "#{pane_id}"])).unwrap();
+    let other = other_session(&test);
     assert_eq!(session::pane_location(&test.server, session, other), None);
 }
 
@@ -807,4 +827,303 @@ fn named_exists_reports_whether_the_session_exists() {
     let (test, _, _) = started("tmux-named");
     assert!(session::named_exists(&test.server, &ident("fwdports")));
     assert!(!session::named_exists(&test.server, &ident("missing")));
+}
+
+#[test]
+fn control_identity_parses_a_window_and_pane() {
+    let (window, pane) = session::control_identity("@3:%9").unwrap();
+    assert_eq!(
+        (window.to_string(), pane.to_string()),
+        ("@3".into(), "%9".into())
+    );
+}
+
+#[test]
+fn control_identity_without_the_shape_is_invalid() {
+    assert_eq!(
+        session::control_identity("garbled"),
+        Err(session::Shape::Invalid)
+    );
+}
+
+#[test]
+fn control_identity_without_a_window_number_is_invalid() {
+    assert_eq!(
+        session::control_identity("@:%2"),
+        Err(session::Shape::Invalid)
+    );
+}
+
+#[test]
+fn control_identity_with_a_stray_pane_suffix_is_malformed() {
+    assert_eq!(
+        session::control_identity("@1:%2x"),
+        Err(session::Shape::Malformed)
+    );
+}
+
+#[test]
+fn control_identity_with_a_stray_window_suffix_is_malformed() {
+    assert_eq!(
+        session::control_identity("@1x:%2"),
+        Err(session::Shape::Malformed)
+    );
+}
+
+#[test]
+fn control_identity_shaped_by_a_later_pane_marker_is_malformed() {
+    // Bash's glob `@[0-9]*:%[0-9]*` matched through the second `:%`.
+    assert_eq!(
+        session::control_identity("@1:%x:%2"),
+        Err(session::Shape::Malformed)
+    );
+}
+
+#[test]
+fn create_kills_a_session_whose_pane_identity_is_garbled() {
+    let test = TestServer::new("tmux-garbled-pane");
+    let server = wrapped(
+        &test,
+        "tmux-garbled-pane",
+        "for a; do [ \"$a\" = new-session ] && { \"$REAL\" \"$@\" >/dev/null; \
+         echo '$0:garbled'; exit 0; }; done\n",
+    );
+    let err = session::create(
+        &server,
+        &ident("fwdports"),
+        NONCE,
+        &test.dir,
+        &test.waiter(&test.dir.join("leader")),
+    )
+    .unwrap_err();
+    assert!(matches!(err, TmuxError::InvalidSessionIdentity), "{err:?}");
+    assert!(!test.succeeds(&["has-session", "-t", "fwdports"]));
+}
+
+#[test]
+fn create_kills_a_session_it_cannot_retain() {
+    let test = TestServer::new("tmux-no-retain");
+    let server = wrapped(
+        &test,
+        "tmux-fail-retain",
+        "case \" $* \" in *\" remain-on-exit \"*) exit 1;; esac\n",
+    );
+    let err = session::create(
+        &server,
+        &ident("fwdports"),
+        NONCE,
+        &test.dir,
+        &test.waiter(&test.dir.join("leader")),
+    )
+    .unwrap_err();
+    assert!(matches!(err, TmuxError::Failed), "{err:?}");
+    assert!(!test.succeeds(&["has-session", "-t", "fwdports"]));
+}
+
+#[test]
+fn abort_created_refuses_a_session_without_a_nonce() {
+    let (test, session, _) = started("tmux-abort-unset");
+    test.ctl(&[
+        "set-environment",
+        "-u",
+        "-t",
+        &session.to_string(),
+        GENERATION_VAR,
+    ]);
+    let err = session::abort_created(&test.server, session, NONCE).unwrap_err();
+    assert!(matches!(err, TmuxError::Failed), "{err:?}");
+    assert!(test.succeeds(&["has-session", "-t", &session.to_string()]));
+}
+
+#[test]
+fn configure_transport_pane_refuses_a_pane_of_another_session() {
+    let (test, session, _) = started("tmux-label-other");
+    let other = other_session(&test);
+    let err = session::configure_transport_pane(
+        &test.server,
+        session,
+        NONCE,
+        other,
+        &ident("web"),
+        &ident("ssh"),
+    )
+    .unwrap_err();
+    assert!(matches!(err, TmuxError::UnexpectedReply), "{err:?}");
+    assert_eq!(
+        test.ctl(&[
+            "show-options",
+            "-pqv",
+            "-t",
+            &other.to_string(),
+            "@fwdports_label"
+        ]),
+        ""
+    );
+}
+
+#[test]
+fn transport_layout_falls_back_when_titles_unbalance_it() {
+    // tmux 3.2a leaves the title rows to the last pane; fake that geometry
+    // once and check the window ends balanced with its titles shown.
+    let (test, session, pane) = started("tmux-layout-fallback");
+    let faked = test.dir.join("faked");
+    let server = wrapped(
+        &test,
+        "tmux-uneven",
+        &format!(
+            "case \" $* \" in *\" #{{pane_height}}\"*)\n\
+               [ -e '{0}' ] || {{ : >'{0}'; printf '10\\n13\\n'; exit 0; }};;\n\
+             esac\n",
+            faked.display()
+        ),
+    );
+    session::configure_transport_pane(&server, session, NONCE, pane, &ident("web"), &ident("ssh"))
+        .unwrap();
+    assert!(faked.exists(), "the uneven geometry was reported");
+    assert_eq!(
+        test.ctl(&[
+            "show-options",
+            "-wqv",
+            "-t",
+            &pane.to_string(),
+            "pane-border-status"
+        ]),
+        "top"
+    );
+}
+
+#[test]
+fn transport_layout_refuses_a_malformed_height() {
+    let (test, session, pane) = started("tmux-layout-malformed");
+    let server = wrapped(
+        &test,
+        "tmux-bad-height",
+        "case \" $* \" in *\" #{pane_height}\"*) echo tall; exit 0;; esac\n",
+    );
+    let err = session::configure_transport_pane(
+        &server,
+        session,
+        NONCE,
+        pane,
+        &ident("web"),
+        &ident("ssh"),
+    )
+    .unwrap_err();
+    assert!(matches!(err, TmuxError::UnexpectedReply), "{err:?}");
+}
+
+#[test]
+fn create_control_window_refuses_a_symlinked_start_directory() {
+    let (test, session, _) = started("tmux-control-start");
+    let link = test.dir.join("start");
+    symlink(&test.dir, &link).unwrap();
+    let err = session::create_control_window(
+        &test.server,
+        session,
+        NONCE,
+        &link,
+        &test.waiter(&test.dir.join("controller")),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, TmuxError::StartDirectoryUnavailable),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn focus_pane_refuses_a_pane_of_another_session() {
+    let (test, session, _) = started("tmux-focus-other");
+    let other = other_session(&test);
+    other_window(&test, session);
+    test.ctl(&["select-window", "-t", &format!("{session}:other")]);
+
+    let err = session::focus_pane(&test.server, session, NONCE, other).unwrap_err();
+
+    assert!(matches!(err, TmuxError::UnexpectedReply), "{err:?}");
+    assert_eq!(
+        test.ctl(&[
+            "display-message",
+            "-p",
+            "-t",
+            &session.to_string(),
+            "#{window_name}"
+        ]),
+        "other"
+    );
+}
+
+#[test]
+fn pane_location_names_an_empty_window_name_custom() {
+    let (test, session, pane) = started("tmux-location-empty");
+    test.ctl(&["rename-window", "-t", &pane.to_string(), ""]);
+    let location = session::pane_location(&test.server, session, pane).unwrap();
+    assert_eq!(location.window_name, "custom");
+}
+
+#[test]
+fn errors_display_their_diagnostics() {
+    let cases = [
+        (TmuxError::Failed, "tmux command failed"),
+        (
+            TmuxError::Unavailable,
+            "tmux or initial pane command is unavailable",
+        ),
+        (
+            TmuxError::SocketNotAbsolute,
+            "tmux socket path must be absolute",
+        ),
+        (
+            TmuxError::UnsafeSocketParent,
+            "tmux socket parent is unsafe",
+        ),
+        (TmuxError::InvalidNonce, "tmux generation nonce is invalid"),
+        (
+            TmuxError::StartDirectoryUnavailable,
+            "tmux start directory is unavailable",
+        ),
+        (
+            TmuxError::InvalidSessionIdentity,
+            "tmux returned invalid session identity",
+        ),
+        (
+            TmuxError::OwnershipUnverified,
+            "tmux session ownership could not be verified",
+        ),
+        (
+            TmuxError::NonceMismatch,
+            "tmux session nonce does not match generation",
+        ),
+        (
+            TmuxError::NonceChangedBeforePane,
+            "tmux session nonce changed before pane creation",
+        ),
+        (
+            TmuxError::NonceChangedBeforeController,
+            "tmux session nonce changed before controller creation",
+        ),
+        (
+            TmuxError::RefusingToAbortOtherNonce,
+            "refusing to abort a tmux session with another nonce",
+        ),
+        (
+            TmuxError::UnexpectedReply,
+            "tmux returned an unexpected reply",
+        ),
+        (
+            TmuxError::CannotAbortAfterInvalidControllerIdentity,
+            "cannot abort session after invalid controller identity",
+        ),
+        (
+            TmuxError::CannotAbortAfterMalformedControllerIdentity,
+            "cannot abort session after malformed controller identity",
+        ),
+        (
+            TmuxError::CannotAbortIncompleteController,
+            "cannot abort incomplete controller session",
+        ),
+    ];
+    for (err, text) in cases {
+        assert_eq!(err.to_string(), text);
+    }
 }

@@ -4,11 +4,13 @@
 //! Commands cross this boundary only as argv vectors. Building a shell
 //! string here would undo the configuration parser's and driver API's
 //! validation, and would make the ownership evidence describe a shell
-//! rather than the lifetime process fwdports means to supervise.
+//! rather than the lifetime process fwdports means to supervise. (tmux
+//! itself runs a one-element command through the shell, as it did for
+//! Bash, so callers pass the executable and its arguments.)
 //!
 //! Every operation names the server by its private socket and a session
-//! by its immutable tmux ID, and checks the session's generation nonce
-//! before acting: names are for people, never authority. Errors display
+//! by its immutable tmux ID, and every change checks the session's
+//! generation nonce first: names are for people, never authority. Errors display
 //! Bash's diagnostic text without the `fwdports: ` prefix.
 
 pub mod evidence;
@@ -81,7 +83,8 @@ pub enum TmuxError {
     Spawn(io::Error),
     /// A tmux command exited unsuccessfully.
     Failed,
-    /// The tmux executable or the pane command is missing.
+    /// The tmux executable is not executable, or the pane command is
+    /// empty.
     Unavailable,
     /// The socket path is relative.
     SocketNotAbsolute,
@@ -151,7 +154,7 @@ impl fmt::Display for TmuxError {
             Self::RefusingToAbortOtherNonce => {
                 f.write_str("refusing to abort a tmux session with another nonce")
             }
-            Self::UnexpectedReply => f.write_str("tmux returned an unexpected pane relationship"),
+            Self::UnexpectedReply => f.write_str("tmux returned an unexpected reply"),
             Self::InvalidControllerIdentity => {
                 f.write_str("tmux returned invalid controller identity")
             }
@@ -226,6 +229,7 @@ impl Server {
         self.call(args, Stderr::Quiet)
     }
 
+    /// Run one tmux client with its errors shown or discarded.
     fn call<S: AsRef<OsStr>>(&self, args: &[S], stderr: Stderr) -> Result<String, TmuxError> {
         let mut command = Command::new(&self.tmux);
         // Emptying these keeps an inherited client context from selecting

@@ -127,6 +127,10 @@ pub fn record(
     ) else {
         return Err(RecordError::InvalidRelationship);
     };
+    // Resolve the terminal tmux just reported before reading the leader,
+    // so the comparison is against that terminal even if the pane closes
+    // meanwhile (which the second snapshot then reports).
+    let device = process::tty_device(Path::new(tty));
     let process = table
         .inspect(leader.get())
         .ok()
@@ -136,7 +140,7 @@ pub fn record(
     else {
         return Err(RecordError::LeaderUninspectable);
     };
-    if process.tty.is_none() || process.tty != process::tty_device(Path::new(tty)) {
+    if process.tty.is_none() || process.tty != device {
         return Err(RecordError::TerminalMismatch);
     }
 
@@ -218,6 +222,11 @@ pub enum VerifyError {
     /// The leader no longer matches its recorded lifetime, terminal,
     /// session, group, or parent.
     OwnershipChanged,
+    /// tmux shows the pane's terminal closed, but the recorded leader
+    /// lifetime still runs.
+    LeaderOutlivedTerminal,
+    /// tmux could not be run at all, which says nothing about the server.
+    Tmux(TmuxError),
 }
 
 impl fmt::Display for VerifyError {
@@ -229,6 +238,10 @@ impl fmt::Display for VerifyError {
             Self::IdentityChanged => f.write_str("tmux pane identity changed"),
             Self::LeaderUninspectable => f.write_str("cannot inspect tmux pane leader"),
             Self::OwnershipChanged => f.write_str("pane process ownership evidence changed"),
+            Self::LeaderOutlivedTerminal => {
+                f.write_str("recorded leader outlived its pane terminal")
+            }
+            Self::Tmux(err) => err.fmt(f),
         }
     }
 }
@@ -237,8 +250,30 @@ impl std::error::Error for VerifyError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Evidence(err) => Some(err),
+            Self::Tmux(err) => Some(err),
             _ => None,
         }
+    }
+}
+
+/// What one pane snapshot shows, before the leader's own record is read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shape {
+    /// Exactly the recorded pane, leader, and terminal, not dead.
+    Live,
+    /// Gone, reaped, or held dead by remain-on-exit.
+    Down,
+    /// The recorded pane, not yet dead, without a leader PID: tmux clears
+    /// the PID when the terminal closes, which a leader can survive.
+    Closed,
+}
+
+/// Map a failed query to [`Liveness::Down`] only when tmux ran and said
+/// no; a client that could not start proves nothing either way.
+fn absent(err: TmuxError) -> Result<Liveness, VerifyError> {
+    match err {
+        TmuxError::Failed => Ok(Liveness::Down),
+        err => Err(VerifyError::Tmux(err)),
     }
 }
 
@@ -250,7 +285,9 @@ pub fn verify(
     ctx: &TrustContext,
 ) -> Result<Liveness, VerifyError> {
     let evidence = evidence::read(binding, ctx).map_err(VerifyError::Evidence)?;
-    let nonce = generation::nonce(binding.generation).expect("read checked the nonce");
+    // The read bound the evidence to this nonce, so it exists.
+    let nonce = generation::nonce(binding.generation)
+        .ok_or(VerifyError::Evidence(EvidenceError::BindingInvalid))?;
     let session = evidence.session.to_string();
 
     // A missing server, session, or pane is ordinary liveness failure;
@@ -270,8 +307,8 @@ pub fn verify(
     ]) {
         Ok(recorded) => recorded,
         Err(_) => {
-            if server.quiet(&["has-session", "-t", &session]).is_err() {
-                return Ok(Liveness::Down);
+            if let Err(err) = server.quiet(&["has-session", "-t", &session]) {
+                return absent(err);
             }
             server
                 .quiet(&["show-environment", "-t", &session, GENERATION_VAR])
@@ -281,45 +318,64 @@ pub fn verify(
     if recorded != nonce_line(nonce) {
         return Err(VerifyError::NonceChanged);
     }
-    let Ok(observed) = server.quiet(&[
+    let observed = match server.quiet(&[
         "display-message",
         "-p",
         "-t",
         &evidence.pane.to_string(),
         SNAPSHOT_FORMAT,
-    ]) else {
-        return Ok(Liveness::Down);
+    ]) {
+        Ok(observed) => observed,
+        Err(err) => return absent(err),
     };
     match classify(&observed, &evidence)? {
-        Liveness::Down => Ok(Liveness::Down),
-        Liveness::Live => check_leader(table, &evidence).map(|()| Liveness::Live),
+        Shape::Down => Ok(Liveness::Down),
+        Shape::Live => check_leader(table, &evidence).map(|()| Liveness::Live),
+        Shape::Closed => check_exited(table, &evidence).map(|()| Liveness::Down),
     }
 }
 
-/// Classify one pane snapshot against the evidence: [`Liveness::Live`]
-/// means tmux shows exactly the recorded pane, leader, and terminal, which
-/// the leader's own record must still confirm.
+/// Classify one pane snapshot against the evidence.
 ///
-/// Since tmux 3.8 a dead pane reports an empty PID once its terminal
-/// closes, while `pane_dead` still reads 0 until the server reaps the
-/// child; once reaped, every field is empty, and `display-message`
-/// succeeds rather than failing.
-fn classify(snapshot: &str, evidence: &Evidence) -> Result<Liveness, VerifyError> {
+/// Since tmux 3.8 a pane reports an empty PID once its terminal closes,
+/// while `pane_dead` still reads 0 until the server reaps the child; once
+/// reaped, every field is empty, and `display-message` succeeds rather
+/// than failing.
+fn classify(snapshot: &str, evidence: &Evidence) -> Result<Shape, VerifyError> {
     let [session, pane, pid, tty, dead] = tab_fields::<5>(snapshot);
     if session.is_empty() && pane.is_empty() {
-        return Ok(Liveness::Down);
+        return Ok(Shape::Down);
     }
     let same_pane = session == evidence.session.to_string() && pane == evidence.pane.to_string();
     if same_pane && pid == evidence.leader.to_string() && tty == evidence.tty && dead == "0" {
-        return Ok(Liveness::Live);
+        return Ok(Shape::Live);
     }
-    // A pane held by remain-on-exit is conclusively down, and so is the
-    // recorded pane without a numeric PID, which a live pane always has.
-    // Any other mismatch is ambiguous and fails closed.
-    if same_pane && (dead == "1" || number(pid).is_none()) {
-        return Ok(Liveness::Down);
+    // A pane held by remain-on-exit is conclusively down. Without a PID it
+    // is down only if its leader is gone, which the caller checks. Any
+    // other mismatch is ambiguous and fails closed.
+    if same_pane && dead == "1" {
+        return Ok(Shape::Down);
+    }
+    if same_pane && number(pid).is_none() {
+        return Ok(Shape::Closed);
     }
     Err(VerifyError::IdentityChanged)
+}
+
+/// The pane's terminal has closed; it is down once its recorded leader
+/// lifetime has ended (or only a zombie of it remains, which tmux has yet
+/// to reap). Bash took a closed terminal alone as death, but a leader
+/// that redirects its output and ignores the hangup outlives it.
+fn check_exited(table: &impl ProcessTable, evidence: &Evidence) -> Result<(), VerifyError> {
+    let process = table
+        .inspect(evidence.leader.get())
+        .map_err(|_| VerifyError::LeaderUninspectable)?;
+    match process {
+        Some(p) if !p.is_inert() && p.start.as_ref() == Some(&evidence.start) => {
+            Err(VerifyError::LeaderOutlivedTerminal)
+        }
+        _ => Ok(()),
+    }
 }
 
 /// tmux has just shown the pane live, so a leader that cannot be read is

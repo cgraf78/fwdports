@@ -1,7 +1,7 @@
 //! A private tmux server for one test, isolated from the user's own
 //! configuration and torn down when the test ends.
 
-use super::Server;
+use super::{PaneId, Server, SessionId, session};
 use crate::test_support::{sh, test_dir};
 use std::ffi::OsString;
 use std::fs;
@@ -17,11 +17,11 @@ const STARTUP: Duration = Duration::from_secs(10);
 
 static NEXT_SOCKET_DIR: AtomicUsize = AtomicUsize::new(0);
 
-/// The tmux the tests drive: the pinned build CI installs, an explicit
-/// override, or the first on `PATH`. A missing tmux fails the test rather
+/// The tmux the tests drive: an explicit override, the pinned build CI
+/// installs, or the first on `PATH`. A missing tmux fails the test rather
 /// than skipping it, so a CI image that lost tmux cannot pass silently.
 pub(crate) fn real_tmux() -> PathBuf {
-    for var in ["CI_TMUX_PINNED_BIN", "FWDPORTS_TEST_TMUX_BIN"] {
+    for var in ["FWDPORTS_TEST_TMUX_BIN", "CI_TMUX_PINNED_BIN"] {
         if let Some(path) = std::env::var_os(var).filter(|p| !p.is_empty()) {
             return PathBuf::from(path);
         }
@@ -147,6 +147,15 @@ impl TestServer {
         argv
     }
 
+    /// Wait until tmux holds `pane` of `session` dead.
+    pub fn wait_dead(&self, session: SessionId, pane: PaneId) {
+        let deadline = Instant::now() + STARTUP;
+        while !session::pane_location(&self.server, session, pane).is_some_and(|l| l.dead) {
+            assert!(Instant::now() < deadline, "pane {pane} never died");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// The PID a [`Self::waiter`] wrote to `marker`, once it has.
     pub fn wait_pid(&self, marker: &Path) -> u32 {
         let text = wait_for(marker, |text| text.ends_with('\n'));
@@ -161,6 +170,7 @@ impl Drop for TestServer {
         let _ = fs::write(&self.release, "");
         let _ = Command::new(self.wrapper())
             .env("TMUX", "")
+            .env("TMUX_PANE", "")
             .arg("-S")
             .arg(self.server.socket())
             .arg("kill-server")

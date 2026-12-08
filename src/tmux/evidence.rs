@@ -4,8 +4,9 @@
 //! The record names its generation and manifest digest, so evidence copied
 //! from another generation or left by an earlier start is refused. It
 //! lives at `GENERATION/legs/LEG/pane` for a transport and
-//! `GENERATION/controller.pane` for the controller, and its bytes match
-//! Bash's, so either implementation reads the other's record.
+//! `GENERATION/controller.pane` for the controller. Its format is Bash's,
+//! so either implementation reads the other's record; only the
+//! informational `process-state` value differs (see [`Evidence::state`]).
 
 use super::{PaneId, SessionId};
 use crate::config::Identifier;
@@ -73,8 +74,9 @@ pub struct Evidence {
     pub pgid: Id,
     /// The leader's parent, the tmux server.
     pub parent: u32,
-    /// The leader's state. Informational: nothing compares it, and Bash
-    /// recorded `ps`'s whole `STAT` column here.
+    /// The leader's state. Informational: nothing compares it. Rust
+    /// records the kernel's one-letter state where Bash recorded `ps`'s
+    /// whole `STAT` column (`Ss+`, say); either reads back.
     pub state: String,
 }
 
@@ -83,6 +85,11 @@ impl Evidence {
     /// to its device; `None` once the terminal no longer exists, which
     /// verifies nothing.
     pub fn owner(&self) -> Option<Leader> {
+        // Ownership rests on tmux having made the leader its own session
+        // (see [`Leader`]); evidence saying otherwise proves nothing.
+        if self.sid != self.leader.get() {
+            return None;
+        }
         Some(Leader {
             pid: self.leader,
             start: self.start.clone(),
@@ -130,8 +137,8 @@ pub enum EvidenceError {
     Unavailable,
     /// The file or its directory failed the ownership and mode rules.
     Untrusted(TrustError),
-    /// A line is not a key and a value, or the keys are not the expected
-    /// ones in order.
+    /// A line is not a key and a value, or a key is not the expected one
+    /// in order. (A record that ends early fails its binding instead.)
     InvalidRecord,
     /// The record names another generation, manifest, or version, holds a
     /// malformed value, or was replaced while it was read.
@@ -214,8 +221,16 @@ fn is_evidence_path(generation: &Path, path: &Path) -> bool {
 /// Only the evidence-specific checks are here; the caller has observed
 /// the pane and checked the manifest around that observation (see
 /// [`super::pane::record`]).
-pub(crate) fn publish(binding: &Binding, evidence: &Evidence) -> Result<(), EvidenceError> {
-    let nonce = generation::nonce(binding.generation).ok_or(EvidenceError::PathEscapes)?;
+pub(super) fn publish(binding: &Binding, evidence: &Evidence) -> Result<(), EvidenceError> {
+    let nonce = generation::nonce(binding.generation)
+        .filter(|_| is_evidence_path(binding.generation, binding.path))
+        .ok_or(EvidenceError::PathEscapes)?;
+    // A control character would add or split a record line.
+    let unsafe_text = |text: &str| text.contains(['\t', '\n', '\r', '\0']);
+    if unsafe_text(&evidence.tty) || unsafe_text(&evidence.state) {
+        return Err(EvidenceError::BindingInvalid);
+    }
+    // Bash staged both kinds of evidence as `.pane.XXXXXXXX`.
     let staged = runtime::stage(
         &runtime::staging_prefix(parent(binding.path), LEG_FILE),
         &evidence.serialize(nonce, binding.digest),
@@ -229,7 +244,7 @@ pub(crate) fn publish(binding: &Binding, evidence: &Evidence) -> Result<(), Evid
 /// Check that the binding's path is one of its generation's evidence
 /// paths and that its directory is a trusted real directory, before
 /// anything is observed.
-pub(crate) fn check_destination(
+pub(super) fn check_destination(
     binding: &Binding,
     ctx: &TrustContext,
 ) -> Result<(), EvidenceError> {
@@ -335,9 +350,15 @@ fn bind(generation: &Path, expected: Sha256, values: &[&[u8]]) -> Option<Evidenc
     })
 }
 
-/// A decimal number (Bash's `^[0-9]+$`, bounded to `u32`).
+/// A canonical decimal number bounded to `u32`. Bash's `^[0-9]+$` also
+/// took leading zeros, but then compared the text with tmux's and the
+/// kernel's canonical spelling, so `0123` never matched anything; refusing
+/// it here keeps that outcome without a parse that would make it match.
 fn number(bytes: &[u8]) -> Option<u32> {
-    if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
+    if bytes.is_empty()
+        || !bytes.iter().all(u8::is_ascii_digit)
+        || (bytes.len() > 1 && bytes[0] == b'0')
+    {
         return None;
     }
     std::str::from_utf8(bytes).ok()?.parse().ok()

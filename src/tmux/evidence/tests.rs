@@ -123,28 +123,6 @@ fn symlinked_evidence_is_unavailable() {
 }
 
 #[test]
-fn evidence_outside_the_evidence_paths_is_unavailable() {
-    let fixture = Fixture::new("evidence-elsewhere");
-    let (generation, digest) = fixture.generation();
-    for relative in [
-        "pane",
-        "legs/pane",
-        "legs/web/nested/pane",
-        "legs/1web/pane",
-        "legs/web/log",
-    ] {
-        let path = generation.join(relative);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        plant(&path, record_text(&generation, digest));
-        let err = read(&binding(&generation, digest, &path), &fixture.ctx).unwrap_err();
-        assert!(
-            matches!(err, EvidenceError::Unavailable),
-            "{relative}: {err:?}"
-        );
-    }
-}
-
-#[test]
 fn writable_evidence_is_untrusted() {
     let fixture = Fixture::new("evidence-writable");
     let (generation, digest, path) = leg(&fixture);
@@ -207,28 +185,6 @@ fn another_manifest_digest_has_an_invalid_binding() {
         t.replace(&line, &format!("manifest-digest\t{}", "0".repeat(64)))
     });
     assert!(matches!(err, EvidenceError::BindingInvalid), "{err:?}");
-}
-
-#[test]
-fn malformed_values_have_an_invalid_binding() {
-    let cases = [
-        ("session-id\t$3", "session-id\t3"),
-        ("pane-id\t%7", "pane-id\t%x"),
-        ("leader-pid\t4242", "leader-pid\t0"),
-        ("leader-pid\t4242", "leader-pid\t+4242"),
-        ("leader-start\tlinux:100", "leader-start\tlinux:\r100"),
-        ("tty\t/dev/null", "tty\tpts/1"),
-        ("sid\t4242", "sid\t-1"),
-        ("pgid\t4300", "pgid\t0"),
-        ("parent-pid\t1", "parent-pid\t4294967296"),
-    ];
-    for (index, (from, to)) in cases.into_iter().enumerate() {
-        let err = read_planted(&format!("evidence-value-{index}"), |t| t.replace(from, to));
-        assert!(
-            matches!(err, EvidenceError::BindingInvalid),
-            "{to:?}: {err:?}"
-        );
-    }
 }
 
 #[test]
@@ -308,4 +264,111 @@ fn owner_is_none_once_the_terminal_is_gone() {
         ..sample()
     };
     assert_eq!(evidence.owner(), None);
+}
+
+/// One test per path near, but not at, an evidence path.
+macro_rules! paths_elsewhere {
+    ($($name:ident: $relative:literal,)+) => {$(
+        #[test]
+        fn $name() {
+            let fixture = Fixture::new(stringify!($name));
+            let (generation, digest) = fixture.generation();
+            let path = generation.join($relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            plant(&path, record_text(&generation, digest));
+            let err = read(&binding(&generation, digest, &path), &fixture.ctx).unwrap_err();
+            assert!(matches!(err, EvidenceError::Unavailable), "{err:?}");
+        }
+    )+};
+}
+
+paths_elsewhere! {
+    evidence_directly_in_the_generation_is_unavailable: "pane",
+    evidence_directly_in_legs_is_unavailable: "legs/pane",
+    evidence_nested_under_a_leg_is_unavailable: "legs/web/nested/pane",
+    evidence_under_a_non_identifier_leg_is_unavailable: "legs/1web/pane",
+    another_file_in_a_leg_is_unavailable: "legs/web/log",
+}
+
+/// One test per value that breaks the binding.
+macro_rules! malformed_values {
+    ($($name:ident: $from:literal => $to:literal,)+) => {$(
+        #[test]
+        fn $name() {
+            let err = read_planted(stringify!($name), |t| t.replace($from, $to));
+            assert!(matches!(err, EvidenceError::BindingInvalid), "{err:?}");
+        }
+    )+};
+}
+
+malformed_values! {
+    session_without_its_sigil_is_invalid: "session-id\t$3" => "session-id\t3",
+    pane_without_a_number_is_invalid: "pane-id\t%7" => "pane-id\t%x",
+    leader_zero_is_invalid: "leader-pid\t4242" => "leader-pid\t0",
+    leader_with_a_sign_is_invalid: "leader-pid\t4242" => "leader-pid\t+4242",
+    leader_with_a_leading_zero_is_invalid: "leader-pid\t4242" => "leader-pid\t04242",
+    start_with_a_carriage_return_is_invalid: "leader-start\tlinux:100" => "leader-start\tlinux:\r100",
+    terminal_outside_dev_is_invalid: "tty\t/dev/null" => "tty\tpts/1",
+    negative_session_is_invalid: "sid\t4242" => "sid\t-1",
+    session_with_a_leading_zero_is_invalid: "sid\t4242" => "sid\t004242",
+    group_zero_is_invalid: "pgid\t4300" => "pgid\t0",
+    parent_beyond_32_bits_is_invalid: "parent-pid\t1" => "parent-pid\t4294967296",
+}
+
+#[test]
+fn owner_is_none_when_the_leader_heads_another_session() {
+    let evidence = Evidence {
+        sid: 4243,
+        ..sample()
+    };
+    assert_eq!(evidence.owner(), None);
+}
+
+#[test]
+fn publish_refuses_a_path_outside_the_evidence_paths() {
+    let fixture = Fixture::new("evidence-publish-escape");
+    let (generation, digest) = fixture.generation();
+    let path = generation.join("pane");
+    let err = publish(&binding(&generation, digest, &path), &sample()).unwrap_err();
+    assert!(matches!(err, EvidenceError::PathEscapes), "{err:?}");
+    assert!(!path.exists());
+}
+
+#[test]
+fn publish_refuses_a_terminal_that_would_split_the_record() {
+    let fixture = Fixture::new("evidence-publish-newline");
+    let (generation, digest, path) = leg(&fixture);
+    let evidence = Evidence {
+        tty: "/dev/pts/1\nsid\t1".to_owned(),
+        ..sample()
+    };
+    let err = publish(&binding(&generation, digest, &path), &evidence).unwrap_err();
+    assert!(matches!(err, EvidenceError::BindingInvalid), "{err:?}");
+    assert!(!path.exists());
+}
+
+#[test]
+fn errors_display_their_diagnostics() {
+    let cases = [
+        (EvidenceError::Unavailable, "pane evidence is unavailable"),
+        (
+            EvidenceError::InvalidRecord,
+            "pane evidence has an invalid record",
+        ),
+        (
+            EvidenceError::BindingInvalid,
+            "pane evidence binding is invalid",
+        ),
+        (
+            EvidenceError::PathEscapes,
+            "pane evidence path escapes its generation",
+        ),
+        (
+            EvidenceError::ParentUnavailable,
+            "pane evidence parent is unavailable",
+        ),
+    ];
+    for (err, text) in cases {
+        assert_eq!(err.to_string(), text);
+    }
 }

@@ -6,7 +6,7 @@ use crate::runtime::test_fixture::{Fixture, OTHER_PROFILE, nonce, private_dir};
 use crate::tmux::session;
 use crate::tmux::test_server::TestServer;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// A process table that reads the real system but passes each inspected
 /// process through a doctoring function first.
@@ -219,7 +219,12 @@ fn record_refuses_a_leader_without_a_start_identity() {
 fn record_refuses_a_leader_on_another_terminal() {
     let scene = Scene::new("pane-record-tty");
     let err = scene
-        .record_with(&Doctored(|p| Some(Process { tty: None, ..p })))
+        .record_with(&Doctored(|p| {
+            Some(Process {
+                tty: process::tty_device(Path::new("/dev/null")),
+                ..p
+            })
+        }))
         .unwrap_err();
     assert!(matches!(err, RecordError::TerminalMismatch), "{err:?}");
 }
@@ -249,13 +254,7 @@ fn record_refuses_a_path_outside_the_generation() {
 
 /// Wait until tmux holds the scene's pane dead.
 fn wait_dead(scene: &Scene) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !session::pane_location(&scene.test.server, scene.session, scene.pane)
-        .is_some_and(|l| l.dead)
-    {
-        assert!(std::time::Instant::now() < deadline, "pane never died");
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    scene.test.wait_dead(scene.session, scene.pane);
 }
 
 #[test]
@@ -336,37 +335,38 @@ fn verify_refuses_an_uninspectable_live_leader() {
     assert!(matches!(err, VerifyError::LeaderUninspectable), "{err:?}");
 }
 
-#[test]
-fn verify_refuses_a_changed_leader() {
-    let scene = Scene::recorded("pane-verify-changed");
-    let doctors: [(&str, Doctor); 5] = [
-        ("start", |p| Process {
-            start: StartIdentity::parse("linux:1"),
-            ..p
-        }),
-        ("terminal", |p| Process { tty: None, ..p }),
-        ("session", |p| Process {
-            sid: Some(p.pid + 1),
-            ..p
-        }),
-        ("group", |p| Process {
-            pgid: p.pgid + 1,
-            ..p
-        }),
-        ("parent", |p| Process {
-            ppid: p.ppid + 1,
-            ..p
-        }),
-    ];
-    for (what, doctor) in doctors {
-        let err = scene
-            .verify_with(&Doctored(|p| Some(doctor(p))))
-            .unwrap_err();
-        assert!(
-            matches!(err, VerifyError::OwnershipChanged),
-            "{what}: {err:?}"
-        );
-    }
+/// One test per leader field a change to which refuses verification.
+macro_rules! changed_leaders {
+    ($($name:ident: |$p:ident| $doctored:expr,)+) => {$(
+        #[test]
+        fn $name() {
+            let scene = Scene::recorded(stringify!($name));
+            let doctor: Doctor = |$p| $doctored;
+            let err = scene.verify_with(&Doctored(|p| Some(doctor(p)))).unwrap_err();
+            assert!(matches!(err, VerifyError::OwnershipChanged), "{err:?}");
+        }
+    )+};
+}
+
+changed_leaders! {
+    verify_refuses_a_leader_with_another_start: |p| Process {
+        start: StartIdentity::parse("linux:1"),
+        ..p
+    },
+    verify_refuses_a_leader_without_a_start: |p| Process { start: None, ..p },
+    verify_refuses_a_leader_off_its_terminal: |p| Process { tty: None, ..p },
+    verify_refuses_a_leader_in_another_session: |p| Process {
+        sid: Some(p.pid + 1),
+        ..p
+    },
+    verify_refuses_a_leader_in_another_group: |p| Process {
+        pgid: p.pgid + 1,
+        ..p
+    },
+    verify_refuses_a_leader_with_another_parent: |p| Process {
+        ppid: p.ppid + 1,
+        ..p
+    },
 }
 
 /// Evidence for the wire-shape cases: pane `%7` of `$3`, leader 4242 on
@@ -388,34 +388,35 @@ fn wire_evidence() -> Evidence {
 #[test]
 fn wire_shape_of_a_live_pane_is_live() {
     let shape = classify("$3\t%7\t4242\t/dev/pts/9\t0", &wire_evidence());
-    assert_eq!(shape.unwrap(), Liveness::Live);
+    assert_eq!(shape.unwrap(), Shape::Live);
 }
 
 #[test]
-fn wire_shape_of_a_closed_terminal_is_down() {
-    // tmux 3.8 clears the PID when the pty closes, before reaping.
+fn wire_shape_of_a_closed_terminal_is_closed() {
+    // tmux 3.8 clears the PID when the pty closes, before reaping; the
+    // leader's own record then decides.
     let shape = classify("$3\t%7\t\t/dev/pts/9\t0", &wire_evidence());
-    assert_eq!(shape.unwrap(), Liveness::Down);
+    assert_eq!(shape.unwrap(), Shape::Closed);
 }
 
 #[test]
 fn wire_shape_of_a_dead_pane_without_a_pid_is_down() {
     let shape = classify("$3\t%7\t\t/dev/pts/9\t1", &wire_evidence());
-    assert_eq!(shape.unwrap(), Liveness::Down);
+    assert_eq!(shape.unwrap(), Shape::Down);
 }
 
 #[test]
 fn wire_shape_of_a_reaped_pane_is_down() {
     // Once reaped, tmux 3.8 expands every pane format to empty.
     let shape = classify("\t\t\t\t", &wire_evidence());
-    assert_eq!(shape.unwrap(), Liveness::Down);
+    assert_eq!(shape.unwrap(), Shape::Down);
 }
 
 #[test]
 fn wire_shape_of_a_retained_pane_is_down() {
     // tmux 3.7 and earlier keep the PID on a remain-on-exit pane.
     let shape = classify("$3\t%7\t4242\t/dev/pts/9\t1", &wire_evidence());
-    assert_eq!(shape.unwrap(), Liveness::Down);
+    assert_eq!(shape.unwrap(), Shape::Down);
 }
 
 #[test]
@@ -444,4 +445,252 @@ fn wire_shape_in_another_session_is_ambiguous() {
         matches!(shape, Err(VerifyError::IdentityChanged)),
         "{shape:?}"
     );
+}
+
+#[test]
+fn record_without_a_leader_terminal_is_a_mismatch() {
+    let scene = Scene::new("pane-record-no-tty");
+    let err = scene
+        .record_with(&Doctored(|p| Some(Process { tty: None, ..p })))
+        .unwrap_err();
+    assert!(matches!(err, RecordError::TerminalMismatch), "{err:?}");
+}
+
+#[test]
+fn record_refuses_a_pane_that_died_while_observed() {
+    // End the leader while it is being read; tmux's second snapshot then
+    // shows the pane dead.
+    let scene = Scene::new("pane-record-replaced");
+    let err = scene
+        .record_with(&Doctored(|p| {
+            fs::write(&scene.test.release, "").unwrap();
+            scene.test.wait_dead(scene.session, scene.pane);
+            Some(p)
+        }))
+        .unwrap_err();
+    assert!(matches!(err, RecordError::PaneChanged), "{err:?}");
+    assert!(!scene.path.exists());
+}
+
+#[test]
+fn record_refuses_a_manifest_replaced_while_observed() {
+    // An identical copy keeps the digest, so only the identity check can
+    // see the replacement.
+    let scene = Scene::new("pane-record-manifest");
+    let manifest = scene.generation.join(generation::MANIFEST_FILE);
+    let err = scene
+        .record_with(&Doctored(|p| {
+            let copy = scene.generation.join("manifest.copy");
+            fs::copy(&manifest, &copy).unwrap();
+            fs::rename(&copy, &manifest).unwrap();
+            Some(p)
+        }))
+        .unwrap_err();
+    assert!(
+        matches!(err, RecordError::GenerationChangedDuring),
+        "{err:?}"
+    );
+    assert!(!scene.path.exists());
+}
+
+#[test]
+fn record_refuses_a_pane_of_another_session() {
+    let scene = Scene::new("pane-record-other");
+    let command: Vec<String> = scene
+        .test
+        .waiter(&scene.test.dir.join("other"))
+        .into_iter()
+        .map(|a| a.into_string().unwrap())
+        .collect();
+    let mut args = vec!["new-session", "-d", "-s", "other", "--"];
+    args.extend(command.iter().map(String::as_str));
+    scene.test.ctl(&args);
+    let other =
+        PaneId::parse(
+            &scene
+                .test
+                .ctl(&["display-message", "-p", "-t", "other:", "#{pane_id}"]),
+        )
+        .unwrap();
+    let err = record(
+        &scene.test.server,
+        &System,
+        scene.session,
+        other,
+        &scene.binding(),
+        &scene.fixture.ctx,
+    )
+    .unwrap_err();
+    assert!(matches!(err, RecordError::InvalidRelationship), "{err:?}");
+}
+
+#[test]
+fn verify_refuses_a_leader_that_outlived_its_terminal() {
+    // The leader closes its terminal and keeps running. tmux 3.8 then
+    // clears the pane's PID before any reap; that is not death.
+    let test = TestServer::new("pane-verify-outlived");
+    let fixture = Fixture::new("pane-verify-outlived-runtime");
+    let (generation, digest) = fixture.generation();
+    let path = evidence::controller_path(&generation);
+    let marker = test.dir.join("leader");
+    let (session, pane) = session::create(
+        &test.server,
+        &Identifier::parse("fwdports").unwrap(),
+        &nonce(&generation),
+        &test.dir,
+        &test.script(
+            "trap '' HUP; echo $$ >\"$1\"; read -r _; \
+             exec </dev/null >/dev/null 2>&1; \
+             while [ ! -e \"$2\" ]; do sleep 0.02; done",
+            &[&marker],
+        ),
+    )
+    .unwrap();
+    test.wait_pid(&marker);
+    let binding = Binding {
+        generation: &generation,
+        digest,
+        path: &path,
+    };
+    record(&test.server, &System, session, pane, &binding, &fixture.ctx).unwrap();
+    test.ctl(&["send-keys", "-t", &pane.to_string(), "Enter"]);
+
+    // Older tmux keeps the PID and the leader stays verifiably live; either
+    // way, the running leader must never read as down.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
+        let verdict = verify(&test.server, &System, &binding, &fixture.ctx);
+        assert!(
+            !matches!(verdict, Ok(Liveness::Down)),
+            "running leader read as down"
+        );
+        if matches!(verdict, Err(VerifyError::LeaderOutlivedTerminal)) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn closed_terminal_with_the_leader_gone_is_down() {
+    let scene = Scene::recorded("pane-closed-gone");
+    let evidence = scene.evidence();
+    check_exited(&Doctored(|_| None), &evidence).unwrap();
+}
+
+#[test]
+fn closed_terminal_with_a_zombie_leader_is_down() {
+    let scene = Scene::recorded("pane-closed-zombie");
+    let evidence = scene.evidence();
+    check_exited(&Doctored(|p| Some(Process { state: 'Z', ..p })), &evidence).unwrap();
+}
+
+#[test]
+fn closed_terminal_with_the_pid_reused_is_down() {
+    let scene = Scene::recorded("pane-closed-reused");
+    let evidence = scene.evidence();
+    let reused = Doctored(|p| {
+        Some(Process {
+            start: StartIdentity::parse("linux:1"),
+            ..p
+        })
+    });
+    check_exited(&reused, &evidence).unwrap();
+}
+
+#[test]
+fn closed_terminal_with_the_leader_running_is_ambiguous() {
+    let scene = Scene::recorded("pane-closed-running");
+    let err = check_exited(&System, &scene.evidence()).unwrap_err();
+    assert!(
+        matches!(err, VerifyError::LeaderOutlivedTerminal),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn closed_terminal_with_an_unreadable_leader_is_ambiguous() {
+    let scene = Scene::recorded("pane-closed-unreadable");
+    let err = check_exited(&Unreadable, &scene.evidence()).unwrap_err();
+    assert!(matches!(err, VerifyError::LeaderUninspectable), "{err:?}");
+}
+
+#[test]
+fn verify_refuses_when_tmux_cannot_run() {
+    // A client that cannot start says nothing about the server.
+    let scene = Scene::recorded("pane-verify-no-tmux");
+    let server = Server::new(
+        scene.test.dir.join("missing-tmux"),
+        scene.test.server.socket(),
+    );
+    let err = verify(&server, &System, &scene.binding(), &scene.fixture.ctx).unwrap_err();
+    assert!(
+        matches!(err, VerifyError::Tmux(TmuxError::Spawn(_))),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn wire_shape_without_session_but_with_a_pane_is_ambiguous() {
+    let shape = classify("\t%7\t\t\t0", &wire_evidence());
+    assert!(
+        matches!(shape, Err(VerifyError::IdentityChanged)),
+        "{shape:?}"
+    );
+}
+
+#[test]
+fn errors_display_their_diagnostics() {
+    let verify_cases = [
+        (
+            VerifyError::NonceUnreadable,
+            "cannot read the tmux session nonce",
+        ),
+        (VerifyError::NonceChanged, "tmux session nonce changed"),
+        (VerifyError::IdentityChanged, "tmux pane identity changed"),
+        (
+            VerifyError::LeaderUninspectable,
+            "cannot inspect tmux pane leader",
+        ),
+        (
+            VerifyError::OwnershipChanged,
+            "pane process ownership evidence changed",
+        ),
+        (
+            VerifyError::LeaderOutlivedTerminal,
+            "recorded leader outlived its pane terminal",
+        ),
+    ];
+    for (err, text) in verify_cases {
+        assert_eq!(err.to_string(), text);
+    }
+    let record_cases = [
+        (
+            RecordError::GenerationChangedBefore,
+            "generation changed before pane observation",
+        ),
+        (
+            RecordError::InvalidRelationship,
+            "live tmux pane relationship is invalid",
+        ),
+        (
+            RecordError::LeaderUninspectable,
+            "cannot inspect tmux pane leader",
+        ),
+        (
+            RecordError::TerminalMismatch,
+            "tmux pane terminal does not match its leader",
+        ),
+        (
+            RecordError::PaneChanged,
+            "tmux pane changed while being observed",
+        ),
+        (
+            RecordError::GenerationChangedDuring,
+            "generation changed during pane observation",
+        ),
+    ];
+    for (err, text) in record_cases {
+        assert_eq!(err.to_string(), text);
+    }
 }

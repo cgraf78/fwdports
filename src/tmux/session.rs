@@ -7,13 +7,19 @@
 //! never cleanup authority.
 
 use super::{
-    CONTROL_WINDOW, GENERATION_VAR, PaneId, Server, SessionId, TRANSPORT_WINDOW, TmuxError,
+    CONTROL_WINDOW, GENERATION_VAR, PaneId, Server, SessionId, Stderr, TRANSPORT_WINDOW, TmuxError,
     WindowId, check_nonce, is_real_dir, nonce_line, tab_fields, with_command,
 };
 use crate::config::Identifier;
 use crate::pathtext;
 use std::ffi::OsStr;
 use std::path::Path;
+
+/// The pane option holding a transport pane's label, which the window's
+/// border format shows.
+const LABEL_OPTION: &str = "@fwdports_label";
+/// The controller pane's title.
+const CONTROLLER_TITLE: &str = "controller";
 
 /// Create the detached session `name` on `server`, its first window the
 /// transport window running `command` in `start_dir`, with `nonce` in its
@@ -54,7 +60,7 @@ pub fn create<C: AsRef<OsStr>>(
     // evidence. The queue also pins the detached-server lifecycle options
     // after the user's config loads but before this deliberately detached
     // supervision session exists.
-    let env = format!("{GENERATION_VAR}={nonce}");
+    let env = nonce_line(nonce);
     let argv = with_command(
         &[
             "start-server".as_ref(),
@@ -91,10 +97,14 @@ pub fn create<C: AsRef<OsStr>>(
         command,
     );
     let reply = server.run(&argv)?;
-    let (session, pane) = reply
-        .split_once(':')
-        .and_then(|(s, p)| Some((SessionId::parse(s)?, PaneId::parse(p)?)))
-        .ok_or(TmuxError::InvalidSessionIdentity)?;
+    let (session_part, pane_part) = reply.split_once(':').unwrap_or((&reply, ""));
+    let session = SessionId::parse(session_part).ok_or(TmuxError::InvalidSessionIdentity)?;
+    let Some(pane) = PaneId::parse(pane_part) else {
+        // The session was created and named; without its pane it cannot
+        // be verified, so remove it by the ID tmux just reported.
+        let _ = server.quiet(&["kill-session", "-t", &session.to_string()]);
+        return Err(TmuxError::InvalidSessionIdentity);
+    };
 
     // Retaining a dead pane lets the controller report the real exit
     // status. It is set at once, while the pane's process is still
@@ -143,6 +153,17 @@ pub fn create<C: AsRef<OsStr>>(
 /// but before durable pane evidence could be written. Past that point
 /// cleanup needs the stronger process evidence.
 pub fn abort_created(server: &Server, session: SessionId, nonce: &str) -> Result<(), TmuxError> {
+    abort(server, session, nonce, Stderr::Shown)
+}
+
+/// [`abort_created`], with tmux's own errors shown or discarded: rollback
+/// inside another operation reports that operation's failure instead.
+fn abort(
+    server: &Server,
+    session: SessionId,
+    nonce: &str,
+    stderr: Stderr,
+) -> Result<(), TmuxError> {
     check_nonce(nonce)?;
     let target = session.to_string();
     if server.quiet(&["has-session", "-t", &target]).is_err() {
@@ -152,7 +173,9 @@ pub fn abort_created(server: &Server, session: SessionId, nonce: &str) -> Result
     if recorded != nonce_line(nonce) {
         return Err(TmuxError::RefusingToAbortOtherNonce);
     }
-    server.run(&["kill-session", "-t", &target]).map(drop)
+    server
+        .call(&["kill-session", "-t", &target], stderr)
+        .map(drop)
 }
 
 /// Split a new pane running `command` in `start_dir` into `session`'s
@@ -257,7 +280,7 @@ pub fn configure_transport_pane(
         "-p",
         "-t",
         &pane_text,
-        "@fwdports_label",
+        LABEL_OPTION,
         &label,
         ";",
         "select-pane",
@@ -290,7 +313,7 @@ pub fn configure_transport_pane(
         "-t",
         &window_text,
         "pane-border-format",
-        " #{@fwdports_label} ",
+        &format!(" #{{{LABEL_OPTION}}} "),
         ";",
         "set-option",
         "-w",
@@ -398,8 +421,11 @@ pub fn create_control_window<C: AsRef<OsStr>>(
     command: &[C],
 ) -> Result<PaneId, TmuxError> {
     check_nonce(nonce)?;
-    if command.is_empty() || !is_real_dir(start_dir) {
+    if command.is_empty() {
         return Err(TmuxError::Unavailable);
+    }
+    if !is_real_dir(start_dir) {
+        return Err(TmuxError::StartDirectoryUnavailable);
     }
     if !server.nonce_is(session, nonce)? {
         return Err(TmuxError::NonceChangedBeforeController);
@@ -425,7 +451,7 @@ pub fn create_control_window<C: AsRef<OsStr>>(
     let (window, pane) = match control_identity(&reply) {
         Ok(ids) => ids,
         Err(shape) => {
-            let aborted = abort_created(server, session, nonce).is_ok();
+            let aborted = abort(server, session, nonce, Stderr::Quiet).is_ok();
             return Err(match (shape, aborted) {
                 (Shape::Invalid, true) => TmuxError::InvalidControllerIdentity,
                 (Shape::Invalid, false) => TmuxError::CannotAbortAfterInvalidControllerIdentity,
@@ -438,7 +464,7 @@ pub fn create_control_window<C: AsRef<OsStr>>(
         return Ok(pane);
     }
     if abort_created_window(server, session, nonce, window, pane).is_ok()
-        || abort_created(server, session, nonce).is_ok()
+        || abort(server, session, nonce, Stderr::Quiet).is_ok()
     {
         return Err(TmuxError::ControllerSetupFailed);
     }
@@ -446,8 +472,8 @@ pub fn create_control_window<C: AsRef<OsStr>>(
 }
 
 /// How a `new-window` reply failed to identify the window and pane.
-#[derive(Clone, Copy)]
-enum Shape {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Shape {
     /// Not `@DIGIT...:%DIGIT...` at all.
     Invalid,
     /// That shape, but not two plain numbers.
@@ -457,13 +483,17 @@ enum Shape {
 /// Parse `new-window`'s `@N:%N` reply. Bash told a reply missing the
 /// shape (its glob `@[0-9]*:%[0-9]*`) from one with the shape but stray
 /// characters, and printed different diagnostics for them.
-fn control_identity(reply: &str) -> Result<(WindowId, PaneId), Shape> {
-    let shaped = reply.strip_prefix('@').is_some_and(|rest| {
-        rest.starts_with(|c: char| c.is_ascii_digit())
-            && rest
-                .split_once(":%")
-                .is_some_and(|(_, pane)| pane.starts_with(|c: char| c.is_ascii_digit()))
-    });
+pub(super) fn control_identity(reply: &str) -> Result<(WindowId, PaneId), Shape> {
+    let digit_first = |text: &str| text.starts_with(|c: char| c.is_ascii_digit());
+    // The glob's `*` matches anything, so any `:%DIGIT` after the first
+    // digit completes the shape, not only the first `:%`.
+    let shaped = reply
+        .strip_prefix('@')
+        .filter(|rest| digit_first(rest))
+        .is_some_and(|rest| {
+            rest.match_indices(":%")
+                .any(|(at, _)| at >= 1 && digit_first(&rest[at + 2..]))
+        });
     if !shaped {
         return Err(Shape::Invalid);
     }
@@ -504,7 +534,7 @@ fn configure_control_window(
             "-t",
             &pane_text,
             "-T",
-            "controller",
+            CONTROLLER_TITLE,
             ";",
             "set-option",
             "-w",
@@ -586,8 +616,10 @@ pub struct Location {
 
 /// Where `pane` is, if tmux still places it in `session`.
 pub fn pane_location(server: &Server, session: SessionId, pane: PaneId) -> Option<Location> {
+    // A missing pane is an ordinary answer for the inspection report, so
+    // tmux's own error is not shown.
     let reply = server
-        .run(&[
+        .quiet(&[
             "display-message",
             "-p",
             "-t",

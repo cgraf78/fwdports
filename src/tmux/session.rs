@@ -720,14 +720,85 @@ pub(crate) fn remove_forced(
         let start = crate::process::start_identity(pid).ok_or(TmuxError::OwnershipUnverified)?;
         Ok(Some((id, created, pid, start)))
     };
-    let Some(observed) = observe()? else {
-        return Ok(());
+    let observed = match observe() {
+        Ok(Some(observed)) => observed,
+        Ok(None) => return Ok(()),
+        // A dead tmux can leave a socket inode behind. Failed tmux output
+        // alone says nothing about liveness. Accept only a connection
+        // refusal bracketed by identity checks on the original owned
+        // socket, then leave normal tmux startup to handle the stale name.
+        Err(TmuxError::Failed)
+            if socket()? == Some(identity)
+                && no_socket_listener(server.socket())
+                && socket()? == Some(identity) =>
+        {
+            return Ok(());
+        }
+        Err(err) => return Err(err),
     };
     if observe()?.as_ref() != Some(&observed) || socket()? != Some(identity) {
         return Err(TmuxError::OwnershipUnverified);
     }
     server.quiet(&["kill-session", "-t", &observed.0.to_string()])?;
     Ok(())
+}
+
+/// A refused stream connection is insufficient on macOS: XNU can also
+/// refuse when a live listener's accept queue is full. Its datagram connect
+/// checks socket type before the accept path, so EPROTOTYPE still proves a
+/// live stream socket is attached. A live datagram is rejected by the stream
+/// probe first, and nothing is sent by either probe.
+fn no_socket_listener(path: &Path) -> bool {
+    let refused = stream_connection_refused(path);
+    #[cfg(target_os = "macos")]
+    let refused = refused
+        && std::os::unix::net::UnixDatagram::unbound().is_ok_and(|socket| {
+            socket
+                .connect(path)
+                .is_err_and(|err| err.raw_os_error() == Some(libc::ECONNREFUSED))
+        });
+    refused
+}
+
+/// Use a nonblocking stream probe so a foreign listener with a full queue
+/// cannot make this check hold the lifecycle lock indefinitely.
+fn stream_connection_refused(path: &Path) -> bool {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let bytes = path.as_os_str().as_bytes();
+    // SAFETY: sockaddr_un is made of integers, with zero filling sun_path
+    // and its terminator before we add the pathname.
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if bytes.len() >= address.sun_path.len() || bytes.contains(&0) {
+        return false;
+    }
+    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (&byte, dest) in bytes.iter().zip(address.sun_path.iter_mut()) {
+        *dest = byte as libc::c_char;
+    }
+    let length =
+        (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1) as libc::socklen_t;
+    #[cfg(target_os = "macos")]
+    {
+        address.sun_len = length as libc::c_uchar;
+    }
+    // SAFETY: socket returns either an owned fresh fd or -1; the checked
+    // pathname length keeps the address supplied to connect in bounds.
+    unsafe {
+        let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0);
+        if fd < 0 {
+            return false;
+        }
+        let fd = OwnedFd::from_raw_fd(fd);
+        if libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) < 0
+            || libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) < 0
+        {
+            return false;
+        }
+        libc::connect(fd.as_raw_fd(), (&raw const address).cast(), length) < 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECONNREFUSED)
+    }
 }
 
 /// Whether the caller may execute `path` (`-x`).

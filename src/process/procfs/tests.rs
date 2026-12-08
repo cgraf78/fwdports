@@ -187,7 +187,7 @@ fn releasing_process_is_released() {
 }
 
 #[test]
-fn releasing_process_before_linux_4_14_is_released() {
+fn releasing_process_on_linux_3_is_released() {
     let line = String::from_utf8_lossy(RELEASING).replacen(") X ", ") x ", 1);
     assert!(released(line.as_bytes()));
 }

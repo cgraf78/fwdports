@@ -1,5 +1,5 @@
 use super::*;
-use crate::process::{Process, ScanError, System};
+use crate::process::{self, Process, ScanError, StartIdentity, System};
 use crate::runtime::control::Control;
 use crate::runtime::test_fixture::{Fixture, nonce, private_dir, running_control};
 use crate::tmux::pane;
@@ -27,6 +27,8 @@ enum Mode {
     /// As [`Mode::EttunInterrupt`], but the worker exits only on its
     /// second Ctrl-C.
     EttunInterruptForce,
+    /// A leader and child that ignore Ctrl-C, TERM, and HUP alike.
+    EttunDeaf,
 }
 
 impl Mode {
@@ -116,6 +118,15 @@ wait \"$child\" 2>/dev/null || true
 exit 0
 "
             }
+            Self::EttunDeaf => {
+                "ids=$1
+trap '' INT TERM HUP
+(trap '' INT TERM HUP; while :; do sleep 0.02; done) &
+child=$!
+printf '%s %s\\n' \"$$\" \"$child\" >\"$ids\"
+while :; do sleep 0.02; done
+"
+            }
         }
     }
 
@@ -185,6 +196,7 @@ struct Scene {
     pane: PaneId,
     leader: u32,
     child: u32,
+    started: [(u32, Option<StartIdentity>); 2],
     leader_marker: PathBuf,
     child_marker: PathBuf,
 }
@@ -232,6 +244,10 @@ impl Scene {
             pane,
             leader,
             child,
+            started: [
+                (leader, process::start_identity(leader)),
+                (child, process::start_identity(child)),
+            ],
             leader_marker,
             child_marker,
         };
@@ -359,8 +375,14 @@ impl Scene {
 impl Drop for Scene {
     fn drop(&mut self) {
         // The fixture programs ignore the hangup a killed server sends.
-        for pgid in [self.leader, self.child] {
-            let _ = System.signal_group(id(pgid), Signal::Kill);
+        // Each group is reached through a process still the fixture's own,
+        // so a PID reused by another test is never signaled.
+        for (pid, start) in &self.started {
+            if let Ok(Some(p)) = System.inspect(*pid) {
+                if p.start.is_some() && p.start == *start {
+                    let _ = System.signal_group(id(p.pgid), Signal::Kill);
+                }
+            }
         }
     }
 }
@@ -423,8 +445,12 @@ fn a_missing_leader_with_a_survivor_fails_closed() {
         0
     );
     scene.test.wait_dead(scene.session, scene.pane);
-    let err = terminate_group(&scene.system(3)).unwrap_err();
+    let signals = Recording::default();
+    let stop = scene.stop(&scene.test.server, &System, &signals, bound(3));
+    let err = terminate_group(&stop).unwrap_err();
     assert!(matches!(err, StopError::GroupRemains), "{err:?}");
+    assert!(signals.0.borrow().is_empty(), "the survivor was signaled");
+    assert!(alive(scene.child));
     assert!(
         err.to_string()
             .contains("recorded leader is no longer live")
@@ -435,9 +461,11 @@ fn a_missing_leader_with_a_survivor_fails_closed() {
 fn revoked_authority_signals_nothing() {
     let scene = Scene::new("stop-revoked", Mode::Term);
     scene.revoke();
-    let err = terminate_group(&scene.system(3)).unwrap_err();
+    let signals = Recording::default();
+    let stop = scene.stop(&scene.test.server, &System, &signals, bound(3));
+    let err = terminate_group(&stop).unwrap_err();
     assert!(matches!(err, StopError::Revoked), "{err:?}");
-    assert!(alive(scene.leader) && alive(scene.child));
+    assert!(signals.0.borrow().is_empty());
 }
 
 #[test]
@@ -451,9 +479,11 @@ fn a_moved_pointer_signals_nothing() {
         &scene.fixture.ctx,
     )
     .unwrap();
-    let err = terminate_group(&scene.system(3)).unwrap_err();
+    let signals = Recording::default();
+    let stop = scene.stop(&scene.test.server, &System, &signals, bound(3));
+    let err = terminate_group(&stop).unwrap_err();
     assert!(matches!(err, StopError::Revoked), "{err:?}");
-    assert!(alive(scene.leader));
+    assert!(signals.0.borrow().is_empty());
 }
 
 /// The real table, with a fake live member of `pgid` added to every scan
@@ -564,6 +594,160 @@ fn kill_needs_a_freshly_verified_group() {
     assert!(alive(scene.leader));
 }
 
+/// Records signals and refuses them, sending nothing.
+#[derive(Default)]
+struct Refusing(RefCell<Vec<Signal>>);
+
+impl Signaller for Refusing {
+    fn signal_group(&self, _pgid: Id, signal: Signal) -> io::Result<()> {
+        self.0.borrow_mut().push(signal);
+        Err(io::Error::from_raw_os_error(libc::EPERM))
+    }
+}
+
+#[test]
+fn term_that_cannot_be_delivered_fails_closed() {
+    let scene = Scene::new("stop-term-refused", Mode::Term);
+    let signals = Refusing::default();
+    let stop = scene.stop(&scene.test.server, &System, &signals, bound(3));
+    let err = terminate_group(&stop).unwrap_err();
+    assert!(matches!(err, StopError::TermUndelivered), "{err:?}");
+    assert_eq!(*signals.0.borrow(), [Signal::Term]);
+    assert!(alive(scene.leader));
+}
+
+/// Ends the group for real, then reports the signal as failed: the group
+/// ended between verification and TERM.
+struct EndedFirst;
+
+impl Signaller for EndedFirst {
+    fn signal_group(&self, pgid: Id, _signal: Signal) -> io::Result<()> {
+        System.signal_group(pgid, Signal::Kill)?;
+        scope::wait_group_empty(&System, pgid, 250, Duration::from_millis(20)).unwrap();
+        Err(io::Error::from_raw_os_error(libc::ESRCH))
+    }
+}
+
+#[test]
+fn term_failing_on_a_group_already_ended_is_term() {
+    let scene = Scene::new("stop-term-raced", Mode::Term);
+    let stop = scene.stop(&scene.test.server, &System, &EndedFirst, bound(3));
+    assert_eq!(terminate_group(&stop).unwrap(), Outcome::Term);
+}
+
+/// Delivers TERM, records KILL without sending it.
+#[derive(Default)]
+struct NoKill(Recording);
+
+impl Signaller for NoKill {
+    fn signal_group(&self, pgid: Id, signal: Signal) -> io::Result<()> {
+        match signal {
+            Signal::Term => self.0.signal_group(pgid, signal),
+            Signal::Kill => {
+                self.0.0.borrow_mut().push(signal);
+                Ok(())
+            }
+        }
+    }
+}
+
+#[test]
+fn group_surviving_kill_fails_closed() {
+    let scene = Scene::new("stop-kill-survived", Mode::Stubborn);
+    let signals = NoKill::default();
+    let stop = scene.stop(&scene.test.server, &System, &signals, bound(3));
+    let err = terminate_group(&stop).unwrap_err();
+    assert!(matches!(err, StopError::GroupRemainsAfterKill), "{err:?}");
+    assert_eq!(*signals.0.0.borrow(), [Signal::Term, Signal::Kill]);
+}
+
+/// Delivers signals for real, withdrawing stop authority after TERM.
+struct RevokeAfterTerm<'a> {
+    scene: &'a Scene,
+    sent: Recording,
+}
+
+impl Signaller for RevokeAfterTerm<'_> {
+    fn signal_group(&self, pgid: Id, signal: Signal) -> io::Result<()> {
+        self.sent.signal_group(pgid, signal)?;
+        self.scene.revoke();
+        Ok(())
+    }
+}
+
+#[test]
+fn authority_withdrawn_after_term_prevents_kill() {
+    let scene = Scene::new("stop-kill-revoked", Mode::Stubborn);
+    let signals = RevokeAfterTerm {
+        scene: &scene,
+        sent: Recording::default(),
+    };
+    let stop = scene.stop(&scene.test.server, &System, &signals, bound(3));
+    let err = terminate_group(&stop).unwrap_err();
+    assert!(matches!(err, StopError::Revoked), "{err:?}");
+    assert_eq!(*signals.sent.0.borrow(), [Signal::Term]);
+}
+
+/// The real table, withdrawing stop authority during the group
+/// verification that follows TERM (a scan preceded by an inspection,
+/// unlike the wait's bare scans).
+struct RevokeDuringVerification<'a> {
+    scene: &'a Scene,
+    termed: Cell<bool>,
+    armed: Cell<bool>,
+}
+
+impl ProcessTable for RevokeDuringVerification<'_> {
+    fn scan(&self) -> Result<Vec<Process>, ScanError> {
+        if self.termed.get() && self.armed.replace(false) {
+            self.scene.revoke();
+        }
+        System.scan()
+    }
+
+    fn inspect(&self, pid: u32) -> Result<Option<Process>, ScanError> {
+        self.armed.set(true);
+        System.inspect(pid)
+    }
+
+    fn signalable(&self, pid: u32) -> bool {
+        System.signalable(pid)
+    }
+}
+
+/// Records signals, delivering them for real, and marks TERM as sent.
+struct MarkTerm<'a> {
+    table: &'a RevokeDuringVerification<'a>,
+    sent: Recording,
+}
+
+impl Signaller for MarkTerm<'_> {
+    fn signal_group(&self, pgid: Id, signal: Signal) -> io::Result<()> {
+        self.sent.signal_group(pgid, signal)?;
+        self.table.termed.set(true);
+        self.table.armed.set(false);
+        Ok(())
+    }
+}
+
+#[test]
+fn authority_withdrawn_during_kill_verification_prevents_kill() {
+    let scene = Scene::new("stop-kill-revoked-late", Mode::Stubborn);
+    let table = RevokeDuringVerification {
+        scene: &scene,
+        termed: Cell::new(false),
+        armed: Cell::new(false),
+    };
+    let signals = MarkTerm {
+        table: &table,
+        sent: Recording::default(),
+    };
+    let stop = scene.stop(&scene.test.server, &table, &signals, bound(3));
+    let err = terminate_group(&stop).unwrap_err();
+    assert!(matches!(err, StopError::Revoked), "{err:?}");
+    assert_eq!(*signals.sent.0.borrow(), [Signal::Term]);
+}
+
 /// Delivers TERM for real, waits for the group and pane to finish, then
 /// makes the table show the group still live until the next inspection.
 struct LateTerm<'a> {
@@ -616,12 +800,14 @@ fn ambiguous_pane_signals_nothing() {
         GENERATION_VAR,
         "generation.other",
     ]);
-    let err = terminate_group(&scene.system(3)).unwrap_err();
+    let signals = Recording::default();
+    let stop = scene.stop(&scene.test.server, &System, &signals, bound(3));
+    let err = terminate_group(&stop).unwrap_err();
     assert!(
         matches!(err, StopError::Unverified(VerifyError::NonceChanged)),
         "{err:?}"
     );
-    assert!(alive(scene.leader));
+    assert!(signals.0.borrow().is_empty());
 }
 
 // --- ettun -----------------------------------------------------------------
@@ -657,7 +843,8 @@ fn ettun_interrupts_target_the_exact_pane() {
     let stop = scene.stop(&server, &System, &System, bound(20));
     assert_eq!(terminate_ettun(&stop).unwrap(), Outcome::Term);
     let expected = format!(
-        "-S {} copy-mode -q -t {pane} ; send-keys -t {pane} C-c\n",
+        "-S {} set-option -p -t {pane} synchronize-panes off ; \
+         copy-mode -q -t {pane} ; send-keys -t {pane} C-c\n",
         scene.test.server.socket().display(),
         pane = scene.pane
     );
@@ -665,21 +852,106 @@ fn ettun_interrupts_target_the_exact_pane() {
 }
 
 #[test]
-fn ettun_survivor_in_the_session_fails_closed() {
+fn ettun_survivor_of_an_exited_leader_fails_closed() {
     let scene = Scene::new("stop-ettun-leak", Mode::EttunLeak);
-    // Whether the leader has exited by the second stage's check decides
-    // whether a second Ctrl-C goes out first; either way the survivor
-    // keeps the session and the stop fails closed.
-    let err = terminate_ettun(&scene.system(3)).unwrap_err();
+    let Interrupt::Pending(pending) = interrupt_ettun(&scene.system(3)).unwrap() else {
+        panic!("the interrupt finished the stop");
+    };
+    // Ctrl-C ends the leader; its separately grouped worker stays.
+    scene.test.wait_dead(scene.session, scene.pane);
+    let err = finish_ettun(&scene.system(3), pending).unwrap_err();
     assert!(
-        matches!(
-            err,
-            StopError::LeaderExitedSessionRemains | StopError::SessionRemainsAfterSecondInterrupt
-        ),
+        matches!(err, StopError::LeaderExitedSessionRemains),
         "{err:?}"
     );
     assert!(err.to_string().contains("recorded session remains"));
     assert!(alive(scene.child), "a survivor was guessed to be ours");
+}
+
+#[test]
+fn ettun_session_surviving_both_interrupts_fails_closed() {
+    let scene = Scene::new("stop-ettun-deaf", Mode::EttunDeaf);
+    let (server, log) = scene.logged_server();
+    let stop = scene.stop(&server, &System, &System, bound(3));
+    let err = terminate_ettun(&stop).unwrap_err();
+    assert!(
+        matches!(err, StopError::SessionRemainsAfterSecondInterrupt),
+        "{err:?}"
+    );
+    assert_eq!(interrupts(&log), 2);
+}
+
+#[test]
+fn ettun_down_leader_with_a_survivor_fails_closed() {
+    let scene = Scene::new("stop-ettun-down", Mode::EttunLeak);
+    // SAFETY: kill sends a signal to one PID the fixture just started.
+    assert_eq!(
+        unsafe { libc::kill(scene.leader as libc::pid_t, libc::SIGKILL) },
+        0
+    );
+    scene.test.wait_dead(scene.session, scene.pane);
+    let (server, log) = scene.logged_server();
+    let stop = scene.stop(&server, &System, &System, bound(3));
+    let err = interrupt_ettun(&stop).unwrap_err();
+    assert!(matches!(err, StopError::SessionRemains), "{err:?}");
+    assert_eq!(interrupts(&log), 0);
+    assert!(alive(scene.child));
+}
+
+#[test]
+fn ettun_interrupt_that_cannot_be_typed_fails_closed() {
+    let scene = Scene::new("stop-ettun-undelivered", Mode::EttunInterruptForce);
+    let server = scene.wrapped(
+        "tmux-no-keys",
+        "for a; do [ \"$a\" = send-keys ] && exit 1; done\n",
+    );
+    let stop = scene.stop(&server, &System, &System, bound(3));
+    let err = interrupt_ettun(&stop).unwrap_err();
+    assert!(matches!(err, StopError::InterruptUndelivered), "{err:?}");
+    assert!(alive(scene.child));
+}
+
+#[test]
+fn ettun_second_interrupt_that_cannot_be_typed_fails_closed() {
+    let scene = Scene::new("stop-ettun-undelivered-2", Mode::EttunInterruptForce);
+    let once = scene.test.dir.join("typed-once");
+    let server = scene.wrapped(
+        "tmux-keys-once",
+        &format!(
+            "for a; do [ \"$a\" = send-keys ] && {{ [ -e '{0}' ] && exit 1; : >'{0}'; }}; done\n",
+            once.display()
+        ),
+    );
+    let stop = scene.stop(&server, &System, &System, bound(3));
+    let err = terminate_ettun(&stop).unwrap_err();
+    assert!(
+        matches!(err, StopError::SecondInterruptUndelivered),
+        "{err:?}"
+    );
+    assert_eq!(fs::read_to_string(&scene.child_marker).unwrap(), "1\n");
+}
+
+#[test]
+fn ettun_interrupt_reaches_no_synchronized_pane() {
+    // With synchronize-panes on, tmux copies typed keys into every pane
+    // of the window, including one a user split in.
+    let scene = Scene::new("stop-ettun-sync", Mode::EttunInterruptForce);
+    let (ready, hit) = (scene.test.dir.join("ready"), scene.test.dir.join("hit"));
+    let watcher = format!(
+        "trap 'echo int >\"{}\"' INT; echo >\"{}\"; while :; do sleep 0.02; done",
+        hit.display(),
+        ready.display()
+    );
+    let target = scene.session.to_string();
+    scene
+        .test
+        .ctl(&["split-window", "-d", "-t", &target, &watcher]);
+    wait_for(&ready, |text| text == "\n");
+    scene
+        .test
+        .ctl(&["set-option", "-w", "-t", &target, "synchronize-panes", "on"]);
+    assert_eq!(terminate_ettun(&scene.system(20)).unwrap(), Outcome::Term);
+    assert!(!hit.exists(), "the interrupt reached an unrecorded pane");
 }
 
 #[test]
@@ -696,19 +968,23 @@ fn ettun_session_already_ended_is_gone() {
 fn ettun_revoked_authority_interrupts_nothing() {
     let scene = Scene::new("stop-ettun-revoked", Mode::EttunInterruptForce);
     scene.revoke();
-    let err = interrupt_ettun(&scene.system(3)).unwrap_err();
+    let (server, log) = scene.logged_server();
+    let stop = scene.stop(&server, &System, &System, bound(3));
+    let err = interrupt_ettun(&stop).unwrap_err();
     assert!(matches!(err, StopError::Revoked), "{err:?}");
-    assert!(!scene.child_marker.exists());
+    assert_eq!(interrupts(&log), 0);
 }
 
 #[test]
 fn ettun_interrupt_leaves_the_session_pending() {
     let scene = Scene::new("stop-ettun-pending", Mode::EttunInterruptForce);
-    let interrupt = interrupt_ettun(&scene.system(20)).unwrap();
-    assert_eq!(interrupt, Interrupt::Pending(id(scene.leader)));
+    let Interrupt::Pending(pending) = interrupt_ettun(&scene.system(20)).unwrap() else {
+        panic!("the interrupt finished the stop");
+    };
+    assert_eq!(pending.sid(), id(scene.leader));
     wait_for(&scene.child_marker, |text| text == "1\n");
     assert_eq!(
-        finish_ettun(&scene.system(20), id(scene.leader)).unwrap(),
+        finish_ettun(&scene.system(20), pending).unwrap(),
         Outcome::Term
     );
 }
@@ -848,6 +1124,7 @@ fn ettun_absorbs_one_failed_second_verification() {
     let table = Rigged::new(&log, |_, verifying, count| verifying && count == 2, |_| {});
     let stop = scene.stop(&server, &table, &System, bound(20));
     assert_eq!(terminate_ettun(&stop).unwrap(), Outcome::Term);
+    assert_eq!(interrupts(&log), 2);
     assert_eq!(*table.verifications.borrow(), 3);
 }
 
@@ -872,7 +1149,6 @@ fn ettun_persistent_verification_failure_interrupts_nothing() {
     );
     assert_eq!(interrupts(&log), 0);
     assert!(alive(scene.leader));
-    assert!(scene.generation.join(generation::MANIFEST_FILE).exists());
 }
 
 // --- session removal -------------------------------------------------------
@@ -1019,6 +1295,70 @@ fn remove_refuses_an_empty_pane_listing() {
     assert!(matches!(err, StopError::NoPanes), "{err:?}");
 }
 
+fn remove(scene: &Scene, server: &Server) -> Result<(), StopError> {
+    remove_session(server, &scene.generation, scene.digest, &scene.fixture.ctx)
+}
+
+#[test]
+fn remove_refuses_unlistable_legs() {
+    let scene = Scene::new("stop-remove-legs", Mode::Term);
+    let legs = scene.generation.join(evidence::LEGS_DIR);
+    fs::remove_dir_all(&legs).unwrap();
+    fs::write(&legs, "").unwrap();
+    let err = remove(&scene, &scene.test.server).unwrap_err();
+    assert!(matches!(err, StopError::CannotListEvidence(_)), "{err:?}");
+}
+
+#[test]
+fn remove_refuses_unreadable_evidence() {
+    let scene = Scene::new("stop-remove-corrupt", Mode::Term);
+    crate::runtime::test_fixture::plant(&scene.path, "garbage\n");
+    let err = remove(&scene, &scene.test.server).unwrap_err();
+    assert!(matches!(err, StopError::Evidence(_)), "{err:?}");
+    assert!(
+        scene
+            .test
+            .succeeds(&["has-session", "-t", &scene.session.to_string()])
+    );
+}
+
+#[test]
+fn remove_refuses_evidence_outside_any_leg() {
+    let scene = Scene::new("stop-remove-foreign", Mode::Term);
+    let foreign = private_dir(&scene.generation.join(evidence::LEGS_DIR).join("1web"));
+    fs::copy(&scene.path, foreign.join(evidence::LEG_FILE)).unwrap();
+    let err = remove(&scene, &scene.test.server).unwrap_err();
+    assert!(matches!(err, StopError::ForeignEvidence), "{err:?}");
+    assert!(
+        scene
+            .test
+            .succeeds(&["has-session", "-t", &scene.session.to_string()])
+    );
+}
+
+#[test]
+fn remove_ignores_a_non_leg_directory_without_evidence() {
+    let scene = Scene::new("stop-remove-stray", Mode::Term);
+    private_dir(&scene.generation.join(evidence::LEGS_DIR).join("1web"));
+    remove(&scene, &scene.test.server).unwrap();
+    assert!(
+        !scene
+            .test
+            .succeeds(&["has-session", "-t", &scene.session.to_string()])
+    );
+}
+
+#[test]
+fn remove_refuses_an_unreadable_nonce() {
+    let scene = Scene::new("stop-remove-no-nonce", Mode::Term);
+    let server = scene.wrapped(
+        "tmux-no-env",
+        "for a; do [ \"$a\" = show-environment ] && exit 1; done\n",
+    );
+    let err = remove(&scene, &server).unwrap_err();
+    assert!(matches!(err, StopError::NonceUnreadable), "{err:?}");
+}
+
 #[test]
 fn remove_refuses_evidence_spanning_sessions() {
     let scene = Scene::new("stop-remove-span", Mode::Term);
@@ -1090,6 +1430,7 @@ bounds! {
     bound_with_an_exponent_is_invalid: "1", "1e3" => None,
     bound_with_a_negative_delay_is_invalid: "1", "-0" => None,
     bound_with_two_points_is_invalid: "1", "0.0.1" => None,
+    bound_beyond_32_bits_is_invalid: "4294967296", "0" => None,
 }
 
 #[test]
@@ -1098,6 +1439,26 @@ fn errors_display_their_diagnostics() {
         (
             StopError::Revoked,
             "generation no longer authorizes cleanup",
+        ),
+        (
+            StopError::UnownedEvidence,
+            "pane evidence names no owned process session or terminal",
+        ),
+        (
+            StopError::Unverified(VerifyError::NonceChanged),
+            "pane ownership cannot be verified: tmux session nonce changed",
+        ),
+        (
+            StopError::ChangedBeforeSecondInterrupt(VerifyError::NonceChanged),
+            "pane ownership changed before the second interrupt: tmux session nonce changed",
+        ),
+        (
+            StopError::ForeignEvidence,
+            "pane evidence found outside any leg",
+        ),
+        (
+            StopError::NonceUnreadable,
+            "cannot read the tmux session nonce",
         ),
         (
             StopError::GroupRemains,

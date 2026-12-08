@@ -38,7 +38,7 @@ pub(super) fn inspect(pid: u32) -> Result<Option<Process>, ScanError> {
 }
 
 /// Whether the line shows a process the kernel is releasing (state `X`,
-/// or `x` before Linux 4.14). Such a process has exited and been reaped;
+/// or `x` on Linux 2.6.33 to 3.13). Such a process has exited and been reaped;
 /// its group and session already read as -1, so it would otherwise fail
 /// the parse and with it the whole scan, whenever any process on the
 /// system happened to be mid-exit. A zombie (`Z`) has not been reaped and

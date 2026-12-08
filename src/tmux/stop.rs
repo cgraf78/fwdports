@@ -6,9 +6,13 @@
 //! names it and its control record says `stopping`/`stopped`), tmux
 //! shows the recorded pane live with its recorded leader (see
 //! [`pane::verify`]), and the leader's group or session still holds only
-//! that leader's processes (see [`owner`]). A pane already down is
-//! accepted only once its recorded scope is completely and unambiguously
-//! empty; a survivor is never signaled on stale evidence.
+//! that leader's processes (see [`owner`]). Stop authority is checked
+//! again after those observations, immediately before each signal or
+//! interrupt. A pane already down is accepted only once its recorded
+//! scope is completely and unambiguously empty; a survivor is never
+//! signaled on stale evidence. Session removal rests on the session's
+//! nonce and its panes all being recorded; its caller holds the
+//! authority.
 //!
 //! Two strategies stop a pane. The default sends TERM to the leader's
 //! group and escalates to KILL. ettun's documented stop contract is
@@ -35,11 +39,13 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// How long a stop waits for a scope to empty: `attempts` looks (or
-/// verifications), `delay` apart.
+/// How long a stop waits: a wait for a scope to empty looks once and
+/// then up to `attempts` more times, and a bounded verification tries
+/// `attempts` times in all, each `delay` apart (Bash's meaning of its
+/// one count).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bound {
-    /// Looks after the first, and verification attempts in all.
+    /// The count both bounds share.
     pub attempts: NonZeroU32,
     /// The pause between looks.
     pub delay: Duration,
@@ -72,10 +78,6 @@ impl Bound {
             delay: Duration::try_from_secs_f64(delay.parse().ok()?).ok()?,
         })
     }
-
-    fn retries(self) -> u32 {
-        self.attempts.get()
-    }
 }
 
 /// What it took to stop a pane.
@@ -90,13 +92,28 @@ pub enum Outcome {
 }
 
 /// The first half of ettun's stop.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Interrupt {
     /// Nothing remains to do.
     Done(Outcome),
-    /// The first Ctrl-C went out; [`finish_ettun`] must wait for this
-    /// session to empty.
-    Pending(Id),
+    /// The first Ctrl-C went out; [`finish_ettun`] must finish the stop.
+    Pending(Pending),
+}
+
+/// An interrupted session [`finish_ettun`] must wait on. Only
+/// [`interrupt_ettun`] makes one, from the session it just verified: an
+/// arbitrary session that happened to be empty would let the finish
+/// report success without any check.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Pending {
+    sid: Id,
+}
+
+impl Pending {
+    /// The interrupted session.
+    pub fn sid(&self) -> Id {
+        self.sid
+    }
 }
 
 /// Why a pane was not stopped or its session not removed. Every case
@@ -108,8 +125,9 @@ pub enum StopError {
     Revoked,
     /// The pane's evidence could not be read or names no owner.
     Evidence(EvidenceError),
-    /// The pane's evidence records a leader that is not its own session,
-    /// which tmux's `setsid` would have made it.
+    /// The pane's evidence records a leader that is not its own session
+    /// (which tmux's `setsid` would have made it), or a terminal that no
+    /// longer exists.
     UnownedEvidence,
     /// The pane could be proven neither live nor down.
     Unverified(VerifyError),
@@ -150,6 +168,8 @@ pub enum StopError {
     SessionRemainsAfterSecondInterrupt,
     /// The generation's legs could not be listed.
     CannotListEvidence(io::Error),
+    /// Pane evidence sits under a directory that is not a leg's.
+    ForeignEvidence,
     /// The generation's evidence names more than one tmux session.
     EvidenceSpansSessions,
     /// tmux could not answer about the recorded session.
@@ -173,7 +193,9 @@ impl fmt::Display for StopError {
         match self {
             Self::Revoked => f.write_str("generation no longer authorizes cleanup"),
             Self::Evidence(err) => err.fmt(f),
-            Self::UnownedEvidence => f.write_str("pane evidence names no owned process session"),
+            Self::UnownedEvidence => {
+                f.write_str("pane evidence names no owned process session or terminal")
+            }
             Self::Unverified(err) => write!(f, "pane ownership cannot be verified: {err}"),
             Self::Ownership(err) => err.fmt(f),
             Self::GroupRemains => {
@@ -222,6 +244,7 @@ impl fmt::Display for StopError {
                 f.write_str("recorded session remains after the second interrupt")
             }
             Self::CannotListEvidence(err) => write!(f, "cannot list pane evidence: {err}"),
+            Self::ForeignEvidence => f.write_str("pane evidence found outside any leg"),
             Self::EvidenceSpansSessions => {
                 f.write_str("generation evidence spans multiple tmux sessions")
             }
@@ -273,8 +296,8 @@ pub struct Stop<'a, T, S> {
 impl<T: ProcessTable, S: Signaller> Stop<'_, T, S> {
     /// Whether the generation still authorizes cleanup: the pointer names
     /// it, with its digest, and its control record is stopping toward
-    /// stopped. Checked before and after every observation a signal or a
-    /// removal rests on, since stop authority can be withdrawn meanwhile.
+    /// stopped. Checked before and after the observations each signal
+    /// rests on, since stop authority can be withdrawn meanwhile.
     fn authorized(&self) -> bool {
         let Binding {
             generation, digest, ..
@@ -313,7 +336,7 @@ impl<T: ProcessTable, S: Signaller> Stop<'_, T, S> {
     }
 
     fn wait_session(&self, sid: Id) -> Result<(), WaitError> {
-        scope::wait_session_empty(self.table, sid, self.bound.retries(), self.bound.delay)
+        scope::wait_session_empty(self.table, sid, self.bound.attempts.get(), self.bound.delay)
     }
 
     /// The recorded group, once its pane is down: a driver's own cleanup
@@ -323,14 +346,24 @@ impl<T: ProcessTable, S: Signaller> Stop<'_, T, S> {
         Ok(scope::live_group(self.table, self.evidence()?.pgid))
     }
 
-    /// Type ettun's Ctrl-C into the recorded pane. An attached user may
-    /// have left the pane in copy mode, where C-c is a mode key rather
-    /// than terminal input, so the mode is cancelled in the same tmux
-    /// command sequence.
+    /// Type ettun's Ctrl-C into the recorded pane, in one tmux command
+    /// sequence that first turns off the pane's `synchronize-panes` (tmux
+    /// would copy the key into every other pane of the window: a pane a
+    /// user split in, never proven ours, or another ettun leg, for which
+    /// a second Ctrl-C is a force request) and cancels copy mode (an
+    /// attached user may have left the pane in it, where C-c is a mode
+    /// key rather than terminal input).
     fn interrupt_pane(&self, pane: PaneId) -> Result<(), TmuxError> {
         let target = pane.to_string();
         self.server
             .quiet(&[
+                "set-option",
+                "-p",
+                "-t",
+                &target,
+                "synchronize-panes",
+                "off",
+                ";",
                 "copy-mode",
                 "-q",
                 "-t",
@@ -373,7 +406,7 @@ pub fn terminate_group<T: ProcessTable, S: Signaller>(
             Err(_) => Err(StopError::TermUndelivered),
         };
     }
-    if stop.wait_group(pgid, stop.bound.retries()).is_ok() {
+    if stop.wait_group(pgid, stop.bound.attempts.get()).is_ok() {
         return Ok(Outcome::Term);
     }
 
@@ -394,9 +427,11 @@ pub fn terminate_group<T: ProcessTable, S: Signaller>(
         Err(err) => return Err(StopError::ChangedBeforeKill(Some(err))),
     }
     let pgid = owner::verify_group(stop.table, &stop.leader()?).map_err(StopError::Ownership)?;
+    // Bash went straight to KILL here; TERM's recheck is cheap to match.
+    stop.authorize()?;
     // A failed KILL is judged by the wait that follows.
     let _ = stop.signals.signal_group(pgid, Signal::Kill);
-    stop.wait_group(pgid, stop.bound.retries())
+    stop.wait_group(pgid, stop.bound.attempts.get())
         .map(|()| Outcome::Kill)
         .map_err(|_| StopError::GroupRemainsAfterKill)
 }
@@ -435,7 +470,7 @@ pub fn interrupt_ettun<T: ProcessTable, S: Signaller>(
             Err(_) => Err(StopError::InterruptUndelivered),
         };
     }
-    Ok(Interrupt::Pending(scope.sid))
+    Ok(Interrupt::Pending(Pending { sid: scope.sid }))
 }
 
 /// Wait for the session [`interrupt_ettun`] interrupted to empty,
@@ -443,8 +478,9 @@ pub fn interrupt_ettun<T: ProcessTable, S: Signaller>(
 /// are authenticated afresh.
 pub fn finish_ettun<T: ProcessTable, S: Signaller>(
     stop: &Stop<'_, T, S>,
-    sid: Id,
+    pending: Pending,
 ) -> Result<Outcome, StopError> {
+    let sid = pending.sid;
     // An indeterminate final look is not proof of absence, but need not
     // veto escalation: the pane and the whole session are authenticated
     // afresh below, and persistent inspection failures stop it there.
@@ -496,7 +532,17 @@ pub fn terminate_ettun<T: ProcessTable, S: Signaller>(
 ) -> Result<Outcome, StopError> {
     match interrupt_ettun(stop)? {
         Interrupt::Done(outcome) => Ok(outcome),
-        Interrupt::Pending(sid) => finish_ettun(stop, sid),
+        Interrupt::Pending(pending) => finish_ettun(stop, pending),
+    }
+}
+
+/// Whether anything (a symlink included) is at `path`; only its absence
+/// counts as absent.
+fn exists(path: &Path) -> Result<bool, StopError> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(StopError::CannotListEvidence(err)),
     }
 }
 
@@ -513,13 +559,16 @@ fn evidence_paths(generation: &Path) -> Result<Vec<PathBuf>, StopError> {
             }
             names.sort();
             for name in names {
-                // Only a leg name can hold evidence; anything else in
-                // `legs/` is not fwdports' and is left alone, as Bash's
-                // reader refused it.
-                let Some(leg) = name.to_str().and_then(Identifier::parse) else {
-                    continue;
-                };
-                paths.push(evidence::leg_path(generation, &leg));
+                match name.to_str().and_then(Identifier::parse) {
+                    Some(leg) => paths.push(evidence::leg_path(generation, &leg)),
+                    // Bash counted evidence under any name; the reader now
+                    // refuses such a path, and skipping it could leave a
+                    // pane it records unaccounted for, so it is refused.
+                    None if exists(&legs.join(&name).join(evidence::LEG_FILE))? => {
+                        return Err(StopError::ForeignEvidence);
+                    }
+                    None => {}
+                }
             }
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -545,7 +594,7 @@ pub fn remove_session(
     let mut session: Option<SessionId> = None;
     let mut recorded = Vec::new();
     for path in evidence_paths(generation)? {
-        if fs::symlink_metadata(&path).is_err() {
+        if !exists(&path)? {
             continue;
         }
         let binding = Binding {

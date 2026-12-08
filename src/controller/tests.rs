@@ -1,0 +1,882 @@
+use super::*;
+use crate::runtime::generation::{NATIVE_IMAGE, is_native};
+use crate::runtime::test_fixture::Fixture;
+use crate::runtime::{PointerKind, pointer};
+use crate::tmux::SessionId;
+use crate::tmux::test_server::{TestServer, wait_for};
+use std::cell::{Cell, RefCell};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+fn pending(fixture: &Fixture) -> pointer::Published {
+    pending_of(fixture, crate::runtime::test_fixture::PROFILE)
+}
+
+pub(super) fn pending_of(fixture: &Fixture, profile: &str) -> pointer::Published {
+    let (generation, digest) = fixture.generation_of(profile);
+    pointer::publish(
+        &fixture.root,
+        PointerKind::Pending,
+        &generation,
+        digest,
+        &fixture.ctx,
+    )
+    .unwrap();
+    pointer::Published { generation, digest }
+}
+
+fn control_for(
+    published: &Published,
+    fixture: &Fixture,
+    phase: Phase,
+    desired: Desired,
+    probe: Probe,
+) {
+    let control = Control {
+        phase,
+        desired,
+        controller_pid: Some(std::process::id()),
+        controller_start: process::start_identity(std::process::id()),
+        probe,
+    };
+    control::write(
+        &published.generation,
+        published.digest,
+        &control,
+        &fixture.ctx,
+    )
+    .unwrap();
+}
+
+pub(super) fn activate_for(published: &Published, fixture: &Fixture, probe: Probe) {
+    control_for(published, fixture, Phase::Running, Desired::Running, probe);
+    pointer::publish(
+        &fixture.root,
+        PointerKind::Active,
+        &published.generation,
+        published.digest,
+        &fixture.ctx,
+    )
+    .unwrap();
+}
+
+pub(super) fn create_pane(
+    fixture: &Fixture,
+    tmux: &TestServer,
+    published: &Published,
+    name: &Identifier,
+    first_session: Option<SessionId>,
+    leg: &str,
+) -> (SessionId, PaneId, u32) {
+    let nonce = generation::nonce(&published.generation).unwrap();
+    let leg = Identifier::parse(leg).unwrap();
+    let marker = fixture.dir.join(format!("pid-{leg}"));
+    let cmd = tmux.waiter(&marker);
+    let (session, pane) = if let Some(session) = first_session {
+        let pane = session::split(&tmux.server, session, nonce, &fixture.dir, &cmd).unwrap();
+        (session, pane)
+    } else {
+        session::create(&tmux.server, name, nonce, &fixture.dir, &cmd).unwrap()
+    };
+    let pid = tmux.wait_pid(&marker);
+    let evidence = evidence::leg_path(&published.generation, &leg);
+    let parent = evidence.parent().unwrap();
+    if !parent.parent().unwrap().exists() {
+        crate::runtime::test_fixture::private_dir(parent.parent().unwrap());
+    }
+    crate::runtime::test_fixture::private_dir(parent);
+    pane::record(
+        &tmux.server,
+        &System,
+        session,
+        pane,
+        &bind(published, &evidence),
+        &fixture.ctx,
+    )
+    .unwrap();
+    (session, pane, pid)
+}
+
+#[test]
+fn a_legacy_manifest_and_pointer_do_not_confer_native_authority() {
+    let fixture = Fixture::new("controller-legacy-generation");
+    let published = pending(&fixture);
+    assert!(!is_native(&published.generation));
+}
+
+#[test]
+fn native_provenance_requires_a_private_executable() {
+    let fixture = Fixture::new("controller-native-binding");
+    let published = pending(&fixture);
+    let image = published.generation.join(NATIVE_IMAGE);
+    fs::write(&image, b"fixture").unwrap();
+    fs::set_permissions(&image, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(!is_native(&published.generation));
+    fs::set_permissions(&image, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(is_native(&published.generation));
+}
+
+#[test]
+fn a_symlink_is_not_native_generation_proof() {
+    let fixture = Fixture::new("controller-native-symlink");
+    let published = pending(&fixture);
+    let marker = published.generation.join(NATIVE_IMAGE);
+    let moved = published.generation.join("relocated");
+    fs::write(&moved, b"fixture").unwrap();
+    fs::set_permissions(&moved, fs::Permissions::from_mode(0o700)).unwrap();
+    std::os::unix::fs::symlink(moved, &marker).unwrap();
+    assert!(!is_native(&published.generation));
+}
+
+pub(super) struct UnusedDrivers;
+
+impl ExternalDrivers for UnusedDrivers {
+    fn liveness(&self, _: DriverLeg<'_>, _: PaneId) -> Result<DriverLiveness, DriverError> {
+        panic!("no external driver in this fixture")
+    }
+
+    fn cleanup(&self, _: DriverLeg<'_>, _: Option<PaneId>) -> Result<(), DriverError> {
+        panic!("no external driver in this fixture")
+    }
+}
+
+pub(super) fn scene<'a>(
+    fixture: &'a Fixture,
+    server: &'a Server,
+    name: &'a Identifier,
+) -> Controller<'a, UnusedDrivers> {
+    Controller {
+        root: &fixture.root,
+        server,
+        session_name: name,
+        trust: &fixture.ctx,
+        bound: Bound::parse("4", "0.01").unwrap(),
+        drivers: &UnusedDrivers,
+    }
+}
+
+pub(super) fn pin_fixture(published: &Published) {
+    let image = published.generation.join(NATIVE_IMAGE);
+    fs::write(&image, b"fixture").unwrap();
+    fs::set_permissions(&image, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn a_pending_native_generation_is_starting_without_a_transport_pane() {
+    let fixture = Fixture::new("controller-status-starting");
+    pin_fixture(&pending(&fixture));
+    let server = Server::new("/nonexistent/tmux", fixture.dir.join("sock"));
+    let name = Identifier::parse("fwdports").unwrap();
+    assert_eq!(
+        scene(&fixture, &server, &name).status().unwrap(),
+        Status::Starting
+    );
+}
+
+#[test]
+fn running_with_no_pane_evidence_is_down() {
+    let fixture = Fixture::new("controller-status-down");
+    let published = pending(&fixture);
+    pin_fixture(&published);
+    let control = crate::runtime::test_fixture::running_control();
+    control::write(
+        &published.generation,
+        published.digest,
+        &control,
+        &fixture.ctx,
+    )
+    .unwrap();
+    pointer::publish(
+        &fixture.root,
+        PointerKind::Active,
+        &published.generation,
+        published.digest,
+        &fixture.ctx,
+    )
+    .unwrap();
+    let server = Server::new("/nonexistent/tmux", fixture.dir.join("sock"));
+    let name = Identifier::parse("fwdports").unwrap();
+    assert_eq!(
+        scene(&fixture, &server, &name).status().unwrap(),
+        Status::Down
+    );
+}
+
+#[test]
+fn legacy_state_is_unowned_and_is_not_stopped_on_recovery() {
+    let fixture = Fixture::new("controller-status-legacy");
+    let published = pending(&fixture);
+    let server = Server::new("/nonexistent/tmux", fixture.dir.join("sock"));
+    let name = Identifier::parse("fwdports").unwrap();
+    let ctl = scene(&fixture, &server, &name);
+    assert_eq!(ctl.status().unwrap(), Status::UnownedSession);
+    let lock = ctl.lock().unwrap();
+    assert_eq!(lock.recover().unwrap(), Recovery::UnownedSession);
+    assert!(matches!(
+        lock.stop_generation(PointerKind::Pending, &published),
+        Err(Error::LegacyGeneration)
+    ));
+    assert_eq!(
+        pointer::read(&fixture.root, PointerKind::Pending, &fixture.ctx).unwrap(),
+        published
+    );
+    lock.release().unwrap();
+}
+
+#[test]
+fn unpublished_controller_only_writes_ready_and_times_out() {
+    let fixture = Fixture::new("controller-time-out");
+    let published = pending(&fixture);
+    pin_fixture(&published);
+    let before = read_control(&published, &fixture.ctx).unwrap();
+    let timing = ActivationTiming::parse("0", "2").unwrap();
+    assert!(matches!(
+        wait_for_activation(&fixture.root, &published, &fixture.ctx, timing),
+        Err(Error::ActivationTimeout)
+    ));
+    assert_eq!(read_control(&published, &fixture.ctx).unwrap(), before);
+    assert!(!fixture.root.join("active").exists());
+    assert!(published.generation.join("controller.ready").is_file());
+}
+
+#[test]
+fn controller_cannot_boot_on_a_legacy_pending_pointer() {
+    let fixture = Fixture::new("controller-old-boot");
+    let published = pending(&fixture);
+    let timing = ActivationTiming::parse("0", "1").unwrap();
+    assert!(wait_for_activation(&fixture.root, &published, &fixture.ctx, timing).is_err());
+    assert!(!published.generation.join("controller.ready").exists());
+}
+
+#[test]
+fn a_running_control_is_read_only_until_the_active_pointer_is_published() {
+    let fixture = Fixture::new("controller-activation-commit");
+    let published = pending(&fixture);
+    pin_fixture(&published);
+    let ready = published.generation.join("controller.ready");
+    let timing = ActivationTiming::parse("0.01", "500").unwrap();
+    thread::scope(|scope| {
+        let (done, result) = mpsc::channel();
+        let (fixture_ref, published_ref) = (&fixture, &published);
+        scope.spawn(move || {
+            let outcome =
+                wait_for_activation(&fixture_ref.root, published_ref, &fixture_ref.ctx, timing);
+            done.send(outcome).unwrap();
+        });
+        wait_for(&ready, |text| !text.is_empty());
+        control_for(
+            &published,
+            &fixture,
+            Phase::Running,
+            Desired::Running,
+            Probe::Unknown,
+        );
+        let pid = std::process::id();
+        let current = Ready {
+            pid,
+            start: process::start_identity(pid).unwrap(),
+        };
+        assert!(!startup::activated(&fixture.root, &published, &fixture.ctx, &current).unwrap());
+        activate_for(&published, &fixture, Probe::Unknown);
+        result
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+    });
+}
+
+#[test]
+fn committed_stop_cancels_a_booting_controller() {
+    let fixture = Fixture::new("controller-cancel-boot");
+    let published = pending(&fixture);
+    pin_fixture(&published);
+    let ready = published.generation.join("controller.ready");
+    let timing = ActivationTiming::parse("0.01", "500").unwrap();
+    thread::scope(|scope| {
+        let boot =
+            scope.spawn(|| wait_for_activation(&fixture.root, &published, &fixture.ctx, timing));
+        wait_for(&ready, |text| !text.is_empty());
+        control_for(
+            &published,
+            &fixture,
+            Phase::Stopping,
+            Desired::Stopped,
+            Probe::Unknown,
+        );
+        assert!(matches!(
+            boot.join().unwrap(),
+            Err(Error::Boot(BootError::Cancelled))
+        ));
+    });
+}
+
+#[test]
+fn health_drops_telemetry_while_lifecycle_lock_is_held_and_publishes_after_release() {
+    let fixture = Fixture::new("controller-health-lock");
+    let published = pending(&fixture);
+    pin_fixture(&published);
+    let pid = std::process::id();
+    let ready = Ready {
+        pid,
+        start: process::start_identity(pid).unwrap(),
+    };
+    activate_for(&published, &fixture, Probe::Unknown);
+    let publish = || {
+        startup::publish_probe(
+            &fixture.root,
+            &published,
+            &fixture.ctx,
+            &ready,
+            Probe::Undeclared,
+        )
+        .unwrap()
+    };
+    let held = lock::acquire(&fixture.root, &fixture.ctx).unwrap();
+    publish();
+    assert_eq!(
+        read_control(&published, &fixture.ctx).unwrap().probe,
+        Probe::Unknown
+    );
+    held.release().unwrap();
+    // Another test's forked child can still hold the close-on-exec lock
+    // descriptor until its exec. Let subsequent controller ticks attempt
+    // real nonblocking acquisition until the probe is actually published.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        publish();
+        let observed = read_control(&published, &fixture.ctx).unwrap().probe;
+        if observed == Probe::Undeclared {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "controller never published its probe after releasing the lock: {observed:?}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_pending_only_generation_rolls_back_without_session_authority() {
+    let fixture = Fixture::new("controller-recover-before-start");
+    let published = pending(&fixture);
+    pin_fixture(&published);
+    let server = Server::new("/nonexistent/tmux", fixture.dir.join("sock"));
+    let name = Identifier::parse("fwdports").unwrap();
+    let ctl = scene(&fixture, &server, &name);
+    let lock = ctl.lock().unwrap();
+    assert_eq!(lock.recover().unwrap(), Recovery::PendingRolledBack);
+    assert!(!fixture.root.join("pending").exists());
+    assert!(!published.generation.exists());
+    lock.release().unwrap();
+}
+
+#[test]
+fn duplicate_pointers_finish_activation_without_stopping_the_generation() {
+    let fixture = Fixture::new("controller-recover-after-start");
+    let published = pending(&fixture);
+    pin_fixture(&published);
+    activate_for(&published, &fixture, Probe::Unknown);
+    let server = Server::new("/nonexistent/tmux", fixture.dir.join("sock"));
+    let name = Identifier::parse("fwdports").unwrap();
+    let ctl = scene(&fixture, &server, &name);
+    let lock = ctl.lock().unwrap();
+    assert_eq!(lock.recover().unwrap(), Recovery::Active);
+    assert!(!fixture.root.join("pending").exists());
+    assert!(published.generation.exists());
+    assert_eq!(
+        read_control(&published, &fixture.ctx).unwrap().phase,
+        Phase::Running
+    );
+    lock.release().unwrap();
+}
+
+#[test]
+fn live_legs_without_a_probe_are_reported_as_unverified() {
+    let fixture = Fixture::new("controller-tmux-live");
+    let published = pending(&fixture);
+    pin_fixture(&published);
+    let tmux = TestServer::new("controller-tmux-live");
+    let name = Identifier::parse("fwdports").unwrap();
+    create_pane(&fixture, &tmux, &published, &name, None, "web");
+    activate_for(&published, &fixture, Probe::Undeclared);
+    assert_eq!(
+        scene(&fixture, &tmux.server, &name).status().unwrap(),
+        Status::LiveUnverified
+    );
+}
+
+#[test]
+fn live_legs_do_not_make_a_stale_controller_pid_live() {
+    let fixture = Fixture::new("controller-tmux-stale-pid");
+    let published = pending(&fixture);
+    pin_fixture(&published);
+    let tmux = TestServer::new("controller-tmux-stale-pid");
+    let name = Identifier::parse("fwdports").unwrap();
+    create_pane(&fixture, &tmux, &published, &name, None, "web");
+    activate_for(&published, &fixture, Probe::Passing);
+    let mut state = read_control(&published, &fixture.ctx).unwrap();
+    state.controller_start = process::StartIdentity::parse("wrong-lifetime");
+    control::write(
+        &published.generation,
+        published.digest,
+        &state,
+        &fixture.ctx,
+    )
+    .unwrap();
+    assert_eq!(
+        scene(&fixture, &tmux.server, &name).status().unwrap(),
+        Status::ControllerDown
+    );
+}
+
+#[test]
+fn stop_resumes_a_committed_stop_and_reaps_the_owned_pane() {
+    let fixture = Fixture::new("controller-tmux-committed-stop");
+    let published = pending(&fixture);
+    pin_fixture(&published);
+    let tmux = TestServer::new("controller-tmux-committed-stop");
+    let name = Identifier::parse("fwdports").unwrap();
+    let (session, _, _) = create_pane(&fixture, &tmux, &published, &name, None, "web");
+    activate_for(&published, &fixture, Probe::Unknown);
+    control_for(
+        &published,
+        &fixture,
+        Phase::Stopping,
+        Desired::Stopped,
+        Probe::Unknown,
+    );
+    let ctl = scene(&fixture, &tmux.server, &name);
+    let lock = ctl.lock().unwrap();
+    assert_eq!(lock.recover().unwrap(), Recovery::Stopped);
+    assert!(!tmux.succeeds(&["has-session", "-t", &session.to_string()]));
+    assert!(!published.generation.exists());
+    lock.release().unwrap();
+}
+
+#[test]
+fn explicit_force_removes_legacy_session_but_not_its_name_prefix_sibling() {
+    let fixture = Fixture::new("controller-tmux-force");
+    let published = pending(&fixture);
+    let tmux = TestServer::new("controller-tmux-force");
+    let name = Identifier::parse("fwdports").unwrap();
+    let (old, _, _) = create_pane(&fixture, &tmux, &published, &name, None, "web");
+    let sibling = Identifier::parse("fwdports-sibling").unwrap();
+    let (other_session, _) = session::create(
+        &tmux.server,
+        &sibling,
+        "generation.Other",
+        &fixture.dir,
+        &tmux.waiter(&fixture.dir.join("pid-sibling")),
+    )
+    .unwrap();
+    let ctl = scene(&fixture, &tmux.server, &name);
+    let lock = ctl.lock().unwrap();
+    assert_eq!(lock.recover().unwrap(), Recovery::UnownedSession);
+    assert!(tmux.succeeds(&["has-session", "-t", &old.to_string()]));
+    lock.force_reset(&[], &driver::listeners::Tools::default())
+        .unwrap();
+    assert!(!tmux.succeeds(&["has-session", "-t", &old.to_string()]));
+    assert!(tmux.succeeds(&["has-session", "-t", &other_session.to_string()]));
+    assert!(!published.generation.exists());
+    lock.release().unwrap();
+}
+
+struct Hooks {
+    live: Cell<DriverLiveness>,
+    cleanups: RefCell<Vec<(String, bool)>>,
+}
+
+impl ExternalDrivers for Hooks {
+    fn liveness(&self, _: DriverLeg<'_>, _: PaneId) -> Result<DriverLiveness, DriverError> {
+        Ok(self.live.get())
+    }
+
+    fn cleanup(&self, leg: DriverLeg<'_>, _: Option<PaneId>) -> Result<(), DriverError> {
+        let path = evidence::leg_path(&leg.published.generation, leg.leg);
+        let record = evidence::read(&bind(leg.published, &path), &TrustContext::current()).unwrap();
+        let alive = System
+            .inspect(record.leader.get())
+            .unwrap()
+            .is_some_and(|proc| !proc.is_inert() && proc.start == Some(record.start));
+        self.cleanups
+            .borrow_mut()
+            .push((leg.leg.to_string(), alive));
+        Ok(())
+    }
+}
+
+const EXTERNAL: &str = "version\t1\nprofile\tdemo\nleg\tweb\texample\nleg\tz\texample\n";
+
+#[test]
+fn external_status_can_report_down_or_defer_to_verified_pane() {
+    let fixture = Fixture::new("controller-tmux-external-status");
+    let published = pending_of(&fixture, EXTERNAL);
+    pin_fixture(&published);
+    let tmux = TestServer::new("controller-tmux-external-status");
+    let name = Identifier::parse("fwdports").unwrap();
+    create_pane(&fixture, &tmux, &published, &name, None, "web");
+    activate_for(&published, &fixture, Probe::Passing);
+    let hooks = Hooks {
+        live: Cell::new(DriverLiveness::Unsupported),
+        cleanups: RefCell::new(Vec::new()),
+    };
+    let ctl = Controller {
+        root: &fixture.root,
+        server: &tmux.server,
+        session_name: &name,
+        trust: &fixture.ctx,
+        bound: Bound::parse("4", "0.01").unwrap(),
+        drivers: &hooks,
+    };
+    assert_eq!(ctl.status().unwrap(), Status::Healthy);
+    hooks.live.set(DriverLiveness::Down);
+    assert_eq!(ctl.status().unwrap(), Status::Down);
+}
+
+#[test]
+fn external_cleanup_unwinds_in_reverse_order_before_and_after_signals() {
+    let fixture = Fixture::new("controller-tmux-external-cleanup");
+    let published = pending_of(&fixture, EXTERNAL);
+    pin_fixture(&published);
+    let tmux = TestServer::new("controller-tmux-external-cleanup");
+    let name = Identifier::parse("fwdports").unwrap();
+    let (session, _, _) = create_pane(&fixture, &tmux, &published, &name, None, "web");
+    create_pane(&fixture, &tmux, &published, &name, Some(session), "z");
+    let hooks = Hooks {
+        live: Cell::new(DriverLiveness::Live),
+        cleanups: RefCell::new(Vec::new()),
+    };
+    let ctl = Controller {
+        root: &fixture.root,
+        server: &tmux.server,
+        session_name: &name,
+        trust: &fixture.ctx,
+        bound: Bound::parse("4", "0.01").unwrap(),
+        drivers: &hooks,
+    };
+    let lock = ctl.lock().unwrap();
+    lock.stop_generation(PointerKind::Pending, &published)
+        .unwrap();
+    assert_eq!(
+        *hooks.cleanups.borrow(),
+        [
+            ("z".to_owned(), true),
+            ("web".to_owned(), true),
+            ("z".to_owned(), false),
+            ("web".to_owned(), false),
+        ]
+    );
+    lock.release().unwrap();
+}
+
+#[test]
+fn ambiguous_later_pane_prevents_all_cleanup_and_signals() {
+    let fixture = Fixture::new("controller-tmux-ambiguous");
+    let published = pending_of(&fixture, EXTERNAL);
+    pin_fixture(&published);
+    let tmux = TestServer::new("controller-tmux-ambiguous");
+    let name = Identifier::parse("fwdports").unwrap();
+    let (session, first, _) = create_pane(&fixture, &tmux, &published, &name, None, "web");
+    create_pane(&fixture, &tmux, &published, &name, Some(session), "z");
+    let path = evidence::leg_path(&published.generation, &Identifier::parse("z").unwrap());
+    fs::write(path, "invalid pane").unwrap();
+    let hooks = Hooks {
+        live: Cell::new(DriverLiveness::Live),
+        cleanups: RefCell::new(Vec::new()),
+    };
+    let ctl = Controller {
+        root: &fixture.root,
+        server: &tmux.server,
+        session_name: &name,
+        trust: &fixture.ctx,
+        bound: Bound::parse("4", "0.01").unwrap(),
+        drivers: &hooks,
+    };
+    let lock = ctl.lock().unwrap();
+    assert!(
+        lock.stop_generation(PointerKind::Pending, &published)
+            .is_err()
+    );
+    assert!(hooks.cleanups.borrow().is_empty());
+    assert!(
+        session::pane_location(&tmux.server, session, first).is_some_and(|where_| !where_.dead)
+    );
+    assert!(published.generation.join(MANIFEST_FILE).is_file());
+    assert_eq!(
+        read_control(&published, &fixture.ctx).unwrap().phase,
+        Phase::Stopping
+    );
+    lock.release().unwrap();
+}
+
+#[test]
+fn a_prefix_matching_session_is_not_the_configured_session() {
+    let fixture = Fixture::new("controller-exact-name");
+    let tmux = TestServer::new("controller-exact-name");
+    let selected = Identifier::parse("fwdports").unwrap();
+    let prefix_match = Identifier::parse("fwdports-other").unwrap();
+    session::create(
+        &tmux.server,
+        &prefix_match,
+        "generation.Other",
+        &fixture.dir,
+        &tmux.waiter(&fixture.dir.join("pid")),
+    )
+    .unwrap();
+    assert_eq!(
+        scene(&fixture, &tmux.server, &selected).status().unwrap(),
+        Status::Stopped
+    );
+}
+
+#[test]
+fn stale_pending_recovery_does_not_touch_a_different_running_generation() {
+    let fixture = Fixture::new("controller-recover-interleaved-generations");
+    let active = pending(&fixture);
+    pin_fixture(&active);
+    activate_for(&active, &fixture, Probe::Unknown);
+    let stale = pending_of(&fixture, crate::runtime::test_fixture::OTHER_PROFILE);
+    pin_fixture(&stale);
+    let server = Server::new("/nonexistent/tmux", fixture.dir.join("sock"));
+    let name = Identifier::parse("fwdports").unwrap();
+    let ctl = scene(&fixture, &server, &name);
+    let held = ctl.lock().unwrap();
+    assert_eq!(held.recover().unwrap(), Recovery::PendingRolledBack);
+    assert_eq!(
+        pointer::read(&fixture.root, PointerKind::Active, &fixture.ctx).unwrap(),
+        active
+    );
+    assert!(!stale.generation.exists());
+    assert_eq!(
+        read_control(&active, &fixture.ctx).unwrap().phase,
+        Phase::Running
+    );
+    held.release().unwrap();
+}
+
+#[test]
+fn recovery_after_the_pane_already_exited_removes_the_committed_generation() {
+    let fixture = Fixture::new("controller-recover-after-termination");
+    let published = pending(&fixture);
+    pin_fixture(&published);
+    let tmux = TestServer::new("controller-recover-after-termination");
+    let name = Identifier::parse("fwdports").unwrap();
+    let (session, pane, _) = create_pane(&fixture, &tmux, &published, &name, None, "web");
+    activate_for(&published, &fixture, Probe::Unknown);
+    control_for(
+        &published,
+        &fixture,
+        Phase::Stopping,
+        Desired::Stopped,
+        Probe::Unknown,
+    );
+    fs::write(&tmux.release, "").unwrap();
+    let expires = std::time::Instant::now() + Duration::from_secs(5);
+    while session::pane_location(&tmux.server, session, pane).is_some_and(|loc| !loc.dead) {
+        assert!(std::time::Instant::now() < expires, "pane did not exit");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let ctl = scene(&fixture, &tmux.server, &name);
+    let lock = ctl.lock().unwrap();
+    assert_eq!(lock.recover().unwrap(), Recovery::Stopped);
+    assert!(!published.generation.exists());
+    lock.release().unwrap();
+}
+
+struct InvalidatingHook {
+    called: Cell<u32>,
+}
+
+impl ExternalDrivers for InvalidatingHook {
+    fn liveness(&self, _: DriverLeg<'_>, _: PaneId) -> Result<DriverLiveness, DriverError> {
+        Ok(DriverLiveness::Live)
+    }
+
+    fn cleanup(&self, leg: DriverLeg<'_>, _: Option<PaneId>) -> Result<(), DriverError> {
+        self.called.set(self.called.get() + 1);
+        fs::remove_file(evidence::leg_path(&leg.published.generation, leg.leg))?;
+        Ok(())
+    }
+}
+
+#[test]
+fn evidence_removed_by_live_cleanup_revokes_signalling() {
+    let fixture = Fixture::new("controller-cleanup-invalidates");
+    let profile = "version\t1\nprofile\tdemo\nleg\tweb\texample\n";
+    let published = pending_of(&fixture, profile);
+    pin_fixture(&published);
+    let tmux = TestServer::new("controller-cleanup-invalidates");
+    let name = Identifier::parse("fwdports").unwrap();
+    let (session, pane, _) = create_pane(&fixture, &tmux, &published, &name, None, "web");
+    let hook = InvalidatingHook {
+        called: Cell::new(0),
+    };
+    let ctl = Controller {
+        root: &fixture.root,
+        server: &tmux.server,
+        session_name: &name,
+        trust: &fixture.ctx,
+        bound: Bound::parse("4", "0.01").unwrap(),
+        drivers: &hook,
+    };
+    let held = ctl.lock().unwrap();
+    assert!(
+        held.stop_generation(PointerKind::Pending, &published)
+            .is_err()
+    );
+    assert_eq!(hook.called.get(), 1);
+    assert!(session::pane_location(&tmux.server, session, pane).is_some_and(|loc| !loc.dead));
+    assert_eq!(
+        read_control(&published, &fixture.ctx).unwrap().phase,
+        Phase::Stopping
+    );
+    held.release().unwrap();
+}
+
+#[test]
+fn unchanged_probe_does_not_replace_the_control_inode() {
+    let fixture = Fixture::new("controller-unchanged-probe");
+    let published = pending(&fixture);
+    pin_fixture(&published);
+    activate_for(&published, &fixture, Probe::Undeclared);
+    let path = published.generation.join(control::CONTROL_FILE);
+    let who = Ready {
+        pid: std::process::id(),
+        start: process::start_identity(std::process::id()).unwrap(),
+    };
+    let before = crate::trust::FileIdentity::lstat(&path).unwrap();
+    startup::publish_probe(
+        &fixture.root,
+        &published,
+        &fixture.ctx,
+        &who,
+        Probe::Undeclared,
+    )
+    .unwrap();
+    assert_eq!(crate::trust::FileIdentity::lstat(&path).unwrap(), before);
+}
+
+#[test]
+fn forced_state_reset_unlinks_a_generations_symlink_without_traversing_it() {
+    let fixture = Fixture::new("controller-force-symlink");
+    let unrelated = fixture.dir.join("unrelated");
+    fs::create_dir(&unrelated).unwrap();
+    let sentinel = unrelated.join("sentinel");
+    fs::write(&sentinel, "retained").unwrap();
+    let generations = fixture.root.join(generation::GENERATIONS_DIR);
+    std::os::unix::fs::symlink(&unrelated, &generations).unwrap();
+    let server = Server::new("/nonexistent/tmux", fixture.dir.join("sock"));
+    let name = Identifier::parse("fwdports").unwrap();
+    let ctl = scene(&fixture, &server, &name);
+    let held = ctl.lock().unwrap();
+    held.force_reset(&[], &driver::listeners::Tools::default())
+        .unwrap();
+    assert!(fs::symlink_metadata(generations).is_err());
+    assert_eq!(fs::read_to_string(sentinel).unwrap(), "retained");
+    held.release().unwrap();
+}
+
+#[test]
+fn the_foreground_start_accepts_only_readiness_from_its_observed_pane() {
+    let fixture = Fixture::new("controller-tmux-ready");
+    let published = pending(&fixture);
+    pin_fixture(&published);
+    let tmux = TestServer::new("controller-tmux-ready");
+    let name = Identifier::parse("fwdports").unwrap();
+    let (session, pane, pid) = create_pane(&fixture, &tmux, &published, &name, None, "web");
+    let path = evidence::controller_path(&published.generation);
+    pane::record(
+        &tmux.server,
+        &System,
+        session,
+        pane,
+        &bind(&published, &path),
+        &fixture.ctx,
+    )
+    .unwrap();
+    let ready = published.generation.join("controller.ready");
+    let nonce = generation::nonce(&published.generation).unwrap();
+    let start = process::start_identity(pid).unwrap();
+    let write = |pid| {
+        crate::fileio::publish_private(&ready, format!(
+        "version\t1\ngeneration\t{nonce}\nmanifest-digest\t{}\ncontroller-pid\t{pid}\ncontroller-start\t{start}\n",
+        published.digest.to_hex()
+    ).as_bytes()).unwrap()
+    };
+    write(pid + 1);
+    assert!(matches!(
+        wait_ready(&tmux.server, &published, &fixture.ctx),
+        Err(Error::Readiness)
+    ));
+    write(pid);
+    assert_eq!(
+        wait_ready(&tmux.server, &published, &fixture.ctx).unwrap(),
+        Ready { pid, start }
+    );
+}
+
+#[test]
+fn ettun_legs_receive_graceful_interrupts_before_the_controller_waits() {
+    let fixture = Fixture::new("controller-ettun-overlapping-grace");
+    let profile = "version\t1\nprofile\tdemo\nleg\tweb\tettun\nleg\tz\tettun\n";
+    let published = pending_of(&fixture, profile);
+    pin_fixture(&published);
+    let tmux = TestServer::new("controller-ettun-overlapping-grace");
+    let name = Identifier::parse("fwdports").unwrap();
+    let nonce = generation::nonce(&published.generation).unwrap();
+    let legs_dir = published.generation.join(evidence::LEGS_DIR);
+    crate::runtime::test_fixture::private_dir(&legs_dir);
+    let mut session_id = None;
+    let markers = [
+        fixture.dir.join("web-interrupted"),
+        fixture.dir.join("z-interrupted"),
+    ];
+    for (index, leg) in ["web", "z"].iter().enumerate() {
+        let leg = Identifier::parse(leg).unwrap();
+        let marker = fixture.dir.join(format!("pid-{leg}"));
+        // Neither fixture can finish its first interrupt until the other
+        // receives one. Serial interrupt-and-wait would run into its
+        // escalation bound before reaching the second pane.
+        let command = tmux.script(
+            "trap 'echo interrupted > \"$2\"; while [ ! -e \"$3\" ]; do sleep 0.01; done; exit 0' INT; printf '%s\\n' \"$$\" > \"$1\"; while [ ! -e \"$4\" ]; do sleep 0.01; done",
+            &[&marker, &markers[index], &markers[1 - index]],
+        );
+        let (session, pane) = if let Some(session) = session_id {
+            (
+                session,
+                session::split(&tmux.server, session, nonce, &fixture.dir, &command).unwrap(),
+            )
+        } else {
+            session::create(&tmux.server, &name, nonce, &fixture.dir, &command).unwrap()
+        };
+        session_id = Some(session);
+        tmux.wait_pid(&marker);
+        crate::runtime::test_fixture::private_dir(&legs_dir.join(leg.as_str()));
+        let path = evidence::leg_path(&published.generation, &leg);
+        pane::record(
+            &tmux.server,
+            &System,
+            session,
+            pane,
+            &bind(&published, &path),
+            &fixture.ctx,
+        )
+        .unwrap();
+    }
+    let ctl = Controller {
+        bound: Bound::parse("40", "0.025").unwrap(),
+        ..scene(&fixture, &tmux.server, &name)
+    };
+    let held = ctl.lock().unwrap();
+    held.stop_generation(PointerKind::Pending, &published)
+        .unwrap();
+    for marker in &markers {
+        assert_eq!(fs::read_to_string(marker).unwrap(), "interrupted\n");
+    }
+    assert!(!published.generation.exists());
+    held.release().unwrap();
+}

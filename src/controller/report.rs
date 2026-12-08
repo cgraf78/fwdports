@@ -1,0 +1,432 @@
+//! Public status, inspection, and attach observations. A complete report
+//! is prepared in memory and emitted only if the generation analyzed is
+//! still active, so callers never receive parts of two generations.
+
+use super::*;
+use crate::config::{CheckKind, Port, Value};
+use crate::health;
+use crate::tmux::SessionId;
+use crate::tmux::evidence::Evidence;
+use crate::tmux::session::Location;
+use std::io::Write;
+
+/// Render the stable status token and, for an active running generation,
+/// its per-leg point-in-time observations.
+pub fn status<D: ExternalDrivers + ?Sized>(
+    ctx: &Controller<'_, D>,
+    output: &mut impl Write,
+) -> Result<Status, Error> {
+    let (active, state) = observe(ctx)?;
+    let mut report = Vec::new();
+    line(&mut report, format_args!("{}\n", state.as_str()))?;
+    let reportable = active.as_ref().filter(|_| {
+        !matches!(
+            state,
+            Status::Starting | Status::Stopping | Status::UnownedSession
+        )
+    });
+    if let Some(active) = reportable {
+        let view = Manifest::parse(&manifest(active)?)?;
+        for leg in &view.legs {
+            let status = leg_status(ctx, active, leg)?;
+            line(
+                &mut report,
+                format_args!("  {} [{}]: {status}\n", leg.name, leg.driver),
+            )?;
+        }
+        same_active(ctx, active, "status")?;
+    }
+    output.write_all(&report).map_err(Error::Output)?;
+    Ok(state)
+}
+
+/// Render a human-readable inspection without changing the generation.
+/// Transport claims, tmux supervision, and local service probes stay
+/// separate so no one mistakes a healthy local check for end-to-end proof.
+pub fn inspect<D: ExternalDrivers + ?Sized>(
+    ctx: &Controller<'_, D>,
+    output: &mut impl Write,
+) -> Result<Status, Error> {
+    let (active, state) = observe(ctx)?;
+    let mut report = Vec::new();
+    line(
+        &mut report,
+        format_args!("fwdports inspect\n  overall: {}\n", state.as_str()),
+    )?;
+    if let Some(active) = active.filter(|_| state != Status::UnownedSession) {
+        let view = Manifest::parse(&manifest(&active)?)?;
+        let observation = observe_pane(
+            ctx,
+            &bind(&active, &evidence::controller_path(&active.generation)),
+        )?;
+        let nonce = generation::nonce(&active.generation).ok_or(Error::Manifest)?;
+        line(
+            &mut report,
+            format_args!("  profile: {}\n  generation: {nonce}\n", view.profile),
+        )?;
+        line(
+            &mut report,
+            format_args!(
+                "  check semantics: local TCP connect only; not end-to-end destination proof\n"
+            ),
+        )?;
+        pane_line(&mut report, "  controller", &observation)?;
+        line(&mut report, format_args!("  legs:\n"))?;
+        for leg in &view.legs {
+            inspect_leg(ctx, &active, leg, &mut report)?;
+        }
+        same_active(ctx, &active, "inspection")?;
+    } else {
+        line(&mut report, format_args!("  active generation: none\n"))?;
+    }
+    output.write_all(&report).map_err(Error::Output)?;
+    Ok(state)
+}
+
+/// Focus the first declared leg with authenticated pane evidence, then
+/// return its exact session identity for the caller to attach to.
+pub fn focus<D: ExternalDrivers + ?Sized>(ctx: &Controller<'_, D>) -> Result<SessionId, Error> {
+    if !fs::symlink_metadata(ctx.root).is_ok_and(|m| m.is_dir()) {
+        return Err(Error::AttachUnavailable(None));
+    }
+    let active = pointer::read(ctx.root, PointerKind::Active, ctx.trust)
+        .map_err(|err| Error::AttachUnavailable(Some(err)))?;
+    if !generation::is_native(&active.generation) {
+        return Err(Error::AttachUnavailable(None));
+    }
+    let bytes = manifest(&active)?;
+    let nonce = generation::nonce(&active.generation).ok_or(Error::Manifest)?;
+    for (leg, _) in legs(&bytes)? {
+        let path = evidence::leg_path(&active.generation, &leg);
+        if !present(&path)? {
+            continue;
+        }
+        let recorded = evidence::read(&bind(&active, &path), ctx.trust).map_err(Error::Evidence)?;
+        same_active(ctx, &active, "attach")?;
+        session::focus_pane(ctx.server, recorded.session, nonce, recorded.pane)
+            .map_err(Error::AttachFocus)?;
+        same_active(ctx, &active, "attach")?;
+        return Ok(recorded.session);
+    }
+    Err(Error::AttachUnavailable(None))
+}
+
+/// Use the same active pointer for the overall result and its detail.
+fn observe<D: ExternalDrivers + ?Sized>(
+    ctx: &Controller<'_, D>,
+) -> Result<(Option<Published>, Status), Error> {
+    if !fs::symlink_metadata(ctx.root).is_ok_and(|m| m.is_dir()) {
+        return Ok((None, Status::Stopped));
+    }
+    let active = optional_pointer(ctx.root, PointerKind::Active, ctx.trust)?;
+    let state = match &active {
+        Some(active) => ctx.active_status(active, &System)?,
+        None => ctx.inactive_status()?,
+    };
+    Ok((active, state))
+}
+
+fn same_active<D: ?Sized>(
+    ctx: &Controller<'_, D>,
+    expected: &Published,
+    operation: &'static str,
+) -> Result<(), Error> {
+    let current = pointer::read(ctx.root, PointerKind::Active, ctx.trust)?;
+    if !current.names(&expected.generation, expected.digest) {
+        return Err(Error::ReportChanged(operation));
+    }
+    Ok(())
+}
+
+fn line(out: &mut impl Write, args: fmt::Arguments<'_>) -> Result<(), Error> {
+    out.write_fmt(args).map_err(Error::Output)
+}
+
+#[derive(Clone, Copy)]
+enum Direction {
+    Local,
+    Remote,
+}
+
+impl Direction {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Remote => "remote",
+        }
+    }
+}
+
+/// Observability reads only published normalized records and never echoes
+/// an unvalidated label, address, or name to a terminal.
+struct Manifest {
+    profile: Identifier,
+    legs: Vec<Leg>,
+}
+
+struct Leg {
+    name: Identifier,
+    driver: Identifier,
+    forwards: Vec<(Direction, Value)>,
+    checks: Vec<Check>,
+}
+
+struct Check {
+    kind: CheckKind,
+    host: Value,
+    port: Port,
+    label: Identifier,
+}
+
+impl Manifest {
+    fn parse(bytes: &[u8]) -> Result<Self, Error> {
+        let mut profile = None;
+        let mut legs: Vec<_> = legs(bytes)?
+            .into_iter()
+            .map(|(name, driver)| Leg {
+                name,
+                driver,
+                forwards: Vec::new(),
+                checks: Vec::new(),
+            })
+            .collect();
+        if legs.is_empty() {
+            return Err(Error::Manifest);
+        }
+        for record in records::lines(bytes) {
+            let [keyword, id, tail] = records::fields::<3>(record);
+            if keyword == keyword::PROFILE.as_bytes() {
+                let name = id_text(id)?;
+                if !tail.is_empty() || profile.replace(name).is_some() {
+                    return Err(Error::Manifest);
+                }
+            } else if keyword == keyword::SET.as_bytes() {
+                let [_, _, key, value, extra] = records::fields::<5>(record);
+                let direction = if key == driver::keys::LOCAL_FORWARD.as_bytes() {
+                    Direction::Local
+                } else if key == driver::keys::REMOTE_FORWARD.as_bytes() {
+                    Direction::Remote
+                } else {
+                    continue;
+                };
+                let leg = lookup(&mut legs, id)?;
+                if !extra.is_empty() {
+                    return Err(Error::Manifest);
+                }
+                leg.forwards.push((direction, value_text(value)?));
+            } else if keyword == keyword::CHECK.as_bytes() {
+                let [_, _, kind, host, port, label, extra] = records::fields::<7>(record);
+                let leg = lookup(&mut legs, id)?;
+                if !extra.is_empty() {
+                    return Err(Error::Manifest);
+                }
+                leg.checks.push(Check {
+                    kind: CheckKind::parse(text(kind)?).ok_or(Error::Manifest)?,
+                    host: value_text(host)?,
+                    port: Port::parse(text(port)?).ok_or(Error::Manifest)?,
+                    label: id_text(label)?,
+                });
+            }
+        }
+        Ok(Self {
+            profile: profile.ok_or(Error::Manifest)?,
+            legs,
+        })
+    }
+}
+
+fn lookup<'a>(legs: &'a mut [Leg], id: &[u8]) -> Result<&'a mut Leg, Error> {
+    legs.iter_mut()
+        .find(|leg| leg.name.as_str().as_bytes() == id)
+        .ok_or(Error::Manifest)
+}
+
+fn text(bytes: &[u8]) -> Result<&str, Error> {
+    std::str::from_utf8(bytes).map_err(|_| Error::Manifest)
+}
+
+fn id_text(bytes: &[u8]) -> Result<Identifier, Error> {
+    Identifier::parse(text(bytes)?).ok_or(Error::Manifest)
+}
+
+fn value_text(bytes: &[u8]) -> Result<Value, Error> {
+    Value::parse(text(bytes)?).ok_or(Error::Manifest)
+}
+
+impl Leg {
+    fn invocation<'a>(&'a self, active: &'a Published) -> DriverLeg<'a> {
+        DriverLeg {
+            published: active,
+            leg: &self.name,
+            driver: &self.driver,
+        }
+    }
+
+    fn path(&self, active: &Published) -> PathBuf {
+        evidence::leg_path(&active.generation, &self.name)
+    }
+}
+
+impl Check {
+    fn probe(&self) -> Probe {
+        health::probe_tcp(self.host.as_str(), self.port.get())
+    }
+}
+
+fn leg_status<D: ExternalDrivers + ?Sized>(
+    ctx: &Controller<'_, D>,
+    active: &Published,
+    leg: &Leg,
+) -> Result<String, Error> {
+    let path = leg.path(active);
+    if !present(&path)? {
+        return Ok("down (no pane)".into());
+    }
+    let binding = bind(active, &path);
+    match pane::verify(ctx.server, &System, &binding, ctx.trust).map_err(Error::Pane)? {
+        Liveness::Down => return Ok("down (pane exited)".into()),
+        Liveness::Live if !driver::is_builtin(leg.driver.as_str()) => {
+            let pane = evidence::read(&binding, ctx.trust)
+                .map_err(Error::Evidence)?
+                .pane;
+            if ctx.external_liveness(leg.invocation(active), pane)? == DriverLiveness::Down {
+                return Ok("down (driver-reported)".into());
+            }
+        }
+        Liveness::Live => {}
+    }
+    if leg.checks.is_empty() {
+        return Ok(Status::LiveUnverified.as_str().into());
+    }
+    let failing: Vec<_> = leg
+        .checks
+        .iter()
+        .filter(|check| check.probe() != Probe::Passing)
+        .map(|check| check.label.as_str())
+        .collect();
+    if failing.is_empty() {
+        Ok(Status::Healthy.as_str().into())
+    } else {
+        Ok(format!(
+            "{} (failing: {})",
+            Status::Degraded.as_str(),
+            failing.join(", ")
+        ))
+    }
+}
+
+struct Observation {
+    state: Liveness,
+    evidence: Evidence,
+    location: Option<Location>,
+}
+
+fn observe_pane<D: ExternalDrivers + ?Sized>(
+    ctx: &Controller<'_, D>,
+    binding: &Binding,
+) -> Result<Observation, Error> {
+    let recorded = evidence::read(binding, ctx.trust).map_err(Error::Evidence)?;
+    let state = pane::verify(ctx.server, &System, binding, ctx.trust).map_err(Error::Pane)?;
+    let location = session::pane_location(ctx.server, recorded.session, recorded.pane);
+    if let Some(location) = &location {
+        if location.dead != (state == Liveness::Down) {
+            return Err(Error::InspectionChanged);
+        }
+    } else if state == Liveness::Live {
+        return Err(Error::InspectionLocation);
+    }
+    if evidence::read(binding, ctx.trust).map_err(Error::Evidence)? != recorded {
+        return Err(Error::InspectionChanged);
+    }
+    Ok(Observation {
+        state,
+        evidence: recorded,
+        location,
+    })
+}
+
+fn pane_line(out: &mut impl Write, label: &str, observation: &Observation) -> Result<(), Error> {
+    let Observation {
+        state,
+        evidence,
+        location,
+    } = observation;
+    let state = match state {
+        Liveness::Live => "live",
+        Liveness::Down => "down",
+    };
+    let Evidence {
+        session,
+        pane,
+        leader,
+        ..
+    } = evidence;
+    let window = location.as_ref().map_or_else(
+        || "unavailable".to_owned(),
+        |loc| format!("{} ({})", loc.window, loc.window_name),
+    );
+    line(
+        out,
+        format_args!(
+            "{label}: {state}; session {session}; window {window}; pane {pane}; pid {leader}\n"
+        ),
+    )
+}
+
+fn inspect_leg<D: ExternalDrivers + ?Sized>(
+    ctx: &Controller<'_, D>,
+    active: &Published,
+    leg: &Leg,
+    out: &mut impl Write,
+) -> Result<(), Error> {
+    let observation = observe_pane(ctx, &bind(active, &leg.path(active)))?;
+    let transport = match observation.state {
+        Liveness::Down => "down (foreground pane)",
+        Liveness::Live if driver::is_builtin(leg.driver.as_str()) => {
+            "not separately observed (supervisor live)"
+        }
+        Liveness::Live => {
+            match ctx.external_liveness(leg.invocation(active), observation.evidence.pane)? {
+                DriverLiveness::Live => "live (driver-reported)",
+                DriverLiveness::Down => "down (driver-reported)",
+                DriverLiveness::Unsupported => "not separately reported (pane live)",
+            }
+        }
+    };
+    line(out, format_args!("    {} [{}]\n", leg.name, leg.driver))?;
+    pane_line(out, "      tmux", &observation)?;
+    line(out, format_args!("      transport: {transport}\n"))?;
+    if leg.forwards.is_empty() {
+        line(out, format_args!("      standard forward: none declared\n"))?;
+    }
+    for (direction, value) in &leg.forwards {
+        line(
+            out,
+            format_args!(
+                "      standard forward: {} {}\n",
+                direction.as_str(),
+                value.as_str()
+            ),
+        )?;
+    }
+    if leg.checks.is_empty() {
+        line(out, format_args!("      check: none configured\n"))?;
+    }
+    for check in &leg.checks {
+        line(
+            out,
+            format_args!(
+                "      check: {}; point-in-time local TCP connect to {} port {} ({}; label {})\n",
+                check.probe().as_str(),
+                check.host.as_str(),
+                check.port.get(),
+                check.kind.as_str(),
+                check.label
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

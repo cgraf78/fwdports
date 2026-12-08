@@ -139,6 +139,12 @@ impl LifecycleLock {
     /// another operation may have run concurrently). The lock is released
     /// either way.
     pub fn release(self) -> Result<(), LockError> {
+        self.ensure_current()
+    }
+
+    /// Revalidate exclusivity after an external hook could have changed
+    /// the namespace, before acting again on paths beneath this root.
+    pub(crate) fn ensure_current(&self) -> Result<(), LockError> {
         if self.names_locked_file() {
             Ok(())
         } else {

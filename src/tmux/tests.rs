@@ -2,13 +2,133 @@ use super::session::{self, Location};
 use super::test_server::{TestServer, wait_for, write_script};
 use super::*;
 use crate::config::Identifier;
+use crate::trust::{FileIdentity, TrustContext};
 use std::fs;
 use std::os::unix::fs::symlink;
+use std::os::unix::net::{UnixDatagram, UnixListener};
 
 const NONCE: &str = "generation.tmux01";
 
 fn ident(text: &str) -> Identifier {
     Identifier::parse(text).unwrap()
+}
+
+#[test]
+fn forced_start_leaves_a_stale_socket_for_normal_tmux_startup() {
+    let test = TestServer::new("force-stale-socket");
+    drop(UnixListener::bind(test.server.socket()).unwrap());
+    let before = FileIdentity::lstat(test.server.socket()).unwrap();
+    let trust = TrustContext::current();
+    session::remove_forced(&test.server, &ident("fwdports"), &trust).unwrap();
+    assert_eq!(FileIdentity::lstat(test.server.socket()).unwrap(), before);
+    session::create(
+        &test.server,
+        &ident("fwdports"),
+        NONCE,
+        &test.dir,
+        &test.waiter(&test.dir.join("leader")),
+    )
+    .unwrap();
+    test.wait_pid(&test.dir.join("leader"));
+}
+
+#[test]
+fn forced_start_refuses_a_non_tmux_listener_after_a_client_error() {
+    let test = TestServer::new("force-alien-listener");
+    let socket = test.server.socket().with_extension("proxy");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let before = FileIdentity::lstat(&socket).unwrap();
+    let failing = wrapped(&test, "failing-tmux", "exit 1\n");
+    let server = Server::new(failing.tmux(), &socket);
+    let err = session::remove_forced(&server, &ident("fwdports"), &TrustContext::current());
+    assert!(matches!(err, Err(TmuxError::Failed)), "{err:?}");
+    assert_eq!(FileIdentity::lstat(&socket).unwrap(), before);
+    drop(listener);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn forced_start_does_not_mistake_darwin_accept_queue_refusal_for_a_stale_socket() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+
+    let test = TestServer::new("force-full-accept-queue");
+    let socket = test.server.socket().with_extension("proxy");
+    let listener = UnixListener::bind(&socket).unwrap();
+    // SAFETY: listener owns this open Unix stream socket. Shrink its accept
+    // queue and hold the local clients until after testing the refusal path.
+    assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 1) }, 0);
+    let mut queued = Vec::new();
+    let refusal = (0..8).find_map(|_| match UnixStream::connect(&socket) {
+        Ok(stream) => {
+            queued.push(stream);
+            None
+        }
+        Err(err) => err.raw_os_error(),
+    });
+    assert_eq!(refusal, Some(libc::ECONNREFUSED));
+    assert!(!queued.is_empty());
+    let before = FileIdentity::lstat(&socket).unwrap();
+    let failing = wrapped(&test, "failing-tmux", "exit 1\n");
+    let server = Server::new(failing.tmux(), &socket);
+    let err = session::remove_forced(&server, &ident("fwdports"), &TrustContext::current());
+    assert!(matches!(err, Err(TmuxError::Failed)), "{err:?}");
+    assert_eq!(FileIdentity::lstat(&socket).unwrap(), before);
+}
+
+#[test]
+fn forced_start_does_not_treat_an_accessible_datagram_socket_as_stale() {
+    let test = TestServer::new("force-datagram");
+    let socket = test.server.socket().with_extension("datagram");
+    let endpoint = UnixDatagram::bind(&socket).unwrap();
+    let before = FileIdentity::lstat(&socket).unwrap();
+    let failing = wrapped(&test, "failing-tmux", "exit 1\n");
+    let server = Server::new(failing.tmux(), &socket);
+    let err = session::remove_forced(&server, &ident("fwdports"), &TrustContext::current());
+    assert!(matches!(err, Err(TmuxError::Failed)), "{err:?}");
+    assert_eq!(FileIdentity::lstat(&socket).unwrap(), before);
+    drop(endpoint);
+}
+
+#[test]
+fn forced_start_does_not_query_tmux_for_an_unowned_stale_socket() {
+    let test = TestServer::new("force-unowned-socket");
+    let socket = test.server.socket();
+    drop(UnixListener::bind(socket).unwrap());
+    let before = FileIdentity::lstat(socket).unwrap();
+    let mut trust = TrustContext::current();
+    trust.euid = trust.euid.wrapping_add(1);
+    let tmux = wrapped(
+        &test,
+        "untrusted-tmux",
+        "[ \"${1-}\" = -S ] || exit 1\n: > \"$2.queried\"\nexit 1\n",
+    );
+    let err = session::remove_forced(&tmux, &ident("fwdports"), &trust);
+    assert!(matches!(err, Err(TmuxError::UnsafeSocketParent)), "{err:?}");
+    assert!(!socket.with_extension("sock.queried").exists());
+    assert_eq!(FileIdentity::lstat(socket).unwrap(), before);
+}
+
+#[test]
+fn forced_start_does_not_accept_a_replacement_stale_socket() {
+    let test = TestServer::new("force-raced-socket");
+    let socket = test.server.socket();
+    let next = socket.with_extension("sock.next");
+    drop(UnixListener::bind(socket).unwrap());
+    drop(UnixListener::bind(&next).unwrap());
+    let replacement = FileIdentity::lstat(&next).unwrap();
+    let swapped = wrapped(
+        &test,
+        "swapping-tmux",
+        "[ \"${1-}\" = -S ] || exit 1\nmv -f -- \"$2.next\" \"$2\"\nexit 1\n",
+    );
+    let err = session::remove_forced(&swapped, &ident("fwdports"), &TrustContext::current());
+    assert!(matches!(err, Err(TmuxError::Failed)), "{err:?}");
+    assert!(
+        FileIdentity::lstat(socket)
+            .unwrap()
+            .same_inode(&replacement)
+    );
 }
 
 /// A server with one session whose transport pane waits for release.

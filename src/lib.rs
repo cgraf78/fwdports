@@ -6,6 +6,7 @@
 //! as its Bash counterpart so the two can be compared directly during review.
 
 pub mod config;
+pub mod controller;
 pub mod digest;
 pub mod driver;
 pub mod executable;

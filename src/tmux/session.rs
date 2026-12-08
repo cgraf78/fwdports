@@ -663,7 +663,142 @@ pub fn pane_location(server: &Server, session: SessionId, pane: PaneId) -> Optio
 
 /// Whether a session named `name` exists on `server`.
 pub fn named_exists(server: &Server, name: &Identifier) -> bool {
-    server.quiet(&["has-session", "-t", name.as_str()]).is_ok()
+    // An unrelated prefix match is not the configured session.
+    server
+        .quiet(&["has-session", "-t", &format!("={name}")])
+        .is_ok()
+}
+
+/// Explicit forced replacement may remove the exact named session on
+/// the supplied private server even when it has no native generation
+/// evidence. Select it by exact name, then revalidate the socket, server
+/// lifetime, and session ID before addressing the kill to that ID.
+pub(crate) fn remove_forced(
+    server: &Server,
+    name: &Identifier,
+    ctx: &crate::trust::TrustContext,
+) -> Result<(), TmuxError> {
+    use std::fs;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    if !server.socket().is_absolute() {
+        return Err(TmuxError::SocketNotAbsolute);
+    }
+    let socket = || {
+        let meta = match fs::symlink_metadata(server.socket()) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(TmuxError::UnsafeSocketParent),
+        };
+        if !meta.file_type().is_socket() || meta.uid() != ctx.euid {
+            return Err(TmuxError::UnsafeSocketParent);
+        }
+        Ok(Some((meta.dev(), meta.ino())))
+    };
+    let Some(identity) = socket()? else {
+        return Ok(());
+    };
+    let filter = format!("#{{==:#{{session_name}},{name}}}");
+    let observe = || -> Result<_, TmuxError> {
+        let lines = server.quiet(&[
+            "list-sessions",
+            "-f",
+            &filter,
+            "-F",
+            "#{session_id}\t#{session_created}\t#{pid}",
+        ])?;
+        if lines.is_empty() {
+            return Ok(None);
+        }
+        let [id, created, server_pid] = super::tab_fields::<3>(&lines);
+        let id = SessionId::parse(id).ok_or(TmuxError::UnexpectedReply)?;
+        let created = created
+            .parse::<u64>()
+            .map_err(|_| TmuxError::UnexpectedReply)?;
+        let pid = server_pid
+            .parse::<u32>()
+            .map_err(|_| TmuxError::UnexpectedReply)?;
+        let start = crate::process::start_identity(pid).ok_or(TmuxError::OwnershipUnverified)?;
+        Ok(Some((id, created, pid, start)))
+    };
+    let observed = match observe() {
+        Ok(Some(observed)) => observed,
+        Ok(None) => return Ok(()),
+        // A dead tmux can leave a socket inode behind. Failed tmux output
+        // alone says nothing about liveness. Accept only a connection
+        // refusal bracketed by identity checks on the original owned
+        // socket, then leave normal tmux startup to handle the stale name.
+        Err(TmuxError::Failed)
+            if socket()? == Some(identity)
+                && no_socket_listener(server.socket())
+                && socket()? == Some(identity) =>
+        {
+            return Ok(());
+        }
+        Err(err) => return Err(err),
+    };
+    if observe()?.as_ref() != Some(&observed) || socket()? != Some(identity) {
+        return Err(TmuxError::OwnershipUnverified);
+    }
+    server.quiet(&["kill-session", "-t", &observed.0.to_string()])?;
+    Ok(())
+}
+
+/// A refused stream connection is insufficient on macOS: XNU can also
+/// refuse when a live listener's accept queue is full. Its datagram connect
+/// checks socket type before the accept path, so EPROTOTYPE still proves a
+/// live stream socket is attached. A live datagram is rejected by the stream
+/// probe first, and nothing is sent by either probe.
+fn no_socket_listener(path: &Path) -> bool {
+    let refused = stream_connection_refused(path);
+    #[cfg(target_os = "macos")]
+    let refused = refused
+        && std::os::unix::net::UnixDatagram::unbound().is_ok_and(|socket| {
+            socket
+                .connect(path)
+                .is_err_and(|err| err.raw_os_error() == Some(libc::ECONNREFUSED))
+        });
+    refused
+}
+
+/// Use a nonblocking stream probe so a foreign listener with a full queue
+/// cannot make this check hold the lifecycle lock indefinitely.
+fn stream_connection_refused(path: &Path) -> bool {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let bytes = path.as_os_str().as_bytes();
+    // SAFETY: sockaddr_un is made of integers, with zero filling sun_path
+    // and its terminator before we add the pathname.
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if bytes.len() >= address.sun_path.len() || bytes.contains(&0) {
+        return false;
+    }
+    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (&byte, dest) in bytes.iter().zip(address.sun_path.iter_mut()) {
+        *dest = byte as libc::c_char;
+    }
+    let length =
+        (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1) as libc::socklen_t;
+    #[cfg(target_os = "macos")]
+    {
+        address.sun_len = length as libc::c_uchar;
+    }
+    // SAFETY: socket returns either an owned fresh fd or -1; the checked
+    // pathname length keeps the address supplied to connect in bounds.
+    unsafe {
+        let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0);
+        if fd < 0 {
+            return false;
+        }
+        let fd = OwnedFd::from_raw_fd(fd);
+        if libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) < 0
+            || libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) < 0
+        {
+            return false;
+        }
+        libc::connect(fd.as_raw_fd(), (&raw const address).cast(), length) < 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECONNREFUSED)
+    }
 }
 
 /// Whether the caller may execute `path` (`-x`).

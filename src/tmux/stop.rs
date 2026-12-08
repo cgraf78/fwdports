@@ -568,7 +568,7 @@ fn exists(path: &Path) -> Result<bool, StopError> {
 
 /// Every evidence path a generation may hold, legs first in name order,
 /// as Bash's glob listed them.
-fn evidence_paths(generation: &Path) -> Result<Vec<PathBuf>, StopError> {
+pub(crate) fn evidence_paths(generation: &Path) -> Result<Vec<PathBuf>, StopError> {
     let legs = generation.join(evidence::LEGS_DIR);
     let mut paths = Vec::new();
     match fs::read_dir(&legs) {

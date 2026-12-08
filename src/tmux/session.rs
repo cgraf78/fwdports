@@ -663,7 +663,71 @@ pub fn pane_location(server: &Server, session: SessionId, pane: PaneId) -> Optio
 
 /// Whether a session named `name` exists on `server`.
 pub fn named_exists(server: &Server, name: &Identifier) -> bool {
-    server.quiet(&["has-session", "-t", name.as_str()]).is_ok()
+    // An unrelated prefix match is not the configured session.
+    server
+        .quiet(&["has-session", "-t", &format!("={name}")])
+        .is_ok()
+}
+
+/// Explicit forced replacement may remove the exact named session on
+/// the supplied private server even when it has no native generation
+/// evidence. Select it by exact name, then revalidate the socket, server
+/// lifetime, and session ID before addressing the kill to that ID.
+pub(crate) fn remove_forced(
+    server: &Server,
+    name: &Identifier,
+    ctx: &crate::trust::TrustContext,
+) -> Result<(), TmuxError> {
+    use std::fs;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    if !server.socket().is_absolute() {
+        return Err(TmuxError::SocketNotAbsolute);
+    }
+    let socket = || {
+        let meta = match fs::symlink_metadata(server.socket()) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(TmuxError::UnsafeSocketParent),
+        };
+        if !meta.file_type().is_socket() || meta.uid() != ctx.euid {
+            return Err(TmuxError::UnsafeSocketParent);
+        }
+        Ok(Some((meta.dev(), meta.ino())))
+    };
+    let Some(identity) = socket()? else {
+        return Ok(());
+    };
+    let filter = format!("#{{==:#{{session_name}},{name}}}");
+    let observe = || -> Result<_, TmuxError> {
+        let lines = server.quiet(&[
+            "list-sessions",
+            "-f",
+            &filter,
+            "-F",
+            "#{session_id}\t#{session_created}\t#{pid}",
+        ])?;
+        if lines.is_empty() {
+            return Ok(None);
+        }
+        let [id, created, server_pid] = super::tab_fields::<3>(&lines);
+        let id = SessionId::parse(id).ok_or(TmuxError::UnexpectedReply)?;
+        let created = created
+            .parse::<u64>()
+            .map_err(|_| TmuxError::UnexpectedReply)?;
+        let pid = server_pid
+            .parse::<u32>()
+            .map_err(|_| TmuxError::UnexpectedReply)?;
+        let start = crate::process::start_identity(pid).ok_or(TmuxError::OwnershipUnverified)?;
+        Ok(Some((id, created, pid, start)))
+    };
+    let Some(observed) = observe()? else {
+        return Ok(());
+    };
+    if observe()?.as_ref() != Some(&observed) || socket()? != Some(identity) {
+        return Err(TmuxError::OwnershipUnverified);
+    }
+    server.quiet(&["kill-session", "-t", &observed.0.to_string()])?;
+    Ok(())
 }
 
 /// Whether the caller may execute `path` (`-x`).

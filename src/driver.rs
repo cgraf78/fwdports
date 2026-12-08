@@ -3,6 +3,7 @@
 //! stays a separately validated argv element all the way to exec.
 
 pub mod autossh;
+pub mod listeners;
 pub mod ports;
 pub mod ssh;
 

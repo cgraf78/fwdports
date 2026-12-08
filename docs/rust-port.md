@@ -49,9 +49,10 @@ reaping cases.
 
 Slice 6 also lands as two pull requests: OpenSSH and autossh resolution,
 argv construction, the effective-configuration digest, the launch gate's
-check, and profile port validation first; then local-port preflight and
-listener eviction with the drivers' prepare and dependency-preflight entry
-points. Bash's gate was a script copied into each generation, whose
+check, and profile port validation first; then local-port preflight,
+listener eviction, and the `ssh` and `autossh` legs' preparation and
+dependency check. The cross-driver entry points that dispatch on a leg's
+driver and record its kind wait until every built-in driver exists. Bash's gate was a script copied into each generation, whose
 existence marked the gate ready; here the check is a function of the
 binary, and the generation-local executable that enters it is published
 with the runner in slice 8, which decides how a gate reaches the binary.
@@ -154,3 +155,8 @@ contract was stricter in Bash than written, which the table says.
 | Version probes | `ssh -V`, `autossh -V`, and `ssh -G` inherited the caller's standard input | They run with no input, so a probe can never read from or block on the user's terminal |
 | Oversized OpenSSH versions | A version number beyond signed 64 bits wrapped in Bash's arithmetic to an arbitrary value, usually negative and so refused, sometimes positive and accepted | Any number beyond signed 64 bits is refused (`OpenSSH 7.6 or newer is required`) |
 | SSH gate records and arguments | The gate followed a symlink at `ssh-identity` or `ssh-digest`, and passed arguments that are not text through to `ssh -G` | A linked record is binary drift, and an argument that is not text (the argv grammar is ASCII) is configuration drift |
+| Loopback listener probe | `nc -z` decided whether an empty or failed inspection hid a listener, and without `nc` the probe reported the port closed | A native TCP connection to `127.0.0.1` decides, so the probe always runs; diagnostics say `listener details (connect)` instead of `(nc)` |
+| `/proc` listener lookup | Eviction's fallback needed `ls` and parsed its listing of `/proc/*/fd` | `/proc` is read directly, so the fallback needs no `ls` |
+| Eviction diagnostics | Inspector failures and surviving PIDs were printed as they happened, even when a later phase reclaimed the port | Only a failed eviction is reported: the surviving PIDs if any were seen, otherwise that the listener has no visible PID |
+| Process-group PIDs | A discovered PID of `0` would have signalled fwdports's own process group | Zero and negative PIDs are never signalled |
+| Intermediate SSH records | Preparation wrote `ssh-source` and `ssh-effective-digest` and copied them into the gate, and the forced-rebuild dependency check wrote records nobody read | The gate's `ssh-identity` and `ssh-digest` are written directly, and the dependency check writes nothing |

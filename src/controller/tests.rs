@@ -9,7 +9,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn pending(fixture: &Fixture) -> pointer::Published {
     pending_of(fixture, crate::runtime::test_fixture::PROFILE)
@@ -341,11 +341,22 @@ fn health_drops_telemetry_while_lifecycle_lock_is_held_and_publishes_after_relea
         Probe::Unknown
     );
     held.release().unwrap();
-    publish();
-    assert_eq!(
-        read_control(&published, &fixture.ctx).unwrap().probe,
-        Probe::Undeclared
-    );
+    // Another test's forked child can still hold the close-on-exec lock
+    // descriptor until its exec. Let subsequent controller ticks attempt
+    // real nonblocking acquisition until the probe is actually published.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        publish();
+        let observed = read_control(&published, &fixture.ctx).unwrap().probe;
+        if observed == Probe::Undeclared {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "controller never published its probe after releasing the lock: {observed:?}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[test]

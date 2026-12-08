@@ -100,4 +100,5 @@ deliberate fail-closed difference in that doc's divergence ledger.
 
 ## Release
 
-None; installs track `main`.
+The checkout installer still tracks `main` until the native cutover. Tagging
+and verification for native artifacts are documented in `docs/release.md`.

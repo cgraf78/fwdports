@@ -1,4 +1,6 @@
 # Cargo build output.
 /target/
+# Release archives and the shared packager's version breadcrumb.
+/dist/
 # Test executables staged by scripts/termux-build-tests.sh for the emulator.
 /.termux-ci/

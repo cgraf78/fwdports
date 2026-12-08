@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# A fake Cargo supplies the executable until the native CLI lands. The archive,
+# checksum, payload modes, metadata, and smoke hook are the real release path.
+# shellcheck disable=SC2329,SC2034 # The harness invokes named cases indirectly.
+
+set -u
+
+TEST_DIR=$(CDPATH='' cd -P -- "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+ROOT=$(CDPATH='' cd -P -- "$TEST_DIR/.." && pwd -P)
+TEST_CASE=${1:-}
+
+# shellcheck source=lib/test.sh
+source "$TEST_DIR/lib/test.sh"
+
+TAG=20000101-000000-01234567
+COMMIT=0123456789abcdef0123456789abcdef01234567
+RUST_TARGET=fixture-target
+PLATFORM=linux-x86_64-musl
+
+# Own the checkout and target directory even though nothing is compiled. This
+# leaves a maintainer's real dist/ and Cargo output untouched.
+fixture() {
+  local tmp=$1
+  mkdir -p "$tmp/repo" "$tmp/bin" "$tmp/home" || return 1
+  cp -R "$ROOT/scripts" "$ROOT/docs" "$ROOT/examples" "$ROOT/LICENSE" \
+    "$ROOT/README.md" "$tmp/repo/" || return 1
+  cat >"$tmp/bin/cargo" <<'FAKE'
+#!/usr/bin/env bash
+set -eu
+[[ $# -eq 5 && $1 == build && $2 == --release && $3 == --locked ]] || exit 2
+# A release command without the target argument must fail before creating an
+# archive. The fixture accepts only the one compile request the packager owns.
+[[ $4 == --target && $5 == fixture-target ]] || exit 2
+[[ ${FWDPORTS_BUILD_COMMIT:?missing build commit} == 0123456789abcdef0123456789abcdef01234567 ]] || exit 2
+dest=$CARGO_TARGET_DIR/$5/release/fwdports
+mkdir -p "${dest%/*}"
+version=${FWDPORTS_BUILD_VERSION:?missing build version}
+[[ ${RELEASE_TEST_WRONG_VERSION:-0} != 1 ]] || version=wrong
+{
+  printf '#!/usr/bin/env bash\nexpected=%q\n' "$version"
+  cat <<'BIN'
+case "${1:-}" in
+  --version) printf 'fwdports %s\n' "$expected" ;;
+  --help) printf 'Usage:\n  fwdports --version\n' ;;
+  --driver-api-version) printf '1\n' ;;
+  *) exit 64 ;;
+esac
+BIN
+} >"$dest"
+chmod 0700 "$dest"
+FAKE
+  chmod 0700 "$tmp/bin/cargo" || return 1
+}
+
+release_command() (
+  local tmp=$1
+  shift
+  export PATH="$tmp/bin:$PATH" CARGO_TARGET_DIR="$tmp/target"
+  export HOME="$tmp/home" TMPDIR="$tmp" XDG_CONFIG_HOME="$tmp/home/config"
+  export XDG_DATA_HOME="$tmp/home/data" XDG_STATE_HOME="$tmp/home/state"
+  export FWDPORTS_BUILD_COMMIT=$COMMIT FWDPORTS_BUILD_VERSION=$TAG
+  unset GITHUB_REF_TYPE GITHUB_REF_NAME
+  cd -- "$tmp/repo" || return 1
+  "$@"
+)
+
+archive_case() {
+  local tmp archive listings metadata output status
+  tmp=$(_tmpdir) || return 1
+  fixture "$tmp" || return 1
+  output=$(release_command "$tmp" scripts/package-release.sh "$RUST_TARGET" "$PLATFORM" 2>&1)
+  status=$?
+  _assert_exit "release: package builds with the target and tag" 0 "$status"
+  [[ $status -eq 0 ]] || {
+    printf '%s\n' "$output" >&2; return 0
+  }
+  archive=$tmp/repo/dist/fwdports-$TAG-$PLATFORM.tar.gz
+  _assert_file "release: checksum is next to the archive" "$archive.sha256"
+  listings=$(tar -tzf "$archive") || return 1
+  _assert_contains "release: native executable is in bin" './bin/fwdports' "$listings"
+  _assert_contains "release: archive carries its install metadata" './.fwdports-install.json' "$listings"
+  _assert_contains "release: example driver is packaged" './examples/drivers.d/example' "$listings"
+  _assert_not_contains "release: Bash implementation is not packaged" './lib/fwdports' "$listings"
+  _assert_not_contains "release: checkout installer is not packaged" './install.sh' "$listings"
+  metadata=$(tar -xOzf "$archive" './.fwdports-install.json') || return 1
+  _assert_contains "release: metadata records the source repository" '"repo": "cgraf78/fwdports"' "$metadata"
+  _assert_contains "release: metadata records the source commit" "\"commit\": \"$COMMIT\"" "$metadata"
+  (
+    cd "$tmp/repo/dist" || exit 1
+    if command -v sha256sum >/dev/null 2>&1; then
+      sha256sum -c "${archive##*/}.sha256"
+    else
+      shasum -a 256 -c "${archive##*/}.sha256"
+    fi
+  ) >/dev/null
+  _assert_exit "release: sidecar verifies the produced archive" 0 "$?"
+  output=$(release_command "$tmp" scripts/smoke-release.sh "$PLATFORM" 2>&1)
+  status=$?
+  _assert_exit "release: actual smoke hook accepts the expected CLI contract" 0 "$status"
+  [[ $status -eq 0 ]] || printf '%s\n' "$output" >&2
+}
+
+wrong_version_case() {
+  local tmp output status
+  tmp=$(_tmpdir) || return 1
+  fixture "$tmp" || return 1
+  RELEASE_TEST_WRONG_VERSION=1 release_command "$tmp" scripts/package-release.sh \
+    "$RUST_TARGET" "$PLATFORM" >/dev/null || return 1
+  output=$(release_command "$tmp" scripts/smoke-release.sh "$PLATFORM" 2>&1)
+  status=$?
+  _assert_exit "release: smoke rejects a binary with the wrong version" 1 "$status"
+  _assert_contains "release: smoke says which version was expected" "expected fwdports $TAG" "$output"
+}
+
+run_case archive archive_case
+run_case wrong-version wrong_version_case
+_test_summary

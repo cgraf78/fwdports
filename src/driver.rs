@@ -156,18 +156,22 @@ fn version_text(path: &Path) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&text).into_owned())
 }
 
-/// Run `path ARGS` in the C locale with no input, capturing its output.
-/// A probe must never block on, or read from, the user's terminal.
+/// A command for running `path` as a probe: in the C locale, so its
+/// output parses the same everywhere, and with no input, so it never
+/// blocks on, or reads from, the user's terminal.
+fn probe(path: &Path) -> Command {
+    let mut command = Command::new(path);
+    command.env("LC_ALL", "C").stdin(Stdio::null());
+    command
+}
+
+/// Run `path ARGS` as a [`probe`], capturing its output.
 fn run_captured<I, S>(path: &Path, args: I) -> io::Result<std::process::Output>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    Command::new(path)
-        .args(args)
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .output()
+    probe(path).args(args).output()
 }
 
 #[cfg(test)]

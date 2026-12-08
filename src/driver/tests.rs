@@ -7,17 +7,23 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 /// A loopback port held by a bound socket that does not listen, for as
-/// long as the returned descriptor lives: connections to it are refused,
-/// and nothing else can bind it in the meantime (the socket does not set
+/// long as the returned descriptor lives: connections to `127.0.0.1` on it
+/// are refused, since they match this exact socket first, and on Linux
+/// nothing else can bind it in the meantime (it does not set
 /// `SO_REUSEADDR`), so no parallel test can start listening there.
 pub(crate) fn reserved_port() -> (std::os::fd::OwnedFd, u16) {
     use std::os::fd::FromRawFd;
     // SAFETY: plain socket calls on a zeroed sockaddr_in of the right size;
     // the descriptor is owned once, by the returned OwnedFd.
     unsafe {
-        let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let kind = libc::SOCK_STREAM | libc::SOCK_CLOEXEC;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let kind = libc::SOCK_STREAM;
+        let fd = libc::socket(libc::AF_INET, kind, 0);
         assert!(fd >= 0, "socket: {}", io::Error::last_os_error());
         let owned = std::os::fd::OwnedFd::from_raw_fd(fd);
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
         let mut addr: libc::sockaddr_in = std::mem::zeroed();
         #[cfg(any(target_os = "macos", target_os = "ios"))]

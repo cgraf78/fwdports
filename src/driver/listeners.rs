@@ -21,9 +21,9 @@ use std::fs;
 use std::io::{self, Read};
 use std::net::{SocketAddr, TcpStream};
 use std::os::fd::{FromRawFd, OwnedFd};
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus};
 use std::time::Duration;
 
 /// How long the preflight's loopback probe waits for a connection.
@@ -33,6 +33,10 @@ const EVICTION_PROBE: Duration = Duration::from_secs(2);
 /// The status reported for an inspector that exists but cannot be run,
 /// as the shell reported it.
 const NOT_EXECUTABLE: i32 = 126;
+/// `ss`'s name, which it runs under.
+const SS: &str = "ss";
+/// `lsof`'s name, which it runs under.
+const LSOF: &str = "lsof";
 
 /// The listener inspectors.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -55,8 +59,8 @@ impl Tools {
                 .map(|(path, _)| path)
         };
         Self {
-            ss: find("ss"),
-            lsof: find("lsof"),
+            ss: find(SS),
+            lsof: find(LSOF),
         }
     }
 }
@@ -201,7 +205,8 @@ fn preflight_port(port: u16, tools: &Tools) -> Result<(), PortError> {
     }
     if let Some(lsof) = &tools.lsof {
         let args = lsof_args(port, false);
-        let (status, report) = run_merged(lsof, &args).unwrap_or((NOT_EXECUTABLE, String::new()));
+        let (status, report) =
+            run_merged(lsof, LSOF, &args).unwrap_or((NOT_EXECUTABLE, String::new()));
         if status == 0 && !report.is_empty() {
             return Err(occupied(Inspector::Lsof, report));
         }
@@ -285,7 +290,7 @@ fn listener_pids(port: u16, tools: &Tools) -> Result<Vec<i32>, InspectError> {
         }
     }
     if let Some(lsof) = &tools.lsof {
-        let output = super::run_captured(lsof, lsof_args(port, true));
+        let output = inspector(lsof, LSOF).args(lsof_args(port, true)).output();
         let status = output.as_ref().map_or(NOT_EXECUTABLE, |o| code(o.status));
         return match output {
             Ok(output) if status == 0 || status == 1 => Ok(unique(
@@ -536,13 +541,26 @@ fn ss_listeners(ss: &Path, port: u16, owners: bool) -> Result<String, i32> {
     }
     let filter = format!("sport = :{port}");
     args.push(&filter);
-    let output = super::run_captured(ss, args).map_err(|_| NOT_EXECUTABLE)?;
+    let output = inspector(ss, SS)
+        .args(args)
+        .output()
+        .map_err(|_| NOT_EXECUTABLE)?;
     if !output.status.success() {
         return Err(code(output.status));
     }
     Ok(trim_newlines(
         String::from_utf8_lossy(&output.stdout).into_owned(),
     ))
+}
+
+/// A probe running the inspector at `path` under its own `name`: the
+/// trusted path is canonical, and for a multi-call binary (busybox,
+/// toybox) the canonical file is the binary itself, which picks the tool
+/// to run by the name it was started as.
+fn inspector(path: &Path, name: &str) -> Command {
+    let mut command = super::probe(path);
+    command.arg0(name);
+    command
 }
 
 /// `lsof`'s arguments for `port`'s TCP listeners, PIDs only when `terse`.
@@ -636,12 +654,10 @@ fn trim_newlines(mut text: String) -> String {
 /// Run `path ARGS` in the C locale with no input, and return its status
 /// and its stdout and stderr interleaved as written, as Bash's `2>&1`
 /// captured them: a warning `lsof` prints is part of its report.
-fn run_merged(path: &Path, args: &[String]) -> io::Result<(i32, String)> {
+fn run_merged(path: &Path, name: &str, args: &[String]) -> io::Result<(i32, String)> {
     let (reader, writer) = pipe()?;
-    let mut child = Command::new(path)
+    let mut child = inspector(path, name)
         .args(args)
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
         .stdout(writer.try_clone()?)
         .stderr(writer)
         .spawn()?;

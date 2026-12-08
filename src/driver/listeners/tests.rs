@@ -17,8 +17,9 @@ use std::process::Child;
 use std::time::Instant;
 
 /// A process holding a listening socket on loopback: a shell given the
-/// socket as its standard input, which every other descriptor of the test
-/// process does not survive into. While it runs, the file `alive` exists
+/// socket as its standard input, with no output, so an orphan never keeps
+/// the test runner's output open. It exits by itself after about two
+/// minutes in case the test process dies before dropping it. While it runs, the file `alive` exists
 /// in its directory; SIGTERM leaves `term` there and, unless the holder
 /// is stubborn, exits it with status 0, so a test can tell SIGTERM from
 /// SIGKILL.
@@ -52,12 +53,15 @@ impl Holder {
             "cd '{}' || exit 1\n\
              trap '{on_term}' TERM\n\
              : >alive\n\
-             while :; do sleep 1 </dev/null >/dev/null 2>&1 & wait $!; done\n",
+             i=0\n\
+             while [ $i -lt 120 ]; do i=$((i + 1)); sleep 1 </dev/null & wait $!; done\n",
             dir.display()
         );
         let child = Command::new(sh())
             .args(["-c", &script])
             .stdin(OwnedFd::from(listener))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .spawn()
             .unwrap();
         let holder = Self { child, port, dir };
@@ -659,6 +663,18 @@ fn pids_are_whole_decimal_numbers() {
 }
 
 // ---- trusted inspectors
+
+#[cfg(target_os = "linux")]
+#[test]
+fn inspectors_run_under_their_own_name() {
+    // A multi-call binary (busybox, toybox) picks its tool by this name.
+    let output = inspector(sh(), LSOF)
+        .args(["-c", "tr '\\0' ' ' </proc/$$/cmdline"])
+        .output()
+        .unwrap();
+    let cmdline = String::from_utf8(output.stdout).unwrap();
+    assert!(cmdline.starts_with("lsof -c "), "{cmdline:?}");
+}
 
 #[test]
 fn only_trusted_inspectors_are_used() {

@@ -175,3 +175,36 @@ fn empty_proc_entry_name_is_skipped() {
 fn pid_directory_beyond_u32_is_skipped() {
     assert_eq!(parse_pid("99999999999"), None);
 }
+
+/// A line as the kernel renders a process it is releasing, observed
+/// during a scan.
+const RELEASING: &[u8] = b"3106780 (sleep) X 0 -1 -1 0 -1 4227084 94 0 0 0 0 0 0 0 20 0 0 0 \
+    75141610 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 17 11 0 0 0 0 0 0 0 0 0 0 0 0 0\n";
+
+#[test]
+fn releasing_process_is_released() {
+    assert!(released(RELEASING));
+}
+
+#[test]
+fn releasing_process_before_linux_4_14_is_released() {
+    let line = String::from_utf8_lossy(RELEASING).replacen(") X ", ") x ", 1);
+    assert!(released(line.as_bytes()));
+}
+
+#[test]
+fn zombie_is_not_released() {
+    let line = String::from_utf8_lossy(&stat_line(42, "x", "0", "1")).replacen(") S ", ") Z ", 1);
+    assert!(!released(line.as_bytes()));
+}
+
+#[test]
+fn running_process_is_not_released() {
+    assert!(!released(&stat_line(42, "x", "0", "1")));
+}
+
+#[test]
+fn command_name_ending_in_x_is_not_released() {
+    // Only the state after the last `) ` counts.
+    assert!(!released(&stat_line(42, ") X ", "0", "1")));
+}

@@ -137,6 +137,40 @@ impl ProcessTable for System {
     }
 }
 
+/// A signal sent to a whole process group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Signal {
+    /// `SIGTERM`, the graceful request.
+    Term,
+    /// `SIGKILL`, which cannot be caught.
+    Kill,
+}
+
+/// Delivers signals: the one effect the stop path has on processes, kept
+/// apart from [`ProcessTable`] so tests can observe or interfere with it.
+pub trait Signaller {
+    /// Send `signal` to every member of process group `pgid`.
+    fn signal_group(&self, pgid: Id, signal: Signal) -> io::Result<()>;
+}
+
+impl Signaller for System {
+    fn signal_group(&self, pgid: Id, signal: Signal) -> io::Result<()> {
+        let pgid = libc::pid_t::try_from(pgid.get())
+            .map_err(|_| io::Error::from_raw_os_error(libc::ESRCH))?;
+        let signal = match signal {
+            Signal::Term => libc::SIGTERM,
+            Signal::Kill => libc::SIGKILL,
+        };
+        // SAFETY: killpg only sends a signal; a positive group ID cannot
+        // address every process the way kill(-1) would.
+        if unsafe { libc::killpg(pgid, signal) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+}
+
 /// A token naming one process lifetime: a PID alone is not proof of
 /// ownership because the kernel reuses PIDs, but a PID with its start
 /// identity names one process.

@@ -42,7 +42,9 @@ the slice that ports all of its cases.
 
 Slice 5 lands as two pull requests: tmux session, window, and pane
 operations with the pane evidence record first, then pane termination and
-session removal.
+session removal. The two termination cases that run ettun through the
+built-in runner (`ettun-runner-graceful`, `ettun-runner-force`) move to
+slice 8 with the runner itself.
 
 Generation-time helpers that Bash ships as separate scripts (the SSH, ET, and
 ettun gates, the ET SSH wrapper, the built-in runner, and the Darwin session
@@ -122,4 +124,8 @@ contract was stricter in Bash than written, which the table says.
 | Session creation rollback | A session that failed its read-back was killed by ID, whatever nonce it then held | It is killed only while it holds the new generation's nonce; one reading back another may be another generation's session on a restarted server |
 | Numbers in pane evidence | Leading zeros were accepted, then compared as text with tmux's and the kernel's canonical numbers, so a live pane's never matched; with the pane gone, such evidence (or a leader PID of 0) read as down before any comparison | Numbers must be canonical, and a nonzero PID and group; anything else makes the evidence binding invalid, which is ambiguous even when the pane is gone |
 | Leader session in pane evidence | The stop path compared group members with the recorded session ID, whatever it was | Evidence whose leader is not its own session (as tmux's `setsid` makes it) proves no ownership |
+| Stopping an ambiguous pane | A pane that could be proven neither live nor down was refused with `recorded leader is no longer live; its group remains`, as if it were down | It is refused with `pane ownership cannot be verified: REASON`, giving what made it ambiguous; nothing is signaled either way |
+| Withdrawn stop authority | Only the first check printed `generation no longer authorizes cleanup`; a withdrawal found at a later signal boundary failed silently | Every withdrawal carries that diagnostic |
+| Retried session verification | Each failed attempt of the bounded session verification printed its diagnostic, even when a later attempt succeeded | Only the last failure of an exhausted bound is reported |
+| Removing a session tmux cannot answer for | A tmux client that could not start answered `has-session` like a missing session, so the session was taken as removed and the generation deleted | It is an error (`cannot run tmux: ERROR`), and the generation is kept |
 | Empty window names | `read` collapsed the empty field, so a pane in a window renamed to the empty string had no reported location | The window is reported with the name `custom`, as any other non-identifier name is |

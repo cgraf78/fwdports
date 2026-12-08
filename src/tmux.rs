@@ -16,6 +16,7 @@
 pub mod evidence;
 pub mod pane;
 pub mod session;
+pub mod stop;
 
 use crate::runtime::records;
 use std::ffi::{OsStr, OsString};

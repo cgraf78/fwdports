@@ -1,7 +1,6 @@
 use super::*;
 use std::cell::RefCell;
 use std::net::TcpListener;
-use std::os::fd::{FromRawFd, OwnedFd};
 
 const HEADER: &str =
     "version\t1\ngeneration\tgeneration.example\ntarget\tnone\nprofile\tdemo\nleg\tweb\tssh\n";
@@ -188,43 +187,16 @@ fn listening_port_passes() {
 }
 
 #[test]
-fn closed_port_fails() {
-    let (_reserved, port) = bound_not_listening();
-    assert_eq!(probe_tcp("127.0.0.1", port), Probe::Failing);
+fn refused_port_fails() {
+    // Port 1 is privileged on Linux and never bound by these tests (they
+    // take ephemeral ports), so no parallel test can claim it, and with
+    // nothing listening the connection is refused at once. A socket bound
+    // without listening would not do: macOS drops the SYN, so the probe
+    // would only fail after its full timeout.
+    assert_eq!(probe_tcp("127.0.0.1", 1), Probe::Failing);
 }
 
 #[test]
 fn unresolvable_host_fails() {
     assert_eq!(probe_tcp("host.invalid", 80), Probe::Failing);
-}
-
-/// A loopback TCP port held by a bound socket that never listens: a
-/// connection is refused, and no parallel test can take the port.
-fn bound_not_listening() -> (OwnedFd, u16) {
-    // SAFETY: plain socket calls on a descriptor this function owns; the
-    // sockaddr_in is fully initialized before use.
-    unsafe {
-        let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
-        assert!(fd >= 0, "socket");
-        let fd = OwnedFd::from_raw_fd(fd);
-        let mut address: libc::sockaddr_in = std::mem::zeroed();
-        address.sin_family = libc::AF_INET as libc::sa_family_t;
-        address.sin_addr.s_addr = u32::from(std::net::Ipv4Addr::LOCALHOST).to_be();
-        let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
-        let raw = std::os::fd::AsRawFd::as_raw_fd(&fd);
-        assert_eq!(
-            libc::bind(raw, (&address as *const libc::sockaddr_in).cast(), len),
-            0,
-            "bind"
-        );
-        assert_eq!(
-            libc::getsockname(
-                raw,
-                (&mut address as *mut libc::sockaddr_in).cast(),
-                &mut len
-            ),
-            0
-        );
-        (fd, u16::from_be(address.sin_port))
-    }
 }

@@ -148,6 +148,9 @@ fn an_existing_private_log_directory_is_reused() {
 }
 
 #[test]
+// APFS rejects non-UTF-8 directory names before the application can use them.
+// The gate's raw-argument test exercises byte preservation on macOS too.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn a_non_utf8_log_path_is_created_and_published_byte_for_byte() {
     use std::ffi::OsStr;
     let (runtime, _) = log_dir("et-argv-raw-path");

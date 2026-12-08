@@ -2,9 +2,27 @@ use super::*;
 use crate::runtime::test_fixture::{Fixture, chmod, mode};
 use std::os::unix::fs::symlink;
 use std::sync::{Arc, Barrier};
+use std::time::{Duration, Instant};
 
 fn lock_path(fixture: &Fixture) -> PathBuf {
     fixture.root.join(LOCK_FILE)
+}
+
+/// [`acquire`] after this process gave the lock up, allowing a moment for
+/// a child another test thread is starting. Between `fork` and `exec` the
+/// child holds a copy of every descriptor, close-on-exec ones included,
+/// and an `flock` lasts while any copy is open, so a lock given up in that
+/// window stays held until the child execs.
+fn reacquire(fixture: &Fixture) -> LifecycleLock {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match acquire(&fixture.root, &fixture.ctx) {
+            Err(LockError::AlreadyLocked) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            result => return result.unwrap(),
+        }
+    }
 }
 
 #[test]
@@ -31,7 +49,7 @@ fn dropping_the_lock_releases_it() {
     // descriptor, so no stale state needs recovery.
     let fixture = Fixture::new("lock-drop");
     drop(acquire(&fixture.root, &fixture.ctx).unwrap());
-    acquire(&fixture.root, &fixture.ctx).unwrap();
+    reacquire(&fixture);
 }
 
 #[test]
@@ -41,7 +59,7 @@ fn release_succeeds_and_frees_the_lock() {
         .unwrap()
         .release()
         .unwrap();
-    acquire(&fixture.root, &fixture.ctx).unwrap();
+    reacquire(&fixture);
 }
 
 #[test]

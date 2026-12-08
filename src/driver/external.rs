@@ -6,6 +6,7 @@
 
 mod invoke;
 
+use super::retry_exec_busy as spawn_query;
 pub use invoke::{Invocation, Liveness, Operation};
 
 use crate::config::Identifier;
@@ -20,8 +21,7 @@ use std::fs::{self, DirBuilder, Permissions};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::process::{Command, Stdio};
 
 /// Name of the external executable directory below the configuration root.
 const CONFIG_DIR: &str = "drivers.d";
@@ -29,8 +29,6 @@ const CONFIG_DIR: &str = "drivers.d";
 const GENERATION_DIR: &str = "drivers";
 const DIGEST_EXTENSION: &str = "digest";
 const API_VERSION_OPERATION: &str = "api-version";
-const EXEC_BUSY_BOUND: Duration = Duration::from_millis(250);
-const EXEC_BUSY_POLL: Duration = Duration::from_millis(1);
 
 /// A failure at the executable driver's trust or protocol boundary.
 /// Diagnostics omit the `fwdports: ` prefix.
@@ -322,22 +320,6 @@ fn attest(destination: &Path, name: &Identifier, digest: Sha256) -> Result<(), E
     let record = destination.with_extension(DIGEST_EXTENSION);
     fileio::publish_private(&record, format!("{}\n", digest.to_hex()).as_bytes())
         .map_err(|err| Error::PublishDigest(record, err))
-}
-
-/// A concurrent fork can briefly inherit the snapshot's write descriptor
-/// even though it is close-on-exec. Retry ETXTBSY only while waiting for that
-/// descriptor to close. No driver was started on that error, and a persistently
-/// busy file is still refused at the deadline.
-fn spawn_query(mut output: impl FnMut() -> io::Result<Output>) -> io::Result<Output> {
-    let deadline = Instant::now() + EXEC_BUSY_BOUND;
-    loop {
-        match output() {
-            Err(err) if err.raw_os_error() == Some(libc::ETXTBSY) && Instant::now() < deadline => {
-                std::thread::sleep(EXEC_BUSY_POLL);
-            }
-            result => return result,
-        }
-    }
 }
 
 /// Keep Bash command substitution's trailing newline treatment without

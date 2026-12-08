@@ -263,6 +263,26 @@ fn valid_program(path: &Path) -> io::Result<FileIdentity> {
     Ok(FileIdentity::from(&meta))
 }
 
+/// Whether the program executing now is the trusted pinned image. On
+/// procfs platforms compare the running inode so a replaced path is not
+/// mistaken for current code. Termux's explicit linker invocation uses
+/// the program pathname resolved by the same entrypoint selection code.
+pub(crate) fn is_current_image(program: &Path) -> bool {
+    let Ok(expected) = valid_program(program) else {
+        return false;
+    };
+    let Ok((image, linker)) = running_path() else {
+        return false;
+    };
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if !linker {
+        return fs::metadata("/proc/self/exe")
+            .is_ok_and(|meta| expected.same_inode(&FileIdentity::from(&meta)));
+    }
+    let _ = linker;
+    valid_program(&image).is_ok_and(|actual| expected.same_inode(&actual))
+}
+
 fn private_mode(meta: &Metadata, mode: u32) -> bool {
     // SAFETY: geteuid has no preconditions and cannot fail.
     meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o7777 == mode

@@ -80,6 +80,20 @@ pub fn init_current() -> Result<PathBuf, RuntimeError> {
     })
 }
 
+/// Locate the runtime without creating it, for status, inspect and stop.
+pub fn path_current() -> Result<PathBuf, RuntimeError> {
+    let xdg = std::env::var_os("XDG_STATE_HOME");
+    let home = std::env::var_os("HOME");
+    let parent = state_home(StateEnv {
+        xdg_state_home: xdg.as_deref(),
+        home: home.as_deref(),
+    })?;
+    Ok(pathtext::path(&pathtext::join(
+        pathtext::bytes(&parent),
+        ROOT_NAME.as_bytes(),
+    )))
+}
+
 /// The directory the state root goes in.
 fn state_home(env: StateEnv<'_>) -> Result<PathBuf, RuntimeError> {
     fn absolute(value: Option<&OsStr>) -> Option<&OsStr> {

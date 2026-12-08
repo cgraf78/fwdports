@@ -140,6 +140,13 @@ Bash behaviors that are defects rather than contract. Each one fails closed
 where Bash silently accepted or rewrote input, except where the documented
 contract was stricter in Bash than written, which the table says.
 
+The CLI rejects unusable manifest input (no legs, ambiguous local ports, or
+an unsafe target override) before a forced replacement can tear anything
+down. It also reports an unowned active session on stop without signaling
+it, instead of printing a successful stopped status for unowned state.
+The standalone Rust command sets umask 077 so even callers with owner bits
+masked can use newly created private runtime directories and sockets.
+
 | Area | Bash behavior | Rust behavior |
 | --- | --- | --- |
 | Check ports | `08`/`09` print an arithmetic error and are accepted; leading-zero ports are range-checked as octal (`0177777` passes) but recorded as written; values past 2^63 wrap and can pass | Ports are canonical decimal `1`-`65535` with no leading zero |

@@ -4,6 +4,8 @@ External drivers are trusted, self-contained executable files in
 `${XDG_CONFIG_HOME:-$HOME/.config}/fwdports/drivers.d/`. A driver name is a
 restricted identifier. The built-in names `ssh`, `autossh`, `et`, and `ettun` are
 reserved and cannot be shadowed.
+Script drivers should declare their interpreter in a shebang. The Rust binary
+does not provide Bash's implicit fallback for executable text files.
 
 Core validates and copies the exact executable into the stable generation
 before invoking it. The generation continues to use that immutable snapshot if

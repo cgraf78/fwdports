@@ -60,7 +60,7 @@ pub fn sh() -> &'static Path {
 /// (`/system/bin/linker64 PROGRAM ...`), so there `current_exe` names the
 /// read-only linker, not the test binary; argv[0] still names the program.
 /// Everywhere else `current_exe` is the reliable source.
-fn test_exe() -> PathBuf {
+pub(crate) fn test_exe() -> PathBuf {
     let exe = std::env::current_exe().expect("test executable path");
     let via_linker = exe
         .file_name()

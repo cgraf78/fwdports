@@ -63,6 +63,17 @@ interface.
   and the suite cases that pinned their internals are not ported. Exit
   statuses keep Bash's meaning: 74 for an untrustworthy lock file, 75 for a
   held lock.
+- **Process inspection:** the kernel's own records replace `ps`: one read of
+  `/proc/PID/stat` on Linux and Android, libproc's `proc_pidinfo` with
+  `getsid(2)` on macOS. Terminals are compared by device number rather than
+  by name, and the macOS session enumerator (a Python helper snapshotted into
+  every ettun generation with its interpreter's identity and digest) has no
+  counterpart: `getsid` is called directly, so the suite cases that pinned
+  the helper's integrity checks, probe, and device drift are not ported.
+  Start identities are `linux:TICKS` as before and `darwin:SECONDS.MICROS`
+  on macOS, replacing `bsd:` plus `ps`'s whole-second `lstart` text, so a
+  macOS generation started by Bash is unowned after the upgrade like any
+  other (see *No live handoff*).
 - **Termux:** kept while it stays cheap. CI builds the Android target and runs
   the Rust test executables inside the Termux emulator.
 
@@ -91,5 +102,10 @@ contract was stricter in Bash than written, which the table says.
 | Non-UTF-8 paths in diagnostics | Printed as raw bytes | Invalid UTF-8 is shown as U+FFFD; the check itself still uses the exact bytes |
 | Snapshot source | `cp` read whatever the path named; only a before/after comparison of owner, mode, device, inode, size, and whole-second mtime caught a swap | The source's final component is opened without following a link and must be the inode identified before the copy, and the comparison adds ctime and sub-second timestamps |
 | Symlinked generations directory | `mkdir -p` and `chmod` passed through it, so a start created its generation in the link's target, where every later check refused it | Refused when the generation is created, as `generations directory is not a regular directory` |
-| Controller fields in the control record | An empty controller start identity was written, producing a record the reader then rejected; any run of digits was accepted as a controller PID, and the start identity could be any bytes | An empty start identity is refused at write; a PID must fit in 32 bits and the start identity must be UTF-8, otherwise the read fails with `generation control has an invalid value` |
+| Controller fields in the control record | An empty controller start identity was written, producing a record the reader then rejected; any run of digits was accepted as a controller PID, and the start identity could be any bytes | A start identity must be non-empty UTF-8 without a carriage return (one cannot be written otherwise), and a PID must fit in 32 bits; a record breaking either fails the read with `generation control has an invalid value` |
 | Lock filesystems without `flock` | The symlink lock worked on any filesystem with symlinks | Where `flock` is unsupported (some network filesystems), every lifecycle command fails with `cannot lock lifecycle lock: ERROR` |
+| Health check tool | Checks ran `nc -z -w 5`; without `nc` a check reported `unavailable (nc not installed)` and counted as failing | Checks connect natively with the same five-second bound per address, so they never report unavailable |
+| Unreadable group members | macOS `ps` showed every session as `0` and listed every process, so a group member running as another user (a setuid program, say) passed the same-session check | A live member whose session, terminal, or start the kernel withholds (on macOS, one running with another effective user) makes the group unverifiable; it is still a member, never silently dropped |
+| Zombie group members | Every member was compared, so an unreaped zombie that had lost its terminal made the group unverifiable and refused the signal | Zombies are skipped when a group is verified: they cannot receive a signal |
+| Vanished pane terminal | Terminals were compared by name, so members could still be verified after the pane's terminal device was removed | Terminals are compared by device number, which the caller resolves from the recorded path; a terminal that no longer exists verifies nothing |
+| Zombie-only process group | One scan showing only zombies proved the group empty | Absence of live members needs two scans, as absence of any member did |

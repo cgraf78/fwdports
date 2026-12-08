@@ -16,7 +16,7 @@ pub mod control;
 pub mod generation;
 pub mod lock;
 pub mod pointer;
-mod records;
+pub(crate) mod records;
 pub mod root;
 
 use crate::fileio::{self, OpenError, PRIVATE_FILE_MODE, SealedTempFile, TempFile};
@@ -116,8 +116,6 @@ pub enum RuntimeError {
     ManifestChangedDuringControl,
     /// The existing control path is not a regular file.
     ControlUnsafeType,
-    /// A controller start identity is empty or contains a separator.
-    InvalidStartIdentity,
     /// The control record could not be written or published.
     CannotWriteControl(io::Error),
     /// The control record is missing or the wrong type.
@@ -217,7 +215,6 @@ impl fmt::Display for RuntimeError {
                 f.write_str("generation manifest changed during control update")
             }
             Self::ControlUnsafeType => f.write_str("generation control has an unsafe type"),
-            Self::InvalidStartIdentity => f.write_str("invalid controller start identity"),
             Self::CannotWriteControl(err) => write!(f, "cannot write generation control: {err}"),
             Self::ControlUnavailable => f.write_str("generation control is unavailable"),
             Self::ControlInvalidRecord => f.write_str("generation control has an invalid record"),

@@ -6,6 +6,7 @@ use super::generation::{self, MANIFEST_FILE};
 use super::records::{self, Malformed};
 use crate::digest::Sha256;
 use crate::fileio::OpenError;
+use crate::process::StartIdentity;
 use crate::trust::{self, FileIdentity, NodeRole, TrustContext};
 use std::path::Path;
 
@@ -106,7 +107,7 @@ pub struct Control {
     /// The controller's process start identity, once one runs; with the
     /// PID it identifies the controller without trusting a reusable PID
     /// alone.
-    pub controller_start: Option<String>,
+    pub controller_start: Option<StartIdentity>,
     /// The latest probe outcome.
     pub probe: Probe,
 }
@@ -126,7 +127,10 @@ impl Control {
                 self.phase.as_str().as_bytes(),
                 self.desired.as_str().as_bytes(),
                 pid.as_bytes(),
-                self.controller_start.as_deref().unwrap_or(NONE).as_bytes(),
+                self.controller_start
+                    .as_ref()
+                    .map_or(NONE, StartIdentity::as_str)
+                    .as_bytes(),
                 self.probe.as_str().as_bytes(),
             ],
         )
@@ -159,13 +163,6 @@ fn write_with(
     ctx: &TrustContext,
     after_stage: impl FnOnce(),
 ) -> Result<(), RuntimeError> {
-    if control
-        .controller_start
-        .as_deref()
-        .is_some_and(|start| !is_start_identity(start))
-    {
-        return Err(RuntimeError::InvalidStartIdentity);
-    }
     let (before, identity_before) = generation::manifest_record(generation, ctx)?;
     if before != expected {
         return Err(RuntimeError::ManifestChangedBeforeControl);
@@ -276,18 +273,12 @@ fn parse_pid(text: &[u8]) -> Option<Option<u32>> {
     std::str::from_utf8(text).ok()?.parse().ok().map(Some)
 }
 
-/// `none`, or a UTF-8 start identity.
-fn parse_start(text: &[u8]) -> Option<Option<String>> {
+/// `none`, or a start identity [`StartIdentity::parse`] accepts.
+fn parse_start(text: &[u8]) -> Option<Option<StartIdentity>> {
     if text == NONE.as_bytes() {
         return Some(None);
     }
-    String::from_utf8(text.to_vec()).ok().map(Some)
-}
-
-/// Whether a start identity can be stored as one record value: present,
-/// and free of the separators and NUL a line cannot carry.
-fn is_start_identity(text: &str) -> bool {
-    !text.is_empty() && !text.bytes().any(|b| matches!(b, b'\t' | b'\n' | b'\r' | 0))
+    StartIdentity::parse(std::str::from_utf8(text).ok()?).map(Some)
 }
 
 #[cfg(test)]

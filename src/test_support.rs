@@ -39,6 +39,16 @@ pub fn test_dir(name: &str) -> PathBuf {
     dir
 }
 
+/// The POSIX shell fixture scripts run under: Android keeps it in
+/// `/system/bin`, where Termux has no `/bin/sh`.
+pub fn sh() -> &'static Path {
+    Path::new(if cfg!(target_os = "android") {
+        "/system/bin/sh"
+    } else {
+        "/bin/sh"
+    })
+}
+
 /// The running test executable.
 ///
 /// Termux runs app binaries through Android's system linker

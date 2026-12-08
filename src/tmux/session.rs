@@ -1,0 +1,637 @@
+//! Creating, shaping, and aborting a generation's tmux session.
+//!
+//! A session is created with its generation nonce already in its
+//! environment, and each later step reads the nonce back before it acts.
+//! A step that fails after creating something removes exactly what it
+//! created, by ID on the private socket; names and process patterns are
+//! never cleanup authority.
+
+use super::{
+    CONTROL_WINDOW, GENERATION_VAR, PaneId, Server, SessionId, TRANSPORT_WINDOW, TmuxError,
+    WindowId, check_nonce, is_real_dir, nonce_line, tab_fields, with_command,
+};
+use crate::config::Identifier;
+use crate::pathtext;
+use std::ffi::OsStr;
+use std::path::Path;
+
+/// Create the detached session `name` on `server`, its first window the
+/// transport window running `command` in `start_dir`, with `nonce` in its
+/// environment. Returns the session and its first pane.
+///
+/// Fails without creating anything if the tmux executable, socket
+/// directory, nonce, or start directory is unsafe. A session that does not
+/// read back with the nonce and pane it was created with is killed.
+pub fn create<C: AsRef<OsStr>>(
+    server: &Server,
+    name: &Identifier,
+    nonce: &str,
+    start_dir: &Path,
+    command: &[C],
+) -> Result<(SessionId, PaneId), TmuxError> {
+    if !is_executable(server.tmux()) || command.is_empty() {
+        return Err(TmuxError::Unavailable);
+    }
+    let socket = pathtext::bytes(server.socket());
+    if !socket.starts_with(b"/") {
+        return Err(TmuxError::SocketNotAbsolute);
+    }
+    // A control character would corrupt the tab- and line-separated
+    // records the socket path is later written into.
+    if socket.iter().any(|b| matches!(b, b'\n' | b'\r' | b'\t'))
+        || !is_real_dir(&pathtext::path(pathtext::dirname(socket)))
+    {
+        return Err(TmuxError::UnsafeSocketParent);
+    }
+    check_nonce(nonce)?;
+    if !is_real_dir(start_dir) {
+        return Err(TmuxError::StartDirectoryUnavailable);
+    }
+
+    // `new-session -e` installs the nonce in the same server transaction
+    // that creates the session; a later set-environment would leave a
+    // window in which a same-name session existed without ownership
+    // evidence. The queue also pins the detached-server lifecycle options
+    // after the user's config loads but before this deliberately detached
+    // supervision session exists.
+    let env = format!("{GENERATION_VAR}={nonce}");
+    let argv = with_command(
+        &[
+            "start-server".as_ref(),
+            ";".as_ref(),
+            "set-option".as_ref(),
+            "-g".as_ref(),
+            "destroy-unattached".as_ref(),
+            "off".as_ref(),
+            ";".as_ref(),
+            "set-option".as_ref(),
+            "-s".as_ref(),
+            "exit-empty".as_ref(),
+            "on".as_ref(),
+            ";".as_ref(),
+            "set-option".as_ref(),
+            "-s".as_ref(),
+            "exit-unattached".as_ref(),
+            "off".as_ref(),
+            ";".as_ref(),
+            "new-session".as_ref(),
+            "-d".as_ref(),
+            "-P".as_ref(),
+            "-F".as_ref(),
+            "#{session_id}:#{pane_id}".as_ref(),
+            "-s".as_ref(),
+            name.as_str().as_ref(),
+            "-n".as_ref(),
+            TRANSPORT_WINDOW.as_ref(),
+            "-c".as_ref(),
+            start_dir.as_os_str(),
+            "-e".as_ref(),
+            env.as_ref(),
+        ],
+        command,
+    );
+    let reply = server.run(&argv)?;
+    let (session, pane) = reply
+        .split_once(':')
+        .and_then(|(s, p)| Some((SessionId::parse(s)?, PaneId::parse(p)?)))
+        .ok_or(TmuxError::InvalidSessionIdentity)?;
+
+    // Retaining a dead pane lets the controller report the real exit
+    // status. It is set at once, while the pane's process is still
+    // present; runners stay in the foreground and never self-daemonize.
+    // One client runs the queries and the option in order and stops at
+    // the first failure: each client costs an exec, which endpoint
+    // security can make slow.
+    let (session_text, pane_text) = (session.to_string(), pane.to_string());
+    let abort = || {
+        let _ = server.quiet(&["kill-session", "-t", &session_text]);
+    };
+    let Ok(reply) = server.run(&[
+        "show-environment",
+        "-t",
+        &session_text,
+        GENERATION_VAR,
+        ";",
+        "display-message",
+        "-p",
+        "-t",
+        &pane_text,
+        "#{session_id}",
+        ";",
+        "set-option",
+        "-p",
+        "-t",
+        &pane_text,
+        "remain-on-exit",
+        "on",
+    ]) else {
+        abort();
+        return Err(TmuxError::Failed);
+    };
+    let mut lines = reply.lines();
+    if lines.next() != Some(nonce_line(nonce).as_str()) || lines.next() != Some(&session_text) {
+        abort();
+        return Err(TmuxError::OwnershipUnverified);
+    }
+    Ok((session, pane))
+}
+
+/// Kill `session` if it still holds `nonce`; succeed if it is already
+/// gone.
+///
+/// This covers only the gap after `new-session` returned the session's ID
+/// but before durable pane evidence could be written. Past that point
+/// cleanup needs the stronger process evidence.
+pub fn abort_created(server: &Server, session: SessionId, nonce: &str) -> Result<(), TmuxError> {
+    check_nonce(nonce)?;
+    let target = session.to_string();
+    if server.quiet(&["has-session", "-t", &target]).is_err() {
+        return Ok(());
+    }
+    let recorded = server.quiet(&["show-environment", "-t", &target, GENERATION_VAR])?;
+    if recorded != nonce_line(nonce) {
+        return Err(TmuxError::RefusingToAbortOtherNonce);
+    }
+    server.run(&["kill-session", "-t", &target]).map(drop)
+}
+
+/// Split a new pane running `command` in `start_dir` into `session`'s
+/// current window, after checking the session still holds `nonce`.
+///
+/// A pane that does not read back in `session` fails the split; the
+/// caller then aborts the whole session.
+pub fn split<C: AsRef<OsStr>>(
+    server: &Server,
+    session: SessionId,
+    nonce: &str,
+    start_dir: &Path,
+    command: &[C],
+) -> Result<PaneId, TmuxError> {
+    check_nonce(nonce)?;
+    if command.is_empty() {
+        return Err(TmuxError::Unavailable);
+    }
+    if !server.nonce_is(session, nonce)? {
+        return Err(TmuxError::NonceChangedBeforePane);
+    }
+    let target = session.to_string();
+    let argv = with_command(
+        &[
+            "split-window".as_ref(),
+            "-d".as_ref(),
+            "-P".as_ref(),
+            "-F".as_ref(),
+            "#{pane_id}".as_ref(),
+            "-t".as_ref(),
+            target.as_ref(),
+            "-c".as_ref(),
+            start_dir.as_os_str(),
+        ],
+        command,
+    );
+    let pane = PaneId::parse(&server.run(&argv)?).ok_or(TmuxError::UnexpectedReply)?;
+    let pane_text = pane.to_string();
+    let reply = server.run(&[
+        "display-message",
+        "-p",
+        "-t",
+        &pane_text,
+        "#{session_id}",
+        ";",
+        "set-option",
+        "-p",
+        "-t",
+        &pane_text,
+        "remain-on-exit",
+        "on",
+    ])?;
+    if reply.lines().next() != Some(&target) {
+        return Err(TmuxError::UnexpectedReply);
+    }
+    Ok(pane)
+}
+
+/// Label `pane` as leg `leg` run by `driver`, name its window the
+/// transport window, and spread the window's panes evenly.
+pub fn configure_transport_pane(
+    server: &Server,
+    session: SessionId,
+    nonce: &str,
+    pane: PaneId,
+    leg: &Identifier,
+    driver: &Identifier,
+) -> Result<(), TmuxError> {
+    check_nonce(nonce)?;
+    let (session_text, pane_text) = (session.to_string(), pane.to_string());
+    // Authenticate the session and pane in one query before any change.
+    let reply = server.run(&[
+        "show-environment",
+        "-t",
+        &session_text,
+        GENERATION_VAR,
+        ";",
+        "display-message",
+        "-p",
+        "-t",
+        &pane_text,
+        "#{session_id}\t#{window_id}",
+    ])?;
+    let (recorded_nonce, placement) = reply.split_once('\n').ok_or(TmuxError::UnexpectedReply)?;
+    let [recorded_session, window] = tab_fields::<2>(placement.lines().next().unwrap_or(""));
+    if recorded_nonce != nonce_line(nonce) {
+        return Err(TmuxError::NonceMismatch);
+    }
+    let window = WindowId::parse(window)
+        .filter(|_| recorded_session == session_text)
+        .ok_or(TmuxError::UnexpectedReply)?;
+    let window_text = window.to_string();
+
+    // A pane-scoped label tells similar transport logs apart even after a
+    // child sets the terminal title. The user's border colors and other
+    // styles stay; only the label's visibility is ensured, so it shows on
+    // stock configurations too. tmux runs the sequence in order and stops
+    // at the first failing command.
+    let label = format!("{leg} [{driver}]");
+    server.run(&[
+        "set-option",
+        "-p",
+        "-t",
+        &pane_text,
+        "@fwdports_label",
+        &label,
+        ";",
+        "select-pane",
+        "-t",
+        &pane_text,
+        "-T",
+        &label,
+        ";",
+        "rename-window",
+        "-t",
+        &window_text,
+        TRANSPORT_WINDOW,
+        ";",
+        "set-option",
+        "-w",
+        "-t",
+        &window_text,
+        "automatic-rename",
+        "off",
+        ";",
+        "set-option",
+        "-w",
+        "-t",
+        &window_text,
+        "allow-rename",
+        "off",
+        ";",
+        "set-option",
+        "-w",
+        "-t",
+        &window_text,
+        "pane-border-format",
+        " #{@fwdports_label} ",
+        ";",
+        "set-option",
+        "-w",
+        "-t",
+        &window_text,
+        "pane-border-status",
+        "top",
+        ";",
+        "select-layout",
+        "-t",
+        &window_text,
+        "even-vertical",
+    ])?;
+    if layout_spread(server, &window_text)? > 1 {
+        // tmux 3.2a gives the title rows to the last pane in
+        // even-vertical; newer releases balance with titles present. Fall
+        // back only when the observed geometry proves the layout uneven.
+        server.run(&[
+            "set-option",
+            "-w",
+            "-t",
+            &window_text,
+            "pane-border-status",
+            "off",
+        ])?;
+        server.run(&["select-layout", "-t", &window_text, "even-vertical"])?;
+        server.run(&[
+            "set-option",
+            "-w",
+            "-t",
+            &window_text,
+            "pane-border-status",
+            "top",
+        ])?;
+    }
+    Ok(())
+}
+
+/// The difference between the tallest and shortest pane in `window`.
+fn layout_spread(server: &Server, window: &str) -> Result<u32, TmuxError> {
+    let reply = server.run(&["list-panes", "-t", window, "-F", "#{pane_height}"])?;
+    let mut heights = Vec::new();
+    for line in reply.split('\n') {
+        if line.is_empty() || !line.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(TmuxError::UnexpectedReply);
+        }
+        heights.push(
+            line.parse::<u32>()
+                .map_err(|_| TmuxError::UnexpectedReply)?,
+        );
+    }
+    match (heights.iter().min(), heights.iter().max()) {
+        (Some(min), Some(max)) => Ok(max - min),
+        _ => Err(TmuxError::UnexpectedReply),
+    }
+}
+
+/// Kill `window` once the session still holds `nonce` and both `window`
+/// and `pane` read back where they were created.
+pub fn abort_created_window(
+    server: &Server,
+    session: SessionId,
+    nonce: &str,
+    window: WindowId,
+    pane: PaneId,
+) -> Result<(), TmuxError> {
+    check_nonce(nonce)?;
+    if !server.nonce_is(session, nonce)? {
+        return Err(TmuxError::NonceMismatch);
+    }
+    let window_text = window.to_string();
+    let window_record = server.run(&[
+        "display-message",
+        "-p",
+        "-t",
+        &window_text,
+        "#{session_id}:#{window_id}",
+    ])?;
+    let pane_record = server.run(&[
+        "display-message",
+        "-p",
+        "-t",
+        &pane.to_string(),
+        "#{session_id}:#{window_id}:#{pane_id}",
+    ])?;
+    if window_record != format!("{session}:{window}")
+        || pane_record != format!("{session}:{window}:{pane}")
+    {
+        return Err(TmuxError::UnexpectedReply);
+    }
+    server.run(&["kill-window", "-t", &window_text]).map(drop)
+}
+
+/// Create the controller window running `command` in `start_dir` in
+/// `session`, after checking the session still holds `nonce`. Returns the
+/// controller pane.
+///
+/// A window that cannot be identified aborts the session; one that cannot
+/// be configured is removed, or failing that, the session is.
+pub fn create_control_window<C: AsRef<OsStr>>(
+    server: &Server,
+    session: SessionId,
+    nonce: &str,
+    start_dir: &Path,
+    command: &[C],
+) -> Result<PaneId, TmuxError> {
+    check_nonce(nonce)?;
+    if command.is_empty() || !is_real_dir(start_dir) {
+        return Err(TmuxError::Unavailable);
+    }
+    if !server.nonce_is(session, nonce)? {
+        return Err(TmuxError::NonceChangedBeforeController);
+    }
+    let target = format!("{session}:");
+    let argv = with_command(
+        &[
+            "new-window".as_ref(),
+            "-d".as_ref(),
+            "-P".as_ref(),
+            "-F".as_ref(),
+            "#{window_id}:#{pane_id}".as_ref(),
+            "-t".as_ref(),
+            target.as_ref(),
+            "-n".as_ref(),
+            CONTROL_WINDOW.as_ref(),
+            "-c".as_ref(),
+            start_dir.as_os_str(),
+        ],
+        command,
+    );
+    let reply = server.run(&argv)?;
+    let (window, pane) = match control_identity(&reply) {
+        Ok(ids) => ids,
+        Err(shape) => {
+            let aborted = abort_created(server, session, nonce).is_ok();
+            return Err(match (shape, aborted) {
+                (Shape::Invalid, true) => TmuxError::InvalidControllerIdentity,
+                (Shape::Invalid, false) => TmuxError::CannotAbortAfterInvalidControllerIdentity,
+                (Shape::Malformed, true) => TmuxError::MalformedControllerIdentity,
+                (Shape::Malformed, false) => TmuxError::CannotAbortAfterMalformedControllerIdentity,
+            });
+        }
+    };
+    if configure_control_window(server, session, window, pane).is_ok() {
+        return Ok(pane);
+    }
+    if abort_created_window(server, session, nonce, window, pane).is_ok()
+        || abort_created(server, session, nonce).is_ok()
+    {
+        return Err(TmuxError::ControllerSetupFailed);
+    }
+    Err(TmuxError::CannotAbortIncompleteController)
+}
+
+/// How a `new-window` reply failed to identify the window and pane.
+#[derive(Clone, Copy)]
+enum Shape {
+    /// Not `@DIGIT...:%DIGIT...` at all.
+    Invalid,
+    /// That shape, but not two plain numbers.
+    Malformed,
+}
+
+/// Parse `new-window`'s `@N:%N` reply. Bash told a reply missing the
+/// shape (its glob `@[0-9]*:%[0-9]*`) from one with the shape but stray
+/// characters, and printed different diagnostics for them.
+fn control_identity(reply: &str) -> Result<(WindowId, PaneId), Shape> {
+    let shaped = reply.strip_prefix('@').is_some_and(|rest| {
+        rest.starts_with(|c: char| c.is_ascii_digit())
+            && rest
+                .split_once(":%")
+                .is_some_and(|(_, pane)| pane.starts_with(|c: char| c.is_ascii_digit()))
+    });
+    if !shaped {
+        return Err(Shape::Invalid);
+    }
+    reply
+        .split_once(':')
+        .and_then(|(w, p)| Some((WindowId::parse(w)?, PaneId::parse(p)?)))
+        .ok_or(Shape::Malformed)
+}
+
+/// Check the controller pane's placement, then name the window and keep
+/// the pane on exit, stopping at the first failure.
+fn configure_control_window(
+    server: &Server,
+    session: SessionId,
+    window: WindowId,
+    pane: PaneId,
+) -> Result<(), TmuxError> {
+    let (window_text, pane_text) = (window.to_string(), pane.to_string());
+    let reply = server.run(&[
+        "display-message",
+        "-p",
+        "-t",
+        &pane_text,
+        "#{session_id}\t#{window_id}",
+    ])?;
+    let [recorded_session, recorded_window] = tab_fields::<2>(reply.lines().next().unwrap_or(""));
+    if recorded_session != session.to_string() || recorded_window != window_text {
+        return Err(TmuxError::UnexpectedReply);
+    }
+    server
+        .run(&[
+            "rename-window",
+            "-t",
+            &window_text,
+            CONTROL_WINDOW,
+            ";",
+            "select-pane",
+            "-t",
+            &pane_text,
+            "-T",
+            "controller",
+            ";",
+            "set-option",
+            "-w",
+            "-t",
+            &window_text,
+            "automatic-rename",
+            "off",
+            ";",
+            "set-option",
+            "-w",
+            "-t",
+            &window_text,
+            "allow-rename",
+            "off",
+            ";",
+            "set-option",
+            "-p",
+            "-t",
+            &pane_text,
+            "remain-on-exit",
+            "on",
+        ])
+        .map(drop)
+}
+
+/// Select `pane` and its window, once the session still holds `nonce` and
+/// the pane is in it, so an attaching user lands on it.
+pub fn focus_pane(
+    server: &Server,
+    session: SessionId,
+    nonce: &str,
+    pane: PaneId,
+) -> Result<(), TmuxError> {
+    check_nonce(nonce)?;
+    let pane_text = pane.to_string();
+    let reply = server.run(&[
+        "show-environment",
+        "-t",
+        &session.to_string(),
+        GENERATION_VAR,
+        ";",
+        "display-message",
+        "-p",
+        "-t",
+        &pane_text,
+        "#{session_id}\t#{window_id}",
+    ])?;
+    let (recorded_nonce, placement) = reply.split_once('\n').ok_or(TmuxError::UnexpectedReply)?;
+    if recorded_nonce != nonce_line(nonce) {
+        return Err(TmuxError::NonceMismatch);
+    }
+    let [recorded_session, window] = tab_fields::<2>(placement.lines().next().unwrap_or(""));
+    let window = WindowId::parse(window)
+        .filter(|_| recorded_session == session.to_string())
+        .ok_or(TmuxError::UnexpectedReply)?;
+    server
+        .run(&[
+            "select-window",
+            "-t",
+            &window.to_string(),
+            ";",
+            "select-pane",
+            "-t",
+            &pane_text,
+        ])
+        .map(drop)
+}
+
+/// Where a pane is, for the inspection report.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Location {
+    /// The pane's window.
+    pub window: WindowId,
+    /// The window's name, or `custom` when it is not an identifier.
+    pub window_name: String,
+    /// Whether tmux holds the pane after its process exited.
+    pub dead: bool,
+}
+
+/// Where `pane` is, if tmux still places it in `session`.
+pub fn pane_location(server: &Server, session: SessionId, pane: PaneId) -> Option<Location> {
+    let reply = server
+        .run(&[
+            "display-message",
+            "-p",
+            "-t",
+            &pane.to_string(),
+            "#{session_id}\t#{window_id}\t#{window_name}\t#{pane_id}\t#{pane_dead}",
+        ])
+        .ok()?;
+    let fields: Vec<&str> = reply.split('\t').collect();
+    let [recorded_session, window, name, recorded_pane, dead] = fields[..] else {
+        return None;
+    };
+    if recorded_session != session.to_string() || recorded_pane != pane.to_string() {
+        return None;
+    }
+    let dead = match dead {
+        "0" => false,
+        "1" => true,
+        _ => return None,
+    };
+    // A user may rename a window while attached. The immutable ID is the
+    // identity, and a custom name is not reflected into the report, where
+    // its control characters could reach the terminal.
+    let window_name = match Identifier::parse(name) {
+        Some(_) => name.to_owned(),
+        None => "custom".to_owned(),
+    };
+    Some(Location {
+        window: WindowId::parse(window)?,
+        window_name,
+        dead,
+    })
+}
+
+/// Whether a session named `name` exists on `server`.
+pub fn named_exists(server: &Server, name: &Identifier) -> bool {
+    server.quiet(&["has-session", "-t", name.as_str()]).is_ok()
+}
+
+/// Whether the caller may execute `path` (`-x`).
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `path` is a valid NUL-terminated string for the call.
+    unsafe { libc::access(path.as_ptr(), libc::X_OK) == 0 }
+}

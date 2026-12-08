@@ -330,6 +330,10 @@ pub enum NodeRole {
     PendingPointer,
     /// The pointer to the running generation.
     ActivePointer,
+    /// The directory a pane evidence record is written into.
+    PaneEvidenceParent,
+    /// A pane evidence record.
+    PaneEvidence,
 }
 
 impl fmt::Display for NodeRole {
@@ -345,6 +349,8 @@ impl fmt::Display for NodeRole {
             Self::Control => "control",
             Self::PendingPointer => "pending pointer",
             Self::ActivePointer => "active pointer",
+            Self::PaneEvidenceParent => "pane evidence parent",
+            Self::PaneEvidence => "pane evidence",
         })
     }
 }

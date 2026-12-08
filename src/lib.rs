@@ -14,6 +14,7 @@ mod pathtext;
 pub mod process;
 pub mod runtime;
 pub mod snapshot;
+pub mod tmux;
 pub mod trust;
 
 #[cfg(test)]

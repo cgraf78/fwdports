@@ -40,6 +40,10 @@ the slice that ports all of its cases.
 | 11 | Command composition and CLI | `core.sh`, `bin/fwdports` | `cli-test`, `cli-integration-test` |
 | 12 | Cutover: release binaries, installer, Bash removal | `install.sh`, `support/` | `install-test`, `portability-test` |
 
+Slice 5 lands as two pull requests: tmux session, window, and pane
+operations with the pane evidence record first, then pane termination and
+session removal.
+
 Generation-time helpers that Bash ships as separate scripts (the SSH, ET, and
 ettun gates, the ET SSH wrapper, the built-in runner, and the Darwin session
 enumerator) become internal modes of the one binary. They are not a public
@@ -109,3 +113,6 @@ contract was stricter in Bash than written, which the table says.
 | Zombie group members | Every member was compared, so an unreaped zombie that had lost its terminal made the group unverifiable and refused the signal | Zombies are skipped when a group is verified: they cannot receive a signal |
 | Vanished pane terminal | Terminals were compared by name, so members could still be verified after the pane's terminal device was removed | Terminals are compared by device number, which the caller resolves from the recorded path; a terminal that no longer exists verifies nothing |
 | Zombie-only process group | One scan showing only zombies proved the group empty | Absence of live members needs two scans, as absence of any member did |
+| Silent tmux and evidence failures | A tmux command's failure returned a status with no fwdports message (only tmux's own error, if any), and so did an evidence record with a malformed line, a pane leader whose start identity could not be read, an unreadable session nonce during verification, and evidence that could not be written | Each carries a diagnostic, such as `tmux command failed`, `pane evidence has an invalid record`, `cannot inspect tmux pane leader`, `cannot read the tmux session nonce`, and `cannot write pane evidence: ERROR`; the outcome is unchanged |
+| Evidence paths | The reader matched `legs/*/pane` as a glob, so evidence at `legs/a/b/pane` or under a leg name the writer refused was read | Evidence is read only where it is written: `controller.pane` or `legs/LEG/pane` with `LEG` an identifier |
+| Empty window names | `read` collapsed the empty field, so a pane in a window renamed to the empty string had no reported location | The window is reported with the name `custom`, as any other non-identifier name is |

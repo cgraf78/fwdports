@@ -664,16 +664,18 @@ fn pids_are_whole_decimal_numbers() {
 
 // ---- trusted inspectors
 
-#[cfg(target_os = "linux")]
 #[test]
 fn inspectors_run_under_their_own_name() {
     // A multi-call binary (busybox, toybox) picks its tool by this name.
-    let output = inspector(sh(), LSOF)
-        .args(["-c", "tr '\\0' ' ' </proc/$$/cmdline"])
+    // The shell stands in for an inspector under the name `sh`, which
+    // every multi-call shell still answers to, unlike its absolute path;
+    // `sh -c` with no further operand reports that name as `$0`.
+    assert!(sh().is_absolute());
+    let output = inspector(sh(), "sh")
+        .args(["-c", "echo \"$0\""])
         .output()
         .unwrap();
-    let cmdline = String::from_utf8(output.stdout).unwrap();
-    assert!(cmdline.starts_with("lsof -c "), "{cmdline:?}");
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), "sh\n");
 }
 
 #[test]

@@ -20,6 +20,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+pub mod report;
 mod startup;
 mod teardown;
 
@@ -179,6 +180,18 @@ pub enum Error {
     Readiness,
     /// The running control named a different controller lifetime.
     ControllerChanged,
+    /// Report output was not accepted by the caller's writer.
+    Output(io::Error),
+    /// The active binding changed during report composition.
+    ReportChanged(&'static str),
+    /// The pane evidence and tmux location disagree.
+    InspectionChanged,
+    /// A verified live pane has no reportable tmux location.
+    InspectionLocation,
+    /// No native active session was available for attach.
+    AttachUnavailable(Option<RuntimeError>),
+    /// tmux did not confirm that it focused this generation's pane.
+    AttachFocus(crate::tmux::TmuxError),
 }
 
 /// Why a controller could not take part in its boot handshake.
@@ -213,6 +226,7 @@ impl Error {
             Self::HealthTiming => 64,
             Self::ActivationTiming | Self::Boot(_) | Self::Readiness => 1,
             Self::ForceSession(_) | Self::ForceState(..) | Self::ForcePort(_) => 1,
+            Self::Output(_) | Self::AttachUnavailable(_) | Self::AttachFocus(_) => 1,
             _ => 74,
         }
     }
@@ -269,6 +283,15 @@ impl fmt::Display for Error {
             Self::ControllerChanged => {
                 f.write_str("running control no longer names this controller")
             }
+            Self::Output(err) => write!(f, "cannot write output: {err}"),
+            Self::ReportChanged(operation) => {
+                write!(f, "active generation changed during {operation}")
+            }
+            Self::InspectionChanged => f.write_str("tmux pane state changed during inspection"),
+            Self::InspectionLocation => f.write_str("live tmux pane location is unavailable"),
+            Self::AttachUnavailable(Some(err)) => err.fmt(f),
+            Self::AttachUnavailable(None) => f.write_str("no active session"),
+            Self::AttachFocus(err) => err.fmt(f),
         }
     }
 }
@@ -287,6 +310,9 @@ impl std::error::Error for Error {
             Self::ForcePort(err) => Some(err),
             Self::Boot(BootError::Publish(err)) => Some(err),
             Self::Boot(BootError::State(err)) => Some(err.as_ref()),
+            Self::Output(err) => Some(err),
+            Self::AttachFocus(err) => Some(err),
+            Self::AttachUnavailable(Some(err)) => Some(err),
             _ => None,
         }
     }
@@ -343,6 +369,12 @@ impl<'a, D: ExternalDrivers + ?Sized> Controller<'a, D> {
             if let Some(active) = optional_pointer(self.root, PointerKind::Active, self.trust)? {
                 return self.active_status(&active, &System);
             }
+        }
+        self.inactive_status()
+    }
+
+    fn inactive_status(&self) -> Result<Status, Error> {
+        if fs::symlink_metadata(self.root).is_ok_and(|meta| meta.is_dir()) {
             if let Some(pending) = optional_pointer(self.root, PointerKind::Pending, self.trust)? {
                 if !generation::is_native(&pending.generation) {
                     return Ok(Status::UnownedSession);
@@ -391,10 +423,7 @@ impl<'a, D: ExternalDrivers + ?Sized> Controller<'a, D> {
                         leg,
                         driver,
                     };
-                    let liveness = self
-                        .drivers
-                        .liveness(driver_leg, recorded.pane)
-                        .map_err(|err| Error::DriverLiveness((*leg).clone(), err))?;
+                    let liveness = self.external_liveness(driver_leg, recorded.pane)?;
                     all_live &= liveness != DriverLiveness::Down;
                 }
                 Liveness::Live => {}
@@ -418,6 +447,12 @@ impl<'a, D: ExternalDrivers + ?Sized> Controller<'a, D> {
             (true, Probe::Failing) => Status::Degraded,
             (true, Probe::Unknown | Probe::Undeclared) => Status::LiveUnverified,
         })
+    }
+
+    fn external_liveness(&self, leg: DriverLeg<'_>, pane: PaneId) -> Result<DriverLiveness, Error> {
+        self.drivers
+            .liveness(leg, pane)
+            .map_err(|err| Error::DriverLiveness(leg.leg.clone(), err))
     }
 }
 

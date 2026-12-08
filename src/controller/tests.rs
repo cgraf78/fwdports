@@ -15,7 +15,7 @@ fn pending(fixture: &Fixture) -> pointer::Published {
     pending_of(fixture, crate::runtime::test_fixture::PROFILE)
 }
 
-fn pending_of(fixture: &Fixture, profile: &str) -> pointer::Published {
+pub(super) fn pending_of(fixture: &Fixture, profile: &str) -> pointer::Published {
     let (generation, digest) = fixture.generation_of(profile);
     pointer::publish(
         &fixture.root,
@@ -51,7 +51,7 @@ fn control_for(
     .unwrap();
 }
 
-fn activate_for(published: &Published, fixture: &Fixture, probe: Probe) {
+pub(super) fn activate_for(published: &Published, fixture: &Fixture, probe: Probe) {
     control_for(published, fixture, Phase::Running, Desired::Running, probe);
     pointer::publish(
         &fixture.root,
@@ -63,7 +63,7 @@ fn activate_for(published: &Published, fixture: &Fixture, probe: Probe) {
     .unwrap();
 }
 
-fn create_pane(
+pub(super) fn create_pane(
     fixture: &Fixture,
     tmux: &TestServer,
     published: &Published,
@@ -131,7 +131,7 @@ fn a_symlink_is_not_native_generation_proof() {
     assert!(!is_native(&published.generation));
 }
 
-struct UnusedDrivers;
+pub(super) struct UnusedDrivers;
 
 impl ExternalDrivers for UnusedDrivers {
     fn liveness(&self, _: DriverLeg<'_>, _: PaneId) -> Result<DriverLiveness, DriverError> {
@@ -143,7 +143,7 @@ impl ExternalDrivers for UnusedDrivers {
     }
 }
 
-fn scene<'a>(
+pub(super) fn scene<'a>(
     fixture: &'a Fixture,
     server: &'a Server,
     name: &'a Identifier,
@@ -158,7 +158,7 @@ fn scene<'a>(
     }
 }
 
-fn pin_fixture(published: &Published) {
+pub(super) fn pin_fixture(published: &Published) {
     let image = published.generation.join(NATIVE_IMAGE);
     fs::write(&image, b"fixture").unwrap();
     fs::set_permissions(&image, fs::Permissions::from_mode(0o700)).unwrap();

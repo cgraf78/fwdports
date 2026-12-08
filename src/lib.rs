@@ -7,6 +7,7 @@
 
 pub mod config;
 pub mod digest;
+pub mod driver;
 pub mod executable;
 pub mod fileio;
 pub mod health;

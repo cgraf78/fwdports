@@ -1,0 +1,173 @@
+//! Built-in transport drivers: dependency resolution and launch
+//! preparation. Nothing here runs a shell command string: every option
+//! stays a separately validated argv element all the way to exec.
+
+pub mod autossh;
+pub mod ports;
+pub mod ssh;
+
+use crate::executable::{self, ExecutableError};
+use crate::trust::TrustContext;
+use std::ffi::OsStr;
+use std::fs;
+use std::io;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+/// The OpenSSH driver.
+pub const SSH: &str = "ssh";
+/// The autossh driver, which supervises OpenSSH.
+pub const AUTOSSH: &str = "autossh";
+/// The Eternal Terminal driver.
+pub const ET: &str = "et";
+/// The ettun driver.
+pub const ETTUN: &str = "ettun";
+
+/// Every built-in driver. One list keeps the reserved-name and lifecycle
+/// decisions together: a built-in left out of discovery, cleanup,
+/// liveness, or launch would be taken for an external executable and
+/// cross the wrong trust boundary.
+pub const BUILTIN: [&str; 4] = [SSH, AUTOSSH, ET, ETTUN];
+
+/// Whether `driver` names a built-in driver.
+pub fn is_builtin(driver: &str) -> bool {
+    BUILTIN.contains(&driver)
+}
+
+/// Why a dependency executable was not located, in the order the checks
+/// run. Each driver words these in its own diagnostics.
+#[derive(Debug)]
+enum LocateError {
+    /// The requested executable cannot be found, or its ancestors are not
+    /// trusted.
+    Unavailable(ExecutableError),
+    /// The path cannot be written in a line-oriented record.
+    Unrecordable(PathBuf),
+    /// The executable cannot be inspected.
+    Unidentified(PathBuf),
+    /// The executable is owned by someone other than root or the user.
+    UntrustedOwner(PathBuf),
+    /// The executable is writable by group or other.
+    Writable(PathBuf),
+}
+
+/// The canonical path of the dependency executable `requested` names, and
+/// its metadata, once its ancestors, owner, and mode are trusted.
+fn locate(requested: &OsStr, ctx: &TrustContext) -> Result<(PathBuf, fs::Metadata), LocateError> {
+    let path = executable::resolve(requested, ctx).map_err(LocateError::Unavailable)?;
+    if !record::recordable(&path) {
+        return Err(LocateError::Unrecordable(path));
+    }
+    let Ok(meta) = fs::symlink_metadata(&path) else {
+        return Err(LocateError::Unidentified(path));
+    };
+    match vet(&meta, ctx) {
+        Ok(()) => Ok((path, meta)),
+        Err(Vetting::UntrustedOwner) => Err(LocateError::UntrustedOwner(path)),
+        Err(Vetting::Writable) => Err(LocateError::Writable(path)),
+    }
+}
+
+/// Why [`vet`] refused an executable's metadata.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Vetting {
+    UntrustedOwner,
+    Writable,
+}
+
+/// Whether an executable is owned by root or the effective UID, then
+/// whether it is safe from group and other writes, in Bash's order.
+fn vet(meta: &fs::Metadata, ctx: &TrustContext) -> Result<(), Vetting> {
+    if meta.uid() != 0 && meta.uid() != ctx.euid {
+        return Err(Vetting::UntrustedOwner);
+    }
+    if meta.mode() & 0o022 != 0 {
+        return Err(Vetting::Writable);
+    }
+    Ok(())
+}
+
+/// The tab-separated records a resolved dependency is written as, and
+/// their reading: one owner for the keys and the line format that the
+/// resolvers write and the SSH gate reads back.
+mod record {
+    use std::path::Path;
+
+    /// The canonical executable path.
+    pub const PATH: &str = "path";
+    /// The executable's file identity.
+    pub const IDENTITY: &str = "identity";
+    /// The version the executable reported.
+    pub const VERSION: &str = "version";
+
+    /// Whether a path fits one record line.
+    pub fn recordable(path: &Path) -> bool {
+        !path.as_os_str().as_encoded_bytes().contains(&b'\n')
+    }
+
+    /// `KEY<TAB>VALUE<LF>` appended to `out`.
+    pub fn push(out: &mut Vec<u8>, key: &str, value: &[u8]) {
+        out.extend_from_slice(key.as_bytes());
+        out.push(b'\t');
+        out.extend_from_slice(value);
+        out.push(b'\n');
+    }
+
+    /// Each line's key and value as Bash's `IFS=$'\t' read -r kind value`
+    /// split them: surrounding tabs trimmed, the key ending at the first
+    /// tab run, and the value the rest. A line without a tab is a key with
+    /// an empty value.
+    pub fn fields(bytes: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+        bytes.split(|b| *b == b'\n').map(|line| {
+            let line = trim_tabs(line);
+            match line.iter().position(|b| *b == b'\t') {
+                Some(at) => (&line[..at], trim_tabs(&line[at..])),
+                None => (line, &line[line.len()..]),
+            }
+        })
+    }
+
+    fn trim_tabs(bytes: &[u8]) -> &[u8] {
+        let start = bytes
+            .iter()
+            .position(|b| *b != b'\t')
+            .unwrap_or(bytes.len());
+        let end = bytes
+            .iter()
+            .rposition(|b| *b != b'\t')
+            .map_or(start, |i| i + 1);
+        &bytes[start..end.max(start)]
+    }
+}
+
+/// What `PATH -V` printed, stdout then stderr, when it exits zero. Tools
+/// print their version on either stream (OpenSSH on stderr), and Bash
+/// read both together. Bash interleaved them as written; a caller that
+/// takes the first matching line sees stdout's lines first.
+fn version_text(path: &Path) -> io::Result<String> {
+    let output = run_captured(path, [OsStr::new("-V")])?;
+    if !output.status.success() {
+        return Err(io::Error::other("version query failed"));
+    }
+    let mut text = output.stdout;
+    text.extend_from_slice(&output.stderr);
+    Ok(String::from_utf8_lossy(&text).into_owned())
+}
+
+/// Run `path ARGS` in the C locale with no input, capturing its output.
+/// A probe must never block on, or read from, the user's terminal.
+fn run_captured<I, S>(path: &Path, args: I) -> io::Result<std::process::Output>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    Command::new(path)
+        .args(args)
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .output()
+}
+
+#[cfg(test)]
+mod tests;

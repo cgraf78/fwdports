@@ -1,16 +1,21 @@
 //! Helpers shared by unit tests.
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Once;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 /// Environment variable naming the one test a re-executed child must run.
 const ISOLATED_TEST_ENV: &str = "FWDPORTS_ISOLATED_TEST";
 
 static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
+
+/// How long [`write_script`] waits for a script to become runnable.
+const SCRIPT_READY: Duration = Duration::from_secs(10);
 
 /// A fresh, empty per-test directory beside the running test executable.
 ///
@@ -140,4 +145,32 @@ macro_rules! isolated_test {
     ($name:ident, $body:block) => {
         $crate::test_support::isolated(concat!(module_path!(), "::", stringify!($name)), || $body)
     };
+}
+
+/// Write an executable shell script with `body` after the shebang, and
+/// return once it can be run.
+///
+/// A test thread forking while the script is open for writing leaves the
+/// child holding the write descriptor until it execs, and running the
+/// script meanwhile fails with `ETXTBSY`. Such children exec at once, so a
+/// probe that retries briefly outlasts them.
+pub fn write_script(path: &Path, body: &str) {
+    fs::write(path, format!("#!{}\n{body}", sh().display())).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    let deadline = Instant::now() + SCRIPT_READY;
+    loop {
+        let probe = Command::new(path)
+            .arg("-V")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        match probe {
+            Err(err) if err.raw_os_error() == Some(libc::ETXTBSY) => {
+                assert!(Instant::now() < deadline, "{} stayed busy", path.display());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            _ => return,
+        }
+    }
 }

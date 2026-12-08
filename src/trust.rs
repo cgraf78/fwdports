@@ -286,6 +286,25 @@ impl FileIdentity {
     pub fn same_inode(&self, other: &Self) -> bool {
         self.dev == other.dev && self.ino == other.ino
     }
+
+    /// Every compared field as one line of text, for a record a later
+    /// process compares against a fresh `lstat`: equal text means equal
+    /// identities.
+    pub fn record(&self) -> String {
+        let Self {
+            uid,
+            mode,
+            dev,
+            ino,
+            size,
+            mtime,
+            ctime,
+        } = self;
+        format!(
+            "{dev}:{ino}:{mode:o}:{size}:{}.{}:{}.{}:{uid}",
+            mtime.0, mtime.1, ctime.0, ctime.1
+        )
+    }
 }
 
 impl From<&fs::Metadata> for FileIdentity {

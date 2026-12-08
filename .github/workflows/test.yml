@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   shell:
-    uses: cgraf78/actions/.github/workflows/shell-ci.yml@e9c539904ca43843e65f36b8b8d729db21007cd5
+    uses: cgraf78/actions/.github/workflows/shell-ci.yml@14bf72e1944695b51fb9cb0af158742c4a27022b
     with:
       # Process groups, tmux direct argv, and BSD command adapters materially
       # differ on macOS, Linux, and Termux, so every PR gets the full shared
@@ -52,7 +52,7 @@ jobs:
           persist-credentials: false
 
       - name: Install pinned tmux for the stock Bash runner
-        uses: cgraf78/actions/.github/actions/shell-ci-prereqs@e9c539904ca43843e65f36b8b8d729db21007cd5
+        uses: cgraf78/actions/.github/actions/shell-ci-prereqs@14bf72e1944695b51fb9cb0af158742c4a27022b
         with:
           matrix-name: macOS
           profiles: tmux-pinned
@@ -95,7 +95,7 @@ jobs:
           /bin/bash test/harness-test missing-summary
 
   rust:
-    uses: cgraf78/actions/.github/workflows/rust-ci.yml@e9c539904ca43843e65f36b8b8d729db21007cd5
+    uses: cgraf78/actions/.github/workflows/rust-ci.yml@14bf72e1944695b51fb9cb0af158742c4a27022b
     with:
       # The native port must hold the same platform promises as the shell
       # implementation it replaces, so it runs the full matrix on every PR.
@@ -136,7 +136,7 @@ jobs:
           persist-credentials: false
 
       - name: Download the publisher's pinned arm64 artifact
-        uses: cgraf78/actions/.github/actions/download-release-asset@e9c539904ca43843e65f36b8b8d729db21007cd5
+        uses: cgraf78/actions/.github/actions/download-release-asset@14bf72e1944695b51fb9cb0af158742c4a27022b
         with:
           repository: MisterTea/EternalTerminal
           tag: et-v7.0.0
@@ -204,4 +204,4 @@ jobs:
 
       # Workflow `uses:` refs must be literals. This gate proves those literals
       # still match the repository's one reviewed actions dependency lock.
-      - uses: cgraf78/actions/.github/actions/verify-consumer-sync@e9c539904ca43843e65f36b8b8d729db21007cd5
+      - uses: cgraf78/actions/.github/actions/verify-consumer-sync@14bf72e1944695b51fb9cb0af158742c4a27022b

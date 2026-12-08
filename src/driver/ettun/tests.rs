@@ -56,6 +56,132 @@ fn malformed_adapter_capabilities_do_not_become_a_legacy_empty_record() {
 }
 
 #[test]
+fn a_failed_adapter_query_still_rejects_oversized_output() {
+    use super::dependencies::{ResolveError, probe_adapter};
+    use crate::driver::tests::Bin;
+    let bin = Bin::new("ettun-failed-query-size");
+    let command = bin.script(
+        "adapter",
+        "case $1 in --fwdports-validate) exit 0 ;; esac\n\
+         printf '%4097s\\n' ''\nexit 64\n",
+    );
+    assert!(matches!(
+        probe_adapter(&command),
+        Err(ResolveError::Capabilities)
+    ));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_persistently_busy_adapter_keeps_the_actual_exec_error() {
+    use super::dependencies::probe_adapter;
+    use crate::driver::tests::Bin;
+    use std::error::Error;
+    use std::io;
+    let bin = Bin::new("ettun-persistently-busy-adapter");
+    let path = bin.script("adapter", "exit 0\n");
+    let writer = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    let error = probe_adapter(&path).unwrap_err();
+    drop(writer);
+    let errno = error
+        .source()
+        .and_then(|cause| cause.downcast_ref::<io::Error>())
+        .and_then(io::Error::raw_os_error);
+    assert_eq!(errno, Some(libc::ETXTBSY), "{error:?}");
+}
+
+#[test]
+fn an_adapter_that_disappears_after_validation_is_not_a_legacy_adapter() {
+    use super::dependencies::{ResolveError, probe_adapter};
+    use crate::driver::tests::Bin;
+    let bin = Bin::new("ettun-vanishing-adapter");
+    let path = bin.script(
+        "adapter",
+        "case $1 in --fwdports-validate) rm -- \"$0\" ;; *) exit 64 ;; esac\n",
+    );
+    let error = probe_adapter(&path).unwrap_err();
+    assert!(
+        matches!(error, ResolveError::CapabilitySpawn(err) if err.kind() == std::io::ErrorKind::NotFound)
+    );
+}
+
+fn prepare_stock_jump(jump: &str) -> Result<Vec<u8>, super::prepare::Error> {
+    use super::{dependencies, files, prepare};
+    use crate::digest::sha256;
+    use crate::driver::{Commands, et, listeners::Tools, tests::Bin};
+    let bin = Bin::new("ettun-prepare-stock-jump");
+    let engine = bin.script(
+        "engine",
+        "printf '%s\\n' 'Usage: ettun VIA LOCAL_PORT TARGET TARGET_PORT' \
+         'Provider contract: remote-port-slot-v1' 'ettun VIA [--jump-host JUMP_HOST]'\n",
+    );
+    let options = et::CAPABILITIES.join(" ");
+    let et = bin.script(
+        "et",
+        &format!(
+            "case $1 in --version) echo 'et version 7.0.0' ;; \
+         --help) echo '{options}' ;; *) exit 64 ;; esac\n"
+        ),
+    );
+    let ssh = bin.script(
+        "ssh",
+        &format!(
+            "case $1 in -V) echo 'OpenSSH_9.9p1 test' >&2 ;;\n\
+         -G) printf '%s\\n' 'user fixture' 'hostname relay.example' 'port 22'; \
+         if [ \"$#\" = 2 ] && [ \"$2\" = edge ]; then echo 'proxyjump {jump}'; fi ;;\n\
+         *) exit 64 ;; esac\n"
+        ),
+    );
+    let runtime = bin.root.join("leg");
+    fs::create_dir(&runtime).unwrap();
+    let profile = profile(REMOTE);
+    let leg = Identifier::parse("relay").unwrap();
+    let hash = sha256(profile.to_canonical().as_bytes());
+    let prepared = prepare::prepare(
+        prepare::Request {
+            records: &profile.records,
+            leg: &leg,
+            override_host: None,
+        },
+        &hash,
+        &runtime,
+        &dependencies::Commands {
+            engine: engine.into(),
+            et: et.into(),
+        },
+        &Commands {
+            ssh: Some(ssh.into()),
+            ..Commands::from_env()
+        },
+        &bin.ctx,
+        &Tools::default(),
+    );
+    if prepared.is_err() {
+        assert!(!runtime.join(files::ARGV).exists());
+    }
+    let prepared = prepared?;
+    assert!(prepared.stock_et());
+    Ok(fs::read(runtime.join(files::ARGV)).unwrap())
+}
+
+#[test]
+fn stock_et_jump_alias_is_published_as_an_explicit_provider_argument() {
+    assert_eq!(
+        prepare_stock_jump("jump.alias").unwrap(),
+        b"edge\n--jump-host\njump.alias\n--reverse\n2222\nreverse.example\n22\n"
+    );
+}
+
+#[test]
+fn stock_et_refuses_an_ssh_alias_the_provider_cannot_use_before_publishing_argv() {
+    let error = prepare_stock_jump(".relay").unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "ettun default ET jump host is unsupported"
+    );
+}
+
+#[test]
 fn prepare_publishes_a_custom_adapter_as_a_pinned_foreground_dependency() {
     use super::{dependencies, files, prepare};
     use crate::digest::sha256_file;

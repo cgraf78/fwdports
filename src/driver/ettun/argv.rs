@@ -203,3 +203,9 @@ pub(super) fn host_token(host: &str, extra: &[u8]) -> bool {
         .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
         && bytes.all(|b| b.is_ascii_alphanumeric() || extra.contains(&b))
 }
+
+/// Ettun's explicit jump argument needs a plain SSH alias beginning with
+/// an alphanumeric or underscore, even though SSH alone accepts more.
+pub(super) fn jump_host(host: &str) -> bool {
+    host_token(host, b"_.-")
+}

@@ -21,6 +21,7 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 /// The OpenSSH driver.
 pub const SSH: &str = "ssh";
@@ -312,6 +313,22 @@ where
     S: AsRef<OsStr>,
 {
     probe(path).args(args).output()
+}
+
+/// A concurrent fork can briefly inherit a snapshot's writable descriptor
+/// even though the descriptor is close-on-exec. Retry only ETXTBSY, which
+/// means no program was started. A persistent writer and every other launch
+/// failure are still errors.
+pub(crate) fn retry_exec_busy<T>(mut start: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let deadline = Instant::now() + Duration::from_millis(250);
+    loop {
+        match start() {
+            Err(err) if err.raw_os_error() == Some(libc::ETXTBSY) && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            result => return result,
+        }
+    }
 }
 
 #[cfg(test)]

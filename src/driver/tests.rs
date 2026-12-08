@@ -225,6 +225,39 @@ fn probes_run_in_the_c_locale_without_input() {
     assert_eq!(output.stdout, b"C\n");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn executable_launch_retries_after_the_writer_closes() {
+    let bin = Bin::new("driver-exec-busy");
+    let path = bin.script("tool", "echo ran\n");
+    let mut writer = Some(fs::OpenOptions::new().write(true).open(&path).unwrap());
+    let output = retry_exec_busy(|| {
+        let result = Command::new(&path).output();
+        if let Some(writer) = writer.take() {
+            assert_eq!(
+                result.as_ref().unwrap_err().raw_os_error(),
+                Some(libc::ETXTBSY)
+            );
+            drop(writer);
+        }
+        result
+    })
+    .unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"ran\n");
+}
+
+#[test]
+fn executable_launch_does_not_retry_unrelated_errors() {
+    let mut calls = 0;
+    let failure = retry_exec_busy(|| {
+        calls += 1;
+        Err::<(), _>(io::Error::from_raw_os_error(libc::ENOEXEC))
+    });
+    assert_eq!(failure.unwrap_err().raw_os_error(), Some(libc::ENOEXEC));
+    assert_eq!(calls, 1);
+}
+
 #[test]
 fn commands_come_from_the_environment() {
     crate::isolated_test!(commands_come_from_the_environment, {

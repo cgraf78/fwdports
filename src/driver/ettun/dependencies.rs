@@ -107,6 +107,10 @@ pub enum ResolveError {
     LocalDependency(&'static str),
     /// The adapter's noninteractive validation failed.
     Validate,
+    /// The adapter could not be started for validation.
+    ValidateSpawn(std::io::Error),
+    /// The adapter could not be started for capability discovery.
+    CapabilitySpawn(std::io::Error),
     /// The adapter's capability answer is malformed.
     Capabilities,
     /// A reverse route requires an explicit capability.
@@ -138,6 +142,18 @@ impl fmt::Display for ResolveError {
                 write!(f, "ettun local dependency is not available: {name}")
             }
             Self::Validate => f.write_str("ettun transport adapter dependency validation failed"),
+            Self::ValidateSpawn(err) => {
+                write!(
+                    f,
+                    "ettun transport adapter dependency validation failed: {err}"
+                )
+            }
+            Self::CapabilitySpawn(err) => {
+                write!(
+                    f,
+                    "cannot query ettun transport adapter capabilities: {err}"
+                )
+            }
             Self::Capabilities => {
                 f.write_str("ettun transport adapter capability output is invalid")
             }
@@ -149,7 +165,15 @@ impl fmt::Display for ResolveError {
     }
 }
 
-impl std::error::Error for ResolveError {}
+impl std::error::Error for ResolveError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Unavailable(_, _, err) => Some(err),
+            Self::Hash(_, err) | Self::ValidateSpawn(err) | Self::CapabilitySpawn(err) => Some(err),
+            _ => None,
+        }
+    }
+}
 
 /// Identity and bytes of a trusted dependency, recorded before generation launch.
 #[derive(Clone, Debug)]
@@ -192,8 +216,8 @@ pub struct Capabilities(Vec<String>);
 impl Capabilities {
     /// Parse an adapter answer or a generation record.
     pub fn parse(output: &[u8]) -> Result<Self, ResolveError> {
-        let text = std::str::from_utf8(output).map_err(|_| ResolveError::Capabilities)?;
-        let text = text.trim_end_matches('\n');
+        let text =
+            std::str::from_utf8(strip_newlines(output)).map_err(|_| ResolveError::Capabilities)?;
         if text.len() > LIMIT_BYTES {
             return Err(ResolveError::Capabilities);
         }
@@ -231,6 +255,16 @@ impl Capabilities {
     }
 }
 
+/// Match command substitution: discard only final newlines. Spaces and
+/// other trailing bytes still count against the capability answer limit.
+fn strip_newlines(output: &[u8]) -> &[u8] {
+    let end = output
+        .iter()
+        .rposition(|b| *b != b'\n')
+        .map_or(0, |index| index + 1);
+    &output[..end]
+}
+
 /// Remove ambient values that would change transport or process ownership.
 pub(super) fn scrub(command: &mut Command) -> &mut Command {
     for name in [
@@ -250,27 +284,28 @@ pub(super) fn scrub(command: &mut Command) -> &mut Command {
 /// capability query (as with older adapters) means local-only support.
 pub fn probe_adapter(path: &Path) -> Result<Capabilities, ResolveError> {
     let mut check = Command::new(path);
-    if !scrub(&mut check)
+    scrub(&mut check)
         .arg(VALIDATE)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-    {
+        .stdout(Stdio::null());
+    let status =
+        crate::driver::retry_exec_busy(|| check.status()).map_err(ResolveError::ValidateSpawn)?;
+    if !status.success() {
         return Err(ResolveError::Validate);
     }
     let mut query = Command::new(path);
-    let output = scrub(&mut query)
+    scrub(&mut query)
         .arg(CAPABILITIES)
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output();
-    match output {
-        Ok(out) if out.status.success() => Capabilities::parse(&out.stdout),
-        Ok(out) if out.stdout.trim_ascii_end().len() > LIMIT_BYTES => {
-            Err(ResolveError::Capabilities)
-        }
-        _ => Ok(Capabilities(Vec::new())),
+        .stderr(Stdio::null());
+    let output =
+        crate::driver::retry_exec_busy(|| query.output()).map_err(ResolveError::CapabilitySpawn)?;
+    if output.status.success() {
+        Capabilities::parse(&output.stdout)
+    } else if strip_newlines(&output.stdout).len() > LIMIT_BYTES {
+        Err(ResolveError::Capabilities)
+    } else {
+        Ok(Capabilities(Vec::new()))
     }
 }
 

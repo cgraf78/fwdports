@@ -59,6 +59,8 @@ pub enum Error {
     Route(argv::InvalidRoute),
     /// The stock ET path needs a target it can safely parse.
     StockTarget,
+    /// The SSH route selects an alias the ettun provider cannot use.
+    StockJump,
     /// The shim cannot be addressed as a single PATH entry.
     UnrecordablePath,
     /// Stock ET resolution failed.
@@ -93,6 +95,7 @@ impl fmt::Display for Error {
             Self::StockTarget => f.write_str(
                 "ettun default ET host is unsupported; select a validated transport adapter",
             ),
+            Self::StockJump => f.write_str("ettun default ET jump host is unsupported"),
             Self::UnrecordablePath => {
                 f.write_str("ET shim directory cannot be represented on PATH")
             }
@@ -184,9 +187,17 @@ pub fn prepare(
             et.publish(&runtime.join(files::ET_SOURCE))
                 .map_err(|e| Error::Publish(files::ET_SOURCE, e))?;
             publish(runtime, et::files::TARGET, line(route.via))?;
-            jump = bootstrap::prepare(runtime, route.via, ssh, ctx)
-                .map_err(Error::Bootstrap)?
-                .map(|route| route.jump_selector);
+            if let Some(plan) =
+                bootstrap::prepare(runtime, route.via, ssh, ctx).map_err(Error::Bootstrap)?
+            {
+                // SSH accepted the selector. Reject it here if the outer
+                // provider will refuse it; tmux must never start a leg with
+                // an unusable prepared argv.
+                if !argv::jump_host(&plan.jump_selector) {
+                    return Err(Error::StockJump);
+                }
+                jump = Some(plan.jump_selector);
+            }
             for dir in [bin, runtime.join(et::files::TMP_DIR)] {
                 private_dir(&dir).map_err(Error::Runtime)?;
             }
@@ -267,8 +278,8 @@ pub fn interactive(
         .arg(INTERACTIVE_FLAG)
         .arg(manifest)
         .arg(leg.as_str())
-        .arg(runtime)
-        .status()
+        .arg(runtime);
+    crate::driver::retry_exec_busy(|| command.status())
         .map(Some)
         .map_err(Error::Interactive)
 }

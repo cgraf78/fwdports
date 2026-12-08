@@ -1,7 +1,7 @@
 //! The outer provider and nested stock ET gate authenticate every launch.
 //! The runner execs the resulting command in the pane's existing session.
 
-use super::argv::{JUMP, LOCAL, REVERSE, host_token};
+use super::argv::{JUMP, LOCAL, REVERSE, host_token, jump_host};
 use super::dependencies::{
     self, CONNECT_V2, Capabilities, ET_ENV, SINGLE_INVOCATION, SINGLE_INVOCATION_ENV, SLOT_ENV,
     TRANSPORT_ENV,
@@ -317,10 +317,7 @@ fn stock_route(runtime: &Path) -> Option<(String, Option<route::Route>)> {
         return None;
     }
     let route = route::read(&runtime.join(et::files::ROUTE), &target).ok()?;
-    if route
-        .as_ref()
-        .is_some_and(|r| !host_token(&r.jump_selector, b"_.-"))
-    {
+    if route.as_ref().is_some_and(|r| !jump_host(&r.jump_selector)) {
         return None;
     }
     Some((target, route))

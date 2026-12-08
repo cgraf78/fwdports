@@ -1,6 +1,6 @@
 # Native releases
 
-The standalone installer and Shdeps both consume immutable native assets.
+The standalone installer and Shdeps both consume versioned native archives.
 They do not build from a checkout.
 
 ## Build an archive
@@ -28,8 +28,8 @@ and available versions. Unstamped source builds report the Cargo version.
 ## Publish and verify
 
 After the normal tests pass, start from a clean `main` at `origin/main`.
-The shared release tool checks this state and derives the immutable
-`YYYYMMDD-HHMMSS-<8hex>` tag from the commit.
+The shared release tool checks this state and derives a commit-specific
+`YYYYMMDD-HHMMSS-<8hex>` tag.
 
 ```sh
 scripts/release.sh --dry-run

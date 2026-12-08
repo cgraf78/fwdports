@@ -1721,6 +1721,8 @@ retire_ettun_fixture_leader() {
   # deliberately lives in a separate process group in the same session.
   # Start the assertion after tmux sees that exact pane as gone rather than
   # racing the two production Ctrl-C requests against Bash's exit timing.
+  # Like dead-pane cleanup, use the recorded leader PID as the POSIX SID.
+  # Darwin's recorded `ps sess` field is a sanitized pointer, usually zero.
   fwdports_tmux_verify_pane "$TMUX_BIN" "$PROC_SOCKET" "$PROC_GENERATION" \
     "$PROC_DIGEST" "$PROC_EVIDENCE" || return 1
   command kill -TERM -- "$PROC_LEADER" || return 1
@@ -1729,7 +1731,7 @@ retire_ettun_fixture_leader() {
     fwdports_tmux_verify_pane "$TMUX_BIN" "$PROC_SOCKET" "$PROC_GENERATION" \
       "$PROC_DIGEST" "$PROC_EVIDENCE" 2>/dev/null || verify_status=$?
     if [[ $verify_status -eq 1 && -s $PROC_LEADER_MARKER ]] &&
-      records=$(_fwdports_process_session_live_records "$PROC_SID" "$PROC_EVIDENCE") &&
+      records=$(_fwdports_process_session_live_records "$PROC_LEADER" "$PROC_EVIDENCE") &&
       [[ $'\n'$records == *$'\n'"$PROC_CHILD"$'\t'* ]]; then
       return 0
     fi

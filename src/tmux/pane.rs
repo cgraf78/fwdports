@@ -200,8 +200,9 @@ fn number(text: &str) -> Option<u32> {
 pub enum Liveness {
     /// The pane and its recorded leader lifetime are live.
     Live,
-    /// The server, session, or pane is gone, or tmux holds the pane dead:
-    /// ordinary liveness failure, not an ownership question.
+    /// The recorded leader lifetime has ended (only a zombie of it may
+    /// remain) and tmux no longer shows the pane live: ordinary liveness
+    /// failure, not an ownership question.
     Down,
 }
 
@@ -261,8 +262,9 @@ impl std::error::Error for VerifyError {
 enum Shape {
     /// Exactly the recorded pane, leader, and terminal, not dead.
     Live,
-    /// Gone, or reaped (every field empty).
-    Down,
+    /// No longer shown: the server, session, or pane is gone, or tmux
+    /// reaped it (every field empty).
+    Gone,
     /// The recorded pane with its terminal closed: held dead, or (since
     /// tmux 3.8) without a PID. tmux marks a pane dead when its terminal
     /// closes, which a leader that ignores the hangup survives, so only
@@ -270,13 +272,13 @@ enum Shape {
     Closed,
 }
 
-/// Map a failed query to [`Liveness::Down`] only when the tmux client ran
+/// Map a failed query to [`Shape::Gone`] only when the tmux client ran
 /// and exited unsuccessfully, as it does for a missing server, session,
 /// or pane; a client that could not start or was killed by a signal
 /// proves nothing either way.
-fn absent(err: TmuxError) -> Result<Liveness, VerifyError> {
+fn absent(err: TmuxError) -> Result<Shape, VerifyError> {
     match err {
-        TmuxError::Failed => Ok(Liveness::Down),
+        TmuxError::Failed => Ok(Shape::Gone),
         err => Err(VerifyError::Tmux(err)),
     }
 }
@@ -289,14 +291,25 @@ pub fn verify(
     ctx: &TrustContext,
 ) -> Result<Liveness, VerifyError> {
     let evidence = evidence::read(binding, ctx).map_err(VerifyError::Evidence)?;
+    // A pane tmux no longer shows live is down only once its leader is
+    // gone too: killing the pane, its session, or the server leaves a
+    // leader that ignores the hangup running, as does a closed terminal.
+    match observe(server, binding, &evidence)? {
+        Shape::Live => check_leader(table, &evidence).map(|()| Liveness::Live),
+        Shape::Gone | Shape::Closed => check_exited(table, &evidence).map(|()| Liveness::Down),
+    }
+}
+
+/// What tmux shows of the evidence's pane.
+fn observe(server: &Server, binding: &Binding, evidence: &Evidence) -> Result<Shape, VerifyError> {
     // The read bound the evidence to this nonce, so it exists.
     let nonce = generation::nonce(binding.generation)
         .ok_or(VerifyError::Evidence(EvidenceError::BindingInvalid))?;
     let session = evidence.session.to_string();
 
-    // A missing server, session, or pane is ordinary liveness failure;
-    // existing but mismatched evidence is ambiguity, reported so status
-    // never turns it into a right to signal. The session check and nonce
+    // A missing server, session, or pane is gone; existing but mismatched
+    // evidence is ambiguity, reported so status never turns it into a
+    // right to signal. The session check and nonce
     // query share one client normally; if it fails, they run apart to tell
     // a missing session (down) from an unreadable nonce (ambiguous).
     let recorded = match server.quiet(&[
@@ -332,11 +345,7 @@ pub fn verify(
         Ok(observed) => observed,
         Err(err) => return absent(err),
     };
-    match classify(&observed, &evidence)? {
-        Shape::Down => Ok(Liveness::Down),
-        Shape::Live => check_leader(table, &evidence).map(|()| Liveness::Live),
-        Shape::Closed => check_exited(table, &evidence).map(|()| Liveness::Down),
-    }
+    classify(&observed, evidence)
 }
 
 /// Classify one pane snapshot against the evidence.
@@ -348,25 +357,25 @@ pub fn verify(
 fn classify(snapshot: &str, evidence: &Evidence) -> Result<Shape, VerifyError> {
     let [session, pane, pid, tty, dead] = tab_fields::<5>(snapshot);
     if session.is_empty() && pane.is_empty() {
-        return Ok(Shape::Down);
+        return Ok(Shape::Gone);
     }
     let same_pane = session == evidence.session.to_string() && pane == evidence.pane.to_string();
     if same_pane && pid == evidence.leader.to_string() && tty == evidence.tty && dead == "0" {
         return Ok(Shape::Live);
     }
-    // The recorded pane, dead or without a PID, is down only once its
-    // leader is gone, which the caller checks. Any other mismatch is
-    // ambiguous and fails closed.
+    // The recorded pane, dead or without a PID, has a closed terminal.
+    // Any other mismatch is ambiguous and fails closed.
     if same_pane && (dead == "1" || number(pid).is_none()) {
         return Ok(Shape::Closed);
     }
     Err(VerifyError::IdentityChanged)
 }
 
-/// The pane's terminal has closed; it is down once its recorded leader
-/// lifetime has ended (or only a zombie of it remains, which tmux has yet
-/// to reap). Bash took a closed terminal alone as death, but a leader
-/// that redirects its output and ignores the hangup outlives it.
+/// tmux no longer shows the pane live; it is down once its recorded
+/// leader lifetime has ended (or only a zombie of it remains, not yet
+/// reaped). Bash took the pane's absence or closed terminal alone as
+/// death, but a leader that redirects its output and ignores the hangup
+/// outlives both.
 fn check_exited(table: &impl ProcessTable, evidence: &Evidence) -> Result<(), VerifyError> {
     let process = table
         .inspect(evidence.leader.get())
@@ -374,12 +383,20 @@ fn check_exited(table: &impl ProcessTable, evidence: &Evidence) -> Result<(), Ve
     match process {
         None => Ok(()),
         Some(p) if p.is_inert() => Ok(()),
-        // A live process whose start the kernel withholds (on macOS, one
-        // running as another effective user) may be the leader itself.
         Some(p) => match &p.start {
-            None => Err(VerifyError::LeaderUninspectable),
             Some(start) if *start == evidence.start => Err(VerifyError::LeaderOutlivedTerminal),
             Some(_) => Ok(()),
+            // The kernel withholds the start of a process running as
+            // another effective user (macOS). The leader heads its own
+            // session and group for life, so a process in another group or
+            // session is a reused PID; one that may be the leader is
+            // ambiguous.
+            None if p.pgid != evidence.pgid.get()
+                || p.sid.is_some_and(|sid| sid != evidence.sid) =>
+            {
+                Ok(())
+            }
+            None => Err(VerifyError::LeaderUninspectable),
         },
     }
 }

@@ -5,8 +5,11 @@ use crate::process::{Process, ScanError, StartIdentity, System};
 use crate::runtime::test_fixture::{Fixture, OTHER_PROFILE, nonce, private_dir};
 use crate::tmux::session;
 use crate::tmux::test_server::TestServer;
+use crate::tmux::test_server::write_script;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// A process table that reads the real system but passes each inspected
 /// process through a doctoring function first.
@@ -59,8 +62,24 @@ struct Scene {
     leader: u32,
 }
 
+/// A leader that ignores the hangup tmux sends when its pane closes,
+/// writing its PID to `$1` and running until the release file `$2`.
+const HARDY: &str = "trap '' HUP; echo $$ >\"$1\"; \
+                     while [ ! -e \"$2\" ]; do sleep 0.02; done";
+
 impl Scene {
     fn new(name: &str) -> Self {
+        Self::running(name, |test, marker| test.waiter(marker))
+    }
+
+    /// A scene whose leader survives its pane, session, and server.
+    fn hardy(name: &str) -> Self {
+        Self::running(name, |test, marker| test.script(HARDY, &[marker]))
+    }
+
+    /// A scene whose pane runs `command(test, marker)`, which writes the
+    /// leader's PID to `marker`.
+    fn running(name: &str, command: impl Fn(&TestServer, &Path) -> Vec<OsString>) -> Self {
         let test = TestServer::new(name);
         let fixture = Fixture::new(&format!("{name}-runtime"));
         let (generation, digest) = fixture.generation();
@@ -73,7 +92,7 @@ impl Scene {
             &Identifier::parse("fwdports").unwrap(),
             &nonce(&generation),
             &test.dir,
-            &test.waiter(&marker),
+            &command(&test, &marker),
         )
         .unwrap();
         let leader = test.wait_pid(&marker);
@@ -117,6 +136,26 @@ impl Scene {
         let scene = Self::new(name);
         scene.record_with(&System).unwrap();
         scene
+    }
+
+    /// The hardy scene with its pane recorded.
+    fn recorded_hardy(name: &str) -> Self {
+        let scene = Self::hardy(name);
+        scene.record_with(&System).unwrap();
+        scene
+    }
+
+    /// Verify until the pane reads down, for at most two seconds: the
+    /// leader takes a moment to die of the hangup and be reaped.
+    fn settled(&self) -> Result<Liveness, VerifyError> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let verdict = self.verify_with(&System);
+            if matches!(verdict, Ok(Liveness::Down)) || Instant::now() >= deadline {
+                return verdict;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     fn evidence(&self) -> Evidence {
@@ -280,14 +319,75 @@ fn verify_finds_a_killed_pane_down() {
     scene
         .test
         .ctl(&["kill-pane", "-t", &scene.pane.to_string()]);
-    assert_eq!(scene.verify_with(&System).unwrap(), Liveness::Down);
+    assert_eq!(scene.settled().unwrap(), Liveness::Down);
 }
 
 #[test]
 fn verify_finds_a_missing_server_down() {
     let scene = Scene::recorded("pane-verify-server");
     scene.test.ctl(&["kill-server"]);
-    assert_eq!(scene.verify_with(&System).unwrap(), Liveness::Down);
+    assert_eq!(scene.settled().unwrap(), Liveness::Down);
+}
+
+#[test]
+fn verify_refuses_a_killed_pane_whose_leader_runs() {
+    let scene = Scene::recorded_hardy("pane-verify-killed-hardy");
+    scene.test.ctl(&[
+        "split-window",
+        "-d",
+        "-t",
+        &scene.session.to_string(),
+        "sleep 60",
+    ]);
+    scene
+        .test
+        .ctl(&["kill-pane", "-t", &scene.pane.to_string()]);
+    let err = scene.verify_with(&System).unwrap_err();
+    assert!(
+        matches!(err, VerifyError::LeaderOutlivedTerminal),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn verify_refuses_a_killed_session_whose_leader_runs() {
+    let scene = Scene::recorded_hardy("pane-verify-session-hardy");
+    scene
+        .test
+        .ctl(&["new-session", "-d", "-s", "keep", "sleep 60"]);
+    scene
+        .test
+        .ctl(&["kill-session", "-t", &scene.session.to_string()]);
+    let err = scene.verify_with(&System).unwrap_err();
+    assert!(
+        matches!(err, VerifyError::LeaderOutlivedTerminal),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn verify_refuses_a_killed_server_whose_leader_runs() {
+    let scene = Scene::recorded_hardy("pane-verify-server-hardy");
+    scene.test.ctl(&["kill-server"]);
+    let err = scene.verify_with(&System).unwrap_err();
+    assert!(
+        matches!(err, VerifyError::LeaderOutlivedTerminal),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn verify_refuses_when_tmux_is_killed() {
+    // A client killed before it answers proves nothing about the server.
+    let scene = Scene::recorded("pane-verify-killed-client");
+    let path = scene.test.dir.join("killed-tmux");
+    write_script(&path, "kill -9 $$\n");
+    let server = Server::new(path, scene.test.server.socket());
+    let err = verify(&server, &System, &scene.binding(), &scene.fixture.ctx).unwrap_err();
+    assert!(
+        matches!(err, VerifyError::Tmux(TmuxError::Killed)),
+        "{err:?}"
+    );
 }
 
 #[test]
@@ -406,10 +506,10 @@ fn wire_shape_of_a_dead_pane_without_a_pid_is_closed() {
 }
 
 #[test]
-fn wire_shape_of_a_reaped_pane_is_down() {
+fn wire_shape_of_a_reaped_pane_is_gone() {
     // Once reaped, tmux 3.8 expands every pane format to empty.
     let shape = classify("\t\t\t\t", &wire_evidence());
-    assert_eq!(shape.unwrap(), Shape::Down);
+    assert_eq!(shape.unwrap(), Shape::Gone);
 }
 
 #[test]
@@ -575,13 +675,11 @@ fn verify_refuses_a_leader_that_outlived_its_terminal() {
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    assert!(
-        matches!(
-            verdict,
-            Err(VerifyError::LeaderOutlivedTerminal) | Ok(Liveness::Live)
-        ),
-        "{verdict:?}"
-    );
+    // Only macOS keeps the terminal open, so only there may the pane
+    // still read live.
+    let settled = matches!(verdict, Err(VerifyError::LeaderOutlivedTerminal))
+        || (cfg!(target_os = "macos") && matches!(verdict, Ok(Liveness::Live)));
+    assert!(settled, "{verdict:?}");
 }
 
 #[test]
@@ -627,6 +725,32 @@ fn closed_terminal_with_a_leader_start_withheld_is_ambiguous() {
     let withheld = Doctored(|p| Some(Process { start: None, ..p }));
     let err = check_exited(&withheld, &scene.evidence()).unwrap_err();
     assert!(matches!(err, VerifyError::LeaderUninspectable), "{err:?}");
+}
+
+#[test]
+fn closed_terminal_with_a_withheld_start_in_another_group_is_down() {
+    let scene = Scene::recorded("pane-closed-withheld-group");
+    let reused = Doctored(|p: Process| {
+        Some(Process {
+            start: None,
+            pgid: p.pgid + 1,
+            ..p
+        })
+    });
+    check_exited(&reused, &scene.evidence()).unwrap();
+}
+
+#[test]
+fn closed_terminal_with_a_withheld_start_in_another_session_is_down() {
+    let scene = Scene::recorded("pane-closed-withheld-session");
+    let reused = Doctored(|p: Process| {
+        Some(Process {
+            start: None,
+            sid: Some(p.pid + 1),
+            ..p
+        })
+    });
+    check_exited(&reused, &scene.evidence()).unwrap();
 }
 
 #[test]

@@ -113,9 +113,12 @@ pub fn create<C: AsRef<OsStr>>(
     // One client runs the queries and the option in order and stops at
     // the first failure: each client costs an exec, which endpoint
     // security can make slow.
+    // Rollback kills the session only while it holds this nonce: the
+    // session may already be gone, and its ID reused by another
+    // generation's session on a new server.
     let (session_text, pane_text) = (session.to_string(), pane.to_string());
-    let abort = || {
-        let _ = server.quiet(&["kill-session", "-t", &session_text]);
+    let rollback = || {
+        let _ = abort(server, session, nonce, Stderr::Quiet);
     };
     let Ok(reply) = server.run(&[
         "show-environment",
@@ -136,12 +139,12 @@ pub fn create<C: AsRef<OsStr>>(
         "remain-on-exit",
         "on",
     ]) else {
-        abort();
+        rollback();
         return Err(TmuxError::Failed);
     };
     let mut lines = reply.lines();
     if lines.next() != Some(nonce_line(nonce).as_str()) || lines.next() != Some(&session_text) {
-        abort();
+        rollback();
         return Err(TmuxError::OwnershipUnverified);
     }
     Ok((session, pane))

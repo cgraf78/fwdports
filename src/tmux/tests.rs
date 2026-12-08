@@ -347,7 +347,9 @@ fn create_refuses_a_garbled_session_identity() {
 }
 
 #[test]
-fn create_kills_a_session_whose_nonce_does_not_read_back() {
+fn create_leaves_a_session_reading_back_another_nonce() {
+    // Rollback kills only a session holding this nonce: one reading back
+    // another may be another generation's, on a server since restarted.
     let test = TestServer::new("tmux-unverified");
     let server = wrapped(
         &test,
@@ -364,7 +366,7 @@ fn create_kills_a_session_whose_nonce_does_not_read_back() {
     )
     .unwrap_err();
     assert!(matches!(err, TmuxError::OwnershipUnverified), "{err:?}");
-    assert!(!test.succeeds(&["has-session", "-t", "fwdports"]));
+    assert!(test.succeeds(&["has-session", "-t", "fwdports"]));
 }
 
 #[test]

@@ -292,12 +292,12 @@ fn exists(path: &Path) -> bool {
 }
 
 /// Whether `path` is a regular file and not a symlink (`-f && ! -L`).
-fn is_regular_file(path: &Path) -> bool {
+pub(crate) fn is_regular_file(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
 }
 
 /// Read a whole regular file without following a final symlink.
-fn read_regular(path: &Path) -> Result<Vec<u8>, OpenError> {
+pub(crate) fn read_regular(path: &Path) -> Result<Vec<u8>, OpenError> {
     let mut bytes = Vec::new();
     fileio::open_regular(path)?
         .read_to_end(&mut bytes)
@@ -308,18 +308,18 @@ fn read_regular(path: &Path) -> Result<Vec<u8>, OpenError> {
 /// The temporary-name prefix for publishing `name` in `dir`: `.NAME.`, to
 /// which the staging file appends eight random characters (Bash's
 /// `.NAME.XXXXXXXX`).
-fn staging_prefix(dir: &Path, name: &str) -> PathBuf {
+pub(crate) fn staging_prefix(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!(".{name}."))
 }
 
 /// Write `contents` to a fresh private temporary named from `prefix` and
 /// seal it, ready to be renamed into place once the caller's last checks
 /// pass. Dropping the result removes it.
-fn stage(prefix: &Path, contents: &[u8]) -> io::Result<SealedTempFile> {
+pub(crate) fn stage(prefix: &Path, contents: &[u8]) -> io::Result<SealedTempFile> {
     let mut tmp = TempFile::create(prefix)?;
     tmp.file().write_all(contents)?;
     Ok(tmp.seal(PRIVATE_FILE_MODE)?)
 }
 
 #[cfg(test)]
-mod test_fixture;
+pub(crate) mod test_fixture;

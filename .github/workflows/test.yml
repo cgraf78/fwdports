@@ -105,6 +105,10 @@ jobs:
       # rust-version is a compatibility promise; check it in the required
       # gate instead of leaving it aspirational.
       msrv-toolchain: "1.85"
+      # The tmux tests drive a real private server, the same pinned build
+      # the shell suites use; the tests read CI_TMUX_PINNED_BIN and fail
+      # rather than skip when tmux is missing.
+      profiles: tmux-pinned
       # Release packaging arrives with the cutover slice. Until then the
       # Android smoke proves the release profile compiles for the device ABI;
       # linking is first exercised once the crate gains its binary target.
@@ -116,6 +120,7 @@ jobs:
       # Bionic and the Termux filesystem rather than only compiling for them.
       termux-host-command: scripts/termux-build-tests.sh
       termux-command: scripts/termux-ci.sh
+      termux-profiles: runtime,tmux
 
   stock-et-contract:
     name: Stock ET 7.0.0 contract

@@ -40,6 +40,10 @@ the slice that ports all of its cases.
 | 11 | Command composition and CLI | `core.sh`, `bin/fwdports` | `cli-test`, `cli-integration-test` |
 | 12 | Cutover: release binaries, installer, Bash removal | `install.sh`, `support/` | `install-test`, `portability-test` |
 
+Slice 5 lands as two pull requests: tmux session, window, and pane
+operations with the pane evidence record first, then pane termination and
+session removal.
+
 Generation-time helpers that Bash ships as separate scripts (the SSH, ET, and
 ettun gates, the ET SSH wrapper, the built-in runner, and the Darwin session
 enumerator) become internal modes of the one binary. They are not a public
@@ -73,7 +77,9 @@ interface.
   Start identities are `linux:TICKS` as before and `darwin:SECONDS.MICROS`
   on macOS, replacing `bsd:` plus `ps`'s whole-second `lstart` text, so a
   macOS generation started by Bash is unowned after the upgrade like any
-  other (see *No live handoff*).
+  other (see *No live handoff*). Pane evidence records the kernel's
+  one-letter process state where Bash recorded `ps`'s whole `STAT` column;
+  nothing compares that informational field, and either form reads back.
 - **Termux:** kept while it stays cheap. CI builds the Android target and runs
   the Rust test executables inside the Termux emulator.
 
@@ -109,3 +115,11 @@ contract was stricter in Bash than written, which the table says.
 | Zombie group members | Every member was compared, so an unreaped zombie that had lost its terminal made the group unverifiable and refused the signal | Zombies are skipped when a group is verified: they cannot receive a signal |
 | Vanished pane terminal | Terminals were compared by name, so members could still be verified after the pane's terminal device was removed | Terminals are compared by device number, which the caller resolves from the recorded path; a terminal that no longer exists verifies nothing |
 | Zombie-only process group | One scan showing only zombies proved the group empty | Absence of live members needs two scans, as absence of any member did |
+| Silent tmux and evidence failures | A tmux command's failure returned a status with no fwdports message (only tmux's own error, if any), and so did a session holding another nonce when a pane was configured, focused, or its window aborted, a pane or window tmux placed elsewhere, an empty pane command for a split or the controller window, an unusable controller start directory, a controller identity whose session was then aborted, an evidence record with a malformed line, a pane leader whose start identity could not be read, an unreadable session nonce during verification, and evidence that could not be written | Each carries a diagnostic, such as `tmux command failed`, `tmux session nonce does not match generation`, `tmux returned an unexpected reply`, `tmux returned invalid controller identity`, `pane evidence has an invalid record`, `cannot inspect tmux pane leader`, `cannot read the tmux session nonce`, and `cannot write pane evidence: ERROR`; the outcome is unchanged |
+| Evidence paths | The reader matched `legs/*/pane` as a glob, so evidence at `legs/a/b/pane` or under a leg name the writer refused was read | Evidence is read only where it is written: `controller.pane` or `legs/LEG/pane` with `LEG` an identifier |
+| Panes no longer shown live | tmux marks a pane dead (before 3.8) or clears its PID (since 3.8) when its terminal closes, and Bash took either, or a killed pane, session, or server, as a dead pane, even while the recorded leader, having redirected its output and ignored the hangup, kept running | Such a pane is down only once the recorded leader lifetime has ended or only its zombie remains; a leader still running is reported as `recorded leader outlived its pane terminal`, and a process at its PID whose start the kernel withholds, unless it is in another group or session, as `cannot inspect tmux pane leader`; neither proves liveness or death |
+| tmux that cannot run | A tmux client that could not be started (status 126 or 127) or was killed by a signal answered the session and pane queries like a missing session | A client that exits unsuccessfully (a missing server, session, or pane, but also an unreachable or incompatible server) means the pane is gone; one that cannot be started (`cannot run tmux: ERROR`) or is killed (`tmux was killed by a signal`) is ambiguous |
+| Session creation rollback | A session that failed its read-back was killed by ID, whatever nonce it then held | It is killed only while it holds the new generation's nonce; one reading back another may be another generation's session on a restarted server |
+| Numbers in pane evidence | Leading zeros were accepted, then compared as text with tmux's and the kernel's canonical numbers, so a live pane's never matched; with the pane gone, such evidence (or a leader PID of 0) read as down before any comparison | Numbers must be canonical, and a nonzero PID and group; anything else makes the evidence binding invalid, which is ambiguous even when the pane is gone |
+| Leader session in pane evidence | The stop path compared group members with the recorded session ID, whatever it was | Evidence whose leader is not its own session (as tmux's `setsid` makes it) proves no ownership |
+| Empty window names | `read` collapsed the empty field, so a pane in a window renamed to the empty string had no reported location | The window is reported with the name `custom`, as any other non-identifier name is |

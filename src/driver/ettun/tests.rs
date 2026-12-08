@@ -1,5 +1,6 @@
 use super::argv;
 use crate::config::{Identifier, ResolvedProfile, resolve};
+use crate::runtime::test_fixture::private_dir;
 use crate::test_support::test_dir;
 use std::fs;
 
@@ -132,8 +133,7 @@ fn prepare_stock_jump(jump: &str) -> Result<Vec<u8>, super::prepare::Error> {
          *) exit 64 ;; esac\n"
         ),
     );
-    let runtime = bin.root.join("leg");
-    fs::create_dir(&runtime).unwrap();
+    let runtime = private_dir(&bin.root.join("leg"));
     let profile = profile(REMOTE);
     let leg = Identifier::parse("relay").unwrap();
     let hash = sha256(profile.to_canonical().as_bytes());
@@ -156,8 +156,8 @@ fn prepare_stock_jump(jump: &str) -> Result<Vec<u8>, super::prepare::Error> {
         &bin.ctx,
         &Tools::default(),
     );
-    if prepared.is_err() {
-        assert!(!runtime.join(files::ARGV).exists());
+    if let Err(err) = &prepared {
+        assert!(!runtime.join(files::ARGV).exists(), "{err}");
     }
     let prepared = prepared?;
     assert!(prepared.stock_et());
@@ -200,8 +200,7 @@ fn prepare_publishes_a_custom_adapter_as_a_pinned_foreground_dependency() {
          --ettun-capabilities) printf '%s\\n' connect-v2 fwdports-prepare-v1 ;; \
          --fwdports-prepare-v1) exit 72 ;; *) exit 64 ;; esac\n",
     );
-    let runtime = bin.root.join("leg");
-    fs::create_dir(&runtime).unwrap();
+    let runtime = private_dir(&bin.root.join("leg"));
     let profile = profile(&format!(
         "{REMOTE}set relay transport {}\n",
         adapter.display()

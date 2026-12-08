@@ -109,6 +109,18 @@ jobs:
       # the shell suites use; the tests read CI_TMUX_PINNED_BIN and fail
       # rather than skip when tmux is missing.
       profiles: tmux-pinned
+      test-command: |
+        # Container jobs run as root but mount a checkout owned by the host
+        # runner. The CLI correctly refuses scripts under those ancestors.
+        # Put the fixtures on the container's own filesystem, outside both
+        # that mount and the /tmp mount that can be noexec.
+        if [[ $(id -u) == 0 ]]; then
+          scratch=$(mktemp -d /var/tmp/fwdports-tests.XXXXXXXX)
+          trap 'rm -rf -- "$scratch"' EXIT
+          FWDPORTS_TEST_TMPDIR=$(cd -P -- "$scratch" && pwd -P)
+          export FWDPORTS_TEST_TMPDIR
+        fi
+        cargo test --locked
       # Release packaging arrives with the cutover slice. Until then the
       # Android smoke proves the release profile compiles for the device ABI;
       # linking is first exercised once the crate gains its binary target.

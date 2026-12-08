@@ -83,6 +83,13 @@ ettun gates, the ET SSH wrapper, the built-in runner, and the Darwin session
 enumerator) become internal modes of the one binary. They are not a public
 interface.
 
+Slice 9 preserves executable driver API v1 and the `drivers/NAME` and
+`drivers/NAME.digest` generation records. The API module checks and snapshots
+each executable once and builds the fixed argv for each leg. The controller
+and command composition slices own the order of calls and pane authentication.
+The executable driver's foreground entry replaces the pane process, so the
+evidence still names the driver's PID rather than an intermediary process.
+
 ## Decisions
 
 - **Distribution:** tagged release binaries built by the shared
@@ -142,6 +149,11 @@ contract was stricter in Bash than written, which the table says.
 | Non-UTF-8 paths in diagnostics | Printed as raw bytes | Invalid UTF-8 is shown as U+FFFD; the check itself still uses the exact bytes |
 | Snapshot source | `cp` read whatever the path named; only a before/after comparison of owner, mode, device, inode, size, and whole-second mtime caught a swap | The source's final component is opened without following a link and must be the inode identified before the copy, and the comparison adds ctime and sub-second timestamps |
 | Symlinked generations directory | `mkdir -p` and `chmod` passed through it, so a start created its generation in the link's target, where every later check refused it | Refused when the generation is created, as `generations directory is not a regular directory` |
+| External driver snapshot directory | `mkdir -p` and `chmod` followed a link at `generation/drivers`, even before snapshot publication refused it | The generation and the snapshot directory must be real and trusted before fwdports modifies the directory or writes a copy |
+| External driver API query | Command substitution discarded NUL bytes, and the digest was made after the query, so a query could rewrite the executable it was meant to describe | A NUL is not a version digit, and a changed snapshot is discarded instead of recording the new bytes |
+| External driver scripts without a shebang | Bash could interpret an executable text file even when the OS returned `ENOEXEC` | The Rust binary does not provide an implicit Bash interpreter; scripts should declare theirs in a shebang |
+| External driver operation paths | The shell's internal launcher accepted relative paths, and an executable name without a slash could be checked in the working directory but executed from `PATH` | The launcher requires absolute snapshot, manifest, and runtime paths; the lifecycle already supplies those |
+| External driver digest record | The desired-state comparison read a link at `drivers/NAME.digest` and let command substitution discard NUL bytes | Only a real regular record with the exact lowercase SHA-256 digits, allowing trailing linefeeds, can match the configured source |
 | Controller fields in the control record | An empty controller start identity was written, producing a record the reader then rejected; any run of digits was accepted as a controller PID, and the start identity could be any bytes | A start identity must be non-empty UTF-8 without a carriage return (one cannot be written otherwise), and a PID must fit in 32 bits; a record breaking either fails the read with `generation control has an invalid value` |
 | Lock filesystems without `flock` | The symlink lock worked on any filesystem with symlinks | Where `flock` is unsupported (some network filesystems), every lifecycle command fails with `cannot lock lifecycle lock: ERROR` |
 | Health check tool | Checks ran `nc -z -w 5`; without `nc` a check reported `unavailable (nc not installed)` and counted as failing | Checks connect natively with the same five-second bound per address, so they never report unavailable |

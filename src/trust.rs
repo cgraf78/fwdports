@@ -335,6 +335,8 @@ pub enum NodeRole {
     Parent,
     /// The directory a snapshot is written into.
     SnapshotParent,
+    /// The root of the user's external-driver configuration tree.
+    DriverConfigRoot,
     /// The per-user runtime state directory.
     RuntimeRoot,
     /// The directory holding every generation.
@@ -361,6 +363,7 @@ impl fmt::Display for NodeRole {
             Self::Path => "path",
             Self::Parent => "parent",
             Self::SnapshotParent => "snapshot parent",
+            Self::DriverConfigRoot => "driver configuration root",
             Self::RuntimeRoot => "runtime root",
             Self::Generations => "generations",
             Self::Generation => "generation",

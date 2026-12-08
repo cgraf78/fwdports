@@ -1,9 +1,10 @@
-//! Built-in transport drivers: dependency resolution and launch
-//! preparation. Nothing here runs a shell command string: every option
-//! stays a separately validated argv element all the way to exec.
+//! Transport drivers: built-in dependency resolution and preparation, and
+//! the external executable protocol. Nothing here runs a shell command
+//! string: every option stays a separate argv element all the way to exec.
 
 pub mod autossh;
 pub mod et;
+pub mod external;
 pub mod launch;
 pub mod listeners;
 pub mod ports;
@@ -27,6 +28,9 @@ pub const AUTOSSH: &str = "autossh";
 pub const ET: &str = "et";
 /// The ettun driver.
 pub const ETTUN: &str = "ettun";
+
+/// The version of the executable driver protocol reported by the command.
+pub const EXTERNAL_API_VERSION: &str = "1";
 
 /// Every built-in driver. One list keeps the reserved-name and lifecycle
 /// decisions together: a built-in left out of discovery, cleanup,

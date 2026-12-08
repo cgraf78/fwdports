@@ -37,7 +37,7 @@ scripts/release.sh --dry-run
 scripts/release.sh --push
 ```
 
-Wait for the `Release` workflow to publish the draft. Expect one
+Wait for the `Release` workflow to publish the verified assets. Expect one
 `fwdports-TAG-PLATFORM.tar.gz` and matching `.sha256` for each platform:
 
 - `linux-x86_64-musl` and `linux-aarch64-musl`

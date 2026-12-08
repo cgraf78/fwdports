@@ -121,11 +121,16 @@ jobs:
           export FWDPORTS_TEST_TMPDIR
         fi
         cargo test --locked
-      # Release packaging arrives with the cutover slice. Until then the
-      # Android smoke proves the release profile compiles for the device ABI;
-      # linking is first exercised once the crate gains its binary target.
+      # Exercise the exact archive producers that run on a tagged release.
+      # Desktop smoke runs the packaged executable, while the Android host
+      # smoke verifies its ABI before the separate app-side test suite.
+      package-smoke-musl-target: x86_64-unknown-linux-musl
+      package-smoke-command: |
+        scripts/package-release.sh "$RUST_TARGET" linux-x86_64-musl
+        scripts/smoke-release.sh linux-x86_64-musl
       android-package-smoke-command: |
-        cargo build --release --locked --target "$RUST_TARGET"
+        scripts/package-release.sh "$RUST_TARGET" "$ASSET_PLATFORM"
+        scripts/smoke-release.sh "$ASSET_PLATFORM"
       # The emulator has no Cargo. Cross-build the test executables outside
       # the checkout (in-tree target/ hardlinks break the emulator's tree
       # copy) and transport only the binaries, so the unit tests run against

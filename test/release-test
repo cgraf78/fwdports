@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# A fake Cargo keeps these portable cases independent of target toolchains.
-# The archive, checksum, payload modes, metadata, and smoke hook are real.
+# Fake Cargo supplies a deterministic executable so the shared shell lanes
+# can test the real archive, checksum, metadata, smoke hook, and installer
+# without a Rust toolchain. Native builds have their own release smoke.
 # shellcheck disable=SC2329,SC2034 # The harness invokes named cases indirectly.
 
 set -u
@@ -23,7 +24,7 @@ fixture() {
   local tmp=$1
   mkdir -p "$tmp/repo" "$tmp/bin" "$tmp/home" || return 1
   cp -R "$ROOT/scripts" "$ROOT/docs" "$ROOT/examples" "$ROOT/LICENSE" \
-    "$ROOT/README.md" "$tmp/repo/" || return 1
+    "$ROOT/README.md" "$ROOT/install.sh" "$tmp/repo/" || return 1
   cat >"$tmp/bin/cargo" <<'FAKE'
 #!/usr/bin/env bash
 set -eu
@@ -83,7 +84,7 @@ archive_case() {
   _assert_contains "release: archive carries its install metadata" './.fwdports-install.json' "$listings"
   _assert_contains "release: example driver is packaged" './examples/drivers.d/example' "$listings"
   _assert_not_contains "release: Bash implementation is not packaged" './lib/fwdports' "$listings"
-  _assert_not_contains "release: checkout installer is not packaged" './install.sh' "$listings"
+  _assert_not_contains "release: standalone installer is not packaged" './install.sh' "$listings"
   metadata=$(tar -xOzf "$archive" './.fwdports-install.json') || return 1
   _assert_contains "release: metadata records the source repository" '"repo": "cgraf78/fwdports"' "$metadata"
   _assert_contains "release: metadata records the source commit" "\"commit\": \"$COMMIT\"" "$metadata"
@@ -114,6 +115,76 @@ wrong_version_case() {
   _assert_contains "release: smoke says which version was expected" "expected fwdports $TAG" "$output"
 }
 
+# Match the real host rather than mocking the installer's platform probe.
+host_platform() {
+  local arch system
+  case "$(uname -m)" in
+    x86_64 | amd64) arch=x86_64 ;;
+    arm64 | aarch64) arch=aarch64 ;;
+    *) return 1 ;;
+  esac
+  system=$(uname -s) || return 1
+  case "$system" in
+    Darwin) printf 'macos-%s\n' "$arch" ;;
+    Linux)
+      if [[ -n ${ANDROID_ROOT:-} || $(uname -o 2>/dev/null) == Android ]]; then
+        printf 'android-%s\n' "$arch"
+      else
+        printf 'linux-%s-musl\n' "$arch"
+      fi
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+offline_installer_case() {
+  local tmp platform archive output status command target bad_dir
+  tmp=$(_tmpdir) || return 1
+  fixture "$tmp" || return 1
+  platform=$(host_platform) || return 1
+  release_command "$tmp" scripts/package-release.sh "$RUST_TARGET" "$platform" || return 1
+  archive=$tmp/repo/dist/fwdports-$TAG-$platform.tar.gz
+  command=$tmp/standalone-bin/fwdports
+
+  status=0
+  output=$(release_command "$tmp" bash install.sh --archive "$archive" \
+    --data-home "$tmp/standalone-data" --bin-dir "${command%/*}" \
+    --man-dir "$tmp/standalone-man" 2>&1) || status=$?
+  _assert_exit "installer: checks and activates a local release archive" 0 "$status"
+  [[ $status -eq 0 ]] || {
+    printf '%s\n' "$output" >&2; return 0
+  }
+  _assert_eq "installer: public command uses the stable release root" \
+    "$tmp/standalone-data/cgraf78/fwdports/bin/fwdports" "$(readlink "$command")"
+  _assert_eq "installer: activated command has the immutable tag" \
+    "fwdports $TAG" "$("$command" --version)"
+  _assert_eq "installer: activated command exposes driver API v1" \
+    '1' "$("$command" --driver-api-version)"
+
+  target=$(readlink "$tmp/standalone-data/cgraf78/.fwdports-standalone/current") || return 1
+  status=0
+  release_command "$tmp" bash install.sh --archive "$archive" \
+    --data-home "$tmp/standalone-data" --bin-dir "${command%/*}" \
+    --man-dir "$tmp/standalone-man" >/dev/null || status=$?
+  _assert_exit "installer: reinstalling the same archive succeeds" 0 "$status"
+  _assert_eq "installer: reinstall keeps the same release selected" "$target" \
+    "$(readlink "$tmp/standalone-data/cgraf78/.fwdports-standalone/current")"
+
+  bad_dir=$tmp/unowned-bin
+  mkdir "$bad_dir" || return 1
+  ln -s "$tmp/legacy-checkout/bin/fwdports" "$bad_dir/fwdports" || return 1
+  status=0
+  release_command "$tmp" bash install.sh --archive "$archive" \
+    --data-home "$tmp/unowned-data" --bin-dir "$bad_dir" \
+    --man-dir "$tmp/standalone-man" >/dev/null 2>&1 || status=$?
+  _assert_exit "installer: refuses to replace an old checkout link" 1 "$status"
+  _assert_eq "installer: preserves the unowned link" \
+    "$tmp/legacy-checkout/bin/fwdports" "$(readlink "$bad_dir/fwdports")"
+  _assert_not_exists "installer: makes no public release root on refusal" \
+    "$tmp/unowned-data/cgraf78/fwdports"
+}
+
 run_case archive archive_case
 run_case wrong-version wrong_version_case
+run_case offline-installer offline_installer_case
 _test_summary

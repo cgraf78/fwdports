@@ -12,8 +12,6 @@ TEST_CASE=${1:-}
 
 # shellcheck source=lib/test.sh
 source "$TEST_DIR/lib/test.sh"
-# shellcheck source=../lib/fwdports/config.sh
-source "$ROOT/lib/fwdports/config.sh"
 
 reserved_data_case() {
   local content
@@ -27,21 +25,23 @@ reserved_data_case() {
 }
 
 executable_case() {
-  local tmp profile output status version
+  local tmp manifest driver status version operation
   tmp=$(_tmpdir) || return 1
-  for profile in ssh-default ssh-resilient et-direct ettun-relay \
-    executable-driver; do
-    output=$tmp/$profile
-    status=0
-    fwdports_config_resolve "$EXAMPLES/tunnels.conf" "$profile" "$output" ||
-      status=$?
-    _assert_exit "examples: production parser loads $profile" 0 "$status"
-  done
-  version=$("$EXAMPLES/drivers.d/example" api-version)
+  driver=$EXAMPLES/drivers.d/example
+  manifest=$tmp/manifest
+  # The Rust suite parses the example profiles. Pin only the example
+  # executable's ABI here, without starting its long-lived operation.
+  printf 'version\t1\nprofile\texecutable-driver\nleg\tdemonstration\texample\nfailure\tdemonstration\tpreserve\n' >"$manifest"
+  version=$("$driver" api-version) || return 1
   _assert_eq "examples: driver declares API v1" 1 "$version"
-  "$EXAMPLES/drivers.d/example" validate "$tmp/executable-driver" \
-    demonstration "$tmp" || status=$?
-  _assert_exit "examples: driver validate operation executes" 0 "$status"
+  for operation in validate prepare cleanup; do
+    status=0
+    "$driver" "$operation" "$manifest" demonstration "$tmp" || status=$?
+    _assert_exit "examples: driver $operation operation executes" 0 "$status"
+  done
+  status=0
+  "$driver" is-live "$manifest" demonstration "$tmp" 42 || status=$?
+  _assert_exit "examples: liveness delegates to the controller" 2 "$status"
 }
 
 run_case reserved-data reserved_data_case

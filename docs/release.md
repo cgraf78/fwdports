@@ -1,9 +1,7 @@
 # Native releases
 
-The checkout installer remains the default while the Rust CLI is being
-integrated. Publish the first native release before changing the installer or
-the managed Shdeps dependency. This keeps existing source-based installs
-working while release assets are created and verified.
+The standalone installer and Shdeps both consume immutable native assets.
+They do not build from a checkout.
 
 ## Build an archive
 
@@ -12,8 +10,9 @@ provider owns the shared scripts and rendered installers. Update generated
 outputs with `consumer-ci/sync.sh` from a clean provider checkout at the
 revision in `.github/cgraf78-actions.lock`.
 
-From the repository root, build and smoke the archive for an installed native
-Rust target. For example, on x86_64 Linux with the Rust musl target installed:
+From the repository root, build and smoke the archive for an installed
+native Rust target. For example, on x86_64 Linux with the Rust musl target
+installed:
 
 ```sh
 scripts/package-release.sh x86_64-unknown-linux-musl linux-x86_64-musl
@@ -21,16 +20,16 @@ scripts/smoke-release.sh linux-x86_64-musl
 ```
 
 The artifact contains the executable at `bin/fwdports`, install metadata,
-documentation, and the examples. It has no Bash fwdports implementation or
-checkout installer. Release builds report `fwdports TAG` for `--version`
+documentation, and the examples. It does not contain the standalone
+installer. Release builds report `fwdports TAG` for `--version`
 using the packager's `FWDPORTS_BUILD_VERSION` so Shdeps can compare installed
 and available versions. Unstamped source builds report the Cargo version.
 
 ## Publish and verify
 
-After the native CLI has landed and its normal tests pass, start from a
-clean `main` at `origin/main`. The shared release tool checks this state and
-derives the immutable `YYYYMMDD-HHMMSS-<8hex>` tag from the commit.
+After the normal tests pass, start from a clean `main` at `origin/main`.
+The shared release tool checks this state and derives the immutable
+`YYYYMMDD-HHMMSS-<8hex>` tag from the commit.
 
 ```sh
 scripts/release.sh --dry-run
@@ -59,13 +58,19 @@ release version and driver API. The release workflow runs native desktop
 smoke and validates the ELF target of cross-built Android archives. Native
 Termux behavior belongs to the emulator test rather than the host smoke job.
 
-## Switch consumers
+The standalone installer uses GitHub's latest published release by default.
+To verify the consumer path without touching an existing installation, use
+the archive and its checksum beside it with explicit scratch directories:
 
-After verification, switch `scripts/checkout-installer.conf` off and
-`RELEASE_STANDALONE_INSTALLER` on in the same synchronization. The two
-policies cannot both own `install.sh`. Test a real local archive installation
-before directing new standalone installs at the release installer.
+```sh
+install_root=$(mktemp -d)
+bash install.sh --archive "$ARCHIVE" --data-home "$install_root/data" \
+  --bin-dir "$install_root/bin" --man-dir "$install_root/man"
+"$install_root/bin/fwdports" --version
+"$install_root/bin/fwdports" --driver-api-version
+```
 
-Move the dotfiles dependency to `github:release` separately. Test the normal
-Shdeps transition from an existing repo installation and verify the selected
-release and command link before retiring the Bash checkout implementation.
+The original cutover verified a native release before switching its Shdeps
+dependency and standalone installer. Keep that order if recovering a
+checkout-based installation. The installer refuses to overwrite paths owned
+by another install method.

@@ -1,9 +1,8 @@
 //! Native implementation of `fwdports`.
 //!
-//! The crate is being ported slice by slice from the Bash implementation in
-//! `lib/fwdports/`, which remains the installed command until the cutover
-//! slice (see `docs/rust-port.md`). Each module owns the same responsibility
-//! as its Bash counterpart so the two can be compared directly during review.
+//! The native command keeps its configuration and driver protocols stable.
+//! See `docs/rust-port.md` for the migration history and intentional
+//! differences from the retired Bash command.
 
 pub mod cli;
 pub mod command;

@@ -54,7 +54,7 @@ pub enum PrepareError {
     /// The leg's launch could not be built.
     Argv(ArgvError),
     /// A launch file could not be written.
-    Publish(PublishError),
+    Launch(PublishError),
     /// A local forward's port is taken or cannot be checked.
     Port(PortError),
     /// The effective configuration could not be bound.
@@ -63,8 +63,8 @@ pub enum PrepareError {
     Gate(gate::PrepareError),
     /// autossh could not be resolved.
     Autossh(autossh::ResolveError),
-    /// The leg is not an `ssh` or `autossh` leg.
-    NotSsh(Identifier),
+    /// The autossh record could not be written.
+    AutosshRecord(PublishError),
 }
 
 impl fmt::Display for PrepareError {
@@ -73,12 +73,12 @@ impl fmt::Display for PrepareError {
             Self::NoSsh(err) => err.fmt(f),
             Self::Ssh(err) => err.fmt(f),
             Self::Argv(err) => err.fmt(f),
-            Self::Publish(err) => write!(f, "cannot write SSH launch: {err}"),
+            Self::Launch(err) => write!(f, "cannot write SSH launch: {err}"),
             Self::Port(err) => err.fmt(f),
             Self::Config(err) => err.fmt(f),
             Self::Gate(err) => err.fmt(f),
             Self::Autossh(err) => err.fmt(f),
-            Self::NotSsh(leg) => write!(f, "leg is not an SSH driver: {leg}"),
+            Self::AutosshRecord(err) => write!(f, "cannot write autossh record: {err}"),
         }
     }
 }
@@ -107,15 +107,15 @@ pub fn prepare(
     let launch = argv::build(records, leg, target_override).map_err(PrepareError::Argv)?;
     launch
         .publish(&runtime.join(ARGV_FILE), &runtime.join(TARGET_FILE))
-        .map_err(PrepareError::Publish)?;
+        .map_err(PrepareError::Launch)?;
     listeners::preflight_argv(&launch.argv, tools).map_err(PrepareError::Port)?;
     let digest = config::effective_digest(ssh.path(), &launch.target, &launch.argv, Policy::Ssh)
         .map_err(PrepareError::Config)?;
     gate::prepare(runtime, &ssh, digest).map_err(PrepareError::Gate)?;
-    if driver(records, leg) == Some(AUTOSSH) {
+    if argv::driver(records, leg) == Some(AUTOSSH) {
         resolve_autossh(commands, ctx)?
             .publish(&runtime.join(AUTOSSH_FILE))
-            .map_err(PrepareError::Publish)?;
+            .map_err(PrepareError::AutosshRecord)?;
     }
     Ok(())
 }
@@ -133,10 +133,10 @@ pub fn check_dependencies(
     commands: &Commands,
     ctx: &TrustContext,
 ) -> Result<(), PrepareError> {
-    let autossh = match driver(records, leg) {
+    let autossh = match argv::driver(records, leg) {
         Some(SSH) => false,
         Some(AUTOSSH) => true,
-        _ => return Err(PrepareError::NotSsh(leg.clone())),
+        _ => return Err(PrepareError::Argv(ArgvError::NotSsh(leg.clone()))),
     };
     resolve_ssh(commands, ctx)?;
     if autossh {
@@ -155,14 +155,6 @@ fn resolve_autossh(
     ctx: &TrustContext,
 ) -> Result<autossh::Autossh, PrepareError> {
     autossh::resolve(&commands.autossh, ctx).map_err(PrepareError::Autossh)
-}
-
-/// `leg`'s driver: its last `leg` record, as Bash's loop left it.
-fn driver<'a>(records: &'a [Record], leg: &Identifier) -> Option<&'a str> {
-    records.iter().rev().find_map(|record| match record {
-        Record::Leg { leg: l, driver } if l == leg => Some(driver.as_str()),
-        _ => None,
-    })
 }
 
 #[cfg(test)]

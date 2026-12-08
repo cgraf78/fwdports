@@ -329,3 +329,11 @@ fn failed_argv_publication_removes_the_target() {
     assert!(launch.publish(&argv, &target).is_err());
     assert!(!target.exists(), "a partial launch was left");
 }
+
+#[test]
+fn the_last_leg_record_names_the_driver() {
+    let mut records = basic();
+    records.push(leg("autossh"));
+    assert_eq!(driver(&records, &id("web")), Some(AUTOSSH));
+    assert_eq!(driver(&records, &id("other")), None);
+}

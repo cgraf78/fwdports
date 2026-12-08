@@ -6,6 +6,39 @@ use crate::trust::Platform;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
+/// A loopback port held by a bound socket that does not listen, for as
+/// long as the returned descriptor lives: connections to it are refused,
+/// and nothing else can bind it in the meantime (the socket does not set
+/// `SO_REUSEADDR`), so no parallel test can start listening there.
+pub(crate) fn reserved_port() -> (std::os::fd::OwnedFd, u16) {
+    use std::os::fd::FromRawFd;
+    // SAFETY: plain socket calls on a zeroed sockaddr_in of the right size;
+    // the descriptor is owned once, by the returned OwnedFd.
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+        assert!(fd >= 0, "socket: {}", io::Error::last_os_error());
+        let owned = std::os::fd::OwnedFd::from_raw_fd(fd);
+        libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        let mut addr: libc::sockaddr_in = std::mem::zeroed();
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            addr.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
+        }
+        addr.sin_family = libc::AF_INET as libc::sa_family_t;
+        addr.sin_addr.s_addr = u32::from(std::net::Ipv4Addr::LOCALHOST).to_be();
+        let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+        let raw = &mut addr as *mut libc::sockaddr_in as *mut libc::sockaddr;
+        assert_eq!(
+            libc::bind(fd, raw, len),
+            0,
+            "bind: {}",
+            io::Error::last_os_error()
+        );
+        assert_eq!(libc::getsockname(fd, raw, &mut len), 0);
+        (owned, u16::from_be(addr.sin_port))
+    }
+}
+
 pub(crate) fn chmod(path: &Path, mode: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
 }

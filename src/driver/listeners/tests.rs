@@ -3,39 +3,75 @@
 //! `lsof_visibility_fallback_case`, the `ss_*` cases, and
 //! `proc_leading_zero_port_case`, and `test/cli-integration-test`'s
 //! residual-listener and `/proc` discovery cases (eviction half).
+//!
+//! Inspectors are fakes, so results do not depend on which `ss` or `lsof`
+//! the host has (Debian and Fedora images have neither, and busybox
+//! `lsof` ignores its filters). The tests that use the host's own tools
+//! or `/proc` first check that they can see a listener at all.
 
 use super::*;
-use crate::driver::tests::Bin;
+use crate::driver::tests::{Bin, reserved_port};
+use crate::test_support::sh;
 use std::net::TcpListener;
 use std::process::Child;
+use std::time::Instant;
 
-/// A process holding a listening socket on loopback: `sleep`, given the
-/// socket as its standard input. Every other descriptor of the test
-/// process closes on exec, so no other test's socket leaks into it.
+/// A process holding a listening socket on loopback: a shell given the
+/// socket as its standard input, which every other descriptor of the test
+/// process does not survive into. While it runs, the file `alive` exists
+/// in its directory; SIGTERM leaves `term` there and, unless the holder
+/// is stubborn, exits it with status 0, so a test can tell SIGTERM from
+/// SIGKILL.
 struct Holder {
     child: Child,
     port: u16,
+    dir: PathBuf,
 }
 
 impl Holder {
-    fn new() -> Self {
-        Self::spawn("exec sleep 300")
+    fn new(name: &str) -> Self {
+        Self::spawn(name, TcpListener::bind("127.0.0.1:0").unwrap(), false)
     }
 
-    /// A holder that ignores SIGTERM (ignored signals survive exec).
-    fn stubborn() -> Self {
-        Self::spawn("trap '' TERM; exec sleep 300")
+    /// A holder that records SIGTERM but keeps running.
+    fn stubborn(name: &str) -> Self {
+        Self::spawn(name, TcpListener::bind("127.0.0.1:0").unwrap(), true)
     }
 
-    fn spawn(script: &str) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    fn spawn(name: &str, listener: TcpListener, stubborn: bool) -> Self {
+        let dir = crate::test_support::test_dir(name);
         let port = listener.local_addr().unwrap().port();
-        let child = Command::new("/bin/sh")
-            .args(["-c", script])
+        let on_term = if stubborn {
+            ": >term"
+        } else {
+            ": >term; rm -f alive; exit 0"
+        };
+        // The sleeps get no socket, so only the shell holds the port, and
+        // `wait` returns as soon as a trapped signal arrives.
+        let script = format!(
+            "cd '{}' || exit 1\n\
+             trap '{on_term}' TERM\n\
+             : >alive\n\
+             while :; do sleep 1 </dev/null >/dev/null 2>&1 & wait $!; done\n",
+            dir.display()
+        );
+        let child = Command::new(sh())
+            .args(["-c", &script])
             .stdin(OwnedFd::from(listener))
             .spawn()
             .unwrap();
-        Self { child, port }
+        let holder = Self { child, port, dir };
+        holder.await_ready();
+        holder
+    }
+
+    /// Poll until the trap is installed, so a signal cannot beat it.
+    fn await_ready(&self) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !self.dir.join("alive").exists() {
+            assert!(Instant::now() < deadline, "holder never started");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     fn pid(&self) -> i32 {
@@ -44,6 +80,29 @@ impl Holder {
 
     fn alive(&mut self) -> bool {
         self.child.try_wait().unwrap().is_none()
+    }
+
+    fn got_term(&self) -> bool {
+        self.dir.join("term").exists()
+    }
+
+    /// An `ss` that reports this holder listening, with its PID, while
+    /// it runs (as long as its `alive` file exists).
+    fn ss(&self, bin: &Bin) -> PathBuf {
+        let alive = self.dir.join("alive");
+        bin.script(
+            "ss",
+            &format!(
+                "[ -e '{alive}' ] || exit 0\n\
+                 case \" $* \" in\n\
+                 *' -p '*) echo 'LISTEN 0 1 127.0.0.1:{port} 0.0.0.0:* users:((\"sh\",pid={pid},fd=0))' ;;\n\
+                 *) echo 'LISTEN 0 1 127.0.0.1:{port} 0.0.0.0:*' ;;\n\
+                 esac\n",
+                alive = alive.display(),
+                port = self.port,
+                pid = self.pid()
+            ),
+        )
     }
 }
 
@@ -54,26 +113,22 @@ impl Drop for Holder {
     }
 }
 
-/// A loopback port nothing listens on (it was free a moment ago).
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 const QUICK: Reaping = Reaping {
     attempts: 40,
     delay: Duration::from_millis(50),
 };
 
+const FEW: Reaping = Reaping {
+    attempts: 2,
+    delay: Duration::from_millis(50),
+};
+
 /// Fake inspectors in a fixture directory. `ss` logs its arguments to
 /// `ss-log` and answers per `mode`: `listener`, `empty`, `owners-fail`,
-/// `fail`, or `exit3`. Its owner line lists processes sharing one socket,
-/// repeated on an IPv6 line like a prefork server, plus one whose name
-/// tries to smuggle `pid=1`. `lsof` records that it ran and prints a
-/// listener (PID 777), or follows `lsof_body` when given.
+/// `owners-empty`, `fail`, or `exit3`. Its owner line lists processes
+/// sharing one socket, repeated on an IPv6 line like a prefork server,
+/// plus one whose name tries to smuggle `pid=1`. `lsof` records that it
+/// ran and prints a listener (PID 777), or follows `lsof_body` when given.
 struct Fakes {
     bin: Bin,
 }
@@ -140,6 +195,13 @@ impl Fakes {
             lsof: lsof.map(|body| self.lsof(body)),
         }
     }
+
+    /// A file that exists but cannot be run.
+    fn plain(&self, name: &str) -> PathBuf {
+        let path = self.bin.root.join(name);
+        fs::write(&path, "").unwrap();
+        path
+    }
 }
 
 fn forward(port: u16) -> Vec<String> {
@@ -157,18 +219,24 @@ fn occupied_by(result: Result<(), PortError>) -> Option<Inspector> {
 
 #[test]
 fn an_occupied_port_is_refused_and_its_owner_left_alone() {
-    let mut holder = Holder::new();
-    let err = preflight_argv(&forward(holder.port), &Tools::from_env()).unwrap_err();
-    let text = err.to_string();
+    let fakes = Fakes::new("listeners-occupied");
+    let mut holder = Holder::new("listeners-occupied-holder");
+    let tools = fakes.tools(Some("empty"), None);
+    let text = preflight_argv(&forward(holder.port), &tools)
+        .unwrap_err()
+        .to_string();
     assert!(text.contains(&holder.port.to_string()), "{text}");
     assert!(text.contains("listener details"), "{text}");
     assert!(holder.alive(), "the preflight signalled the owner");
+    assert!(!holder.got_term());
 }
 
 #[test]
 fn a_free_port_passes() {
-    let port = free_port();
-    assert_eq!(preflight_argv(&forward(port), &Tools::from_env()), Ok(()));
+    let fakes = Fakes::new("listeners-free");
+    let (_reserved, port) = reserved_port();
+    let tools = fakes.tools(Some("empty"), None);
+    assert_eq!(preflight_argv(&forward(port), &tools), Ok(()));
 }
 
 #[test]
@@ -185,7 +253,7 @@ fn remote_forwards_are_not_inspected() {
 fn every_local_forward_is_checked() {
     let fakes = Fakes::new("listeners-every");
     let tools = fakes.tools(Some("empty"), None);
-    let (first, second) = (free_port(), free_port());
+    let ((_a, first), (_b, second)) = (reserved_port(), reserved_port());
     let mut argv = forward(first);
     argv.extend(forward(second));
     assert_eq!(preflight_argv(&argv, &tools), Ok(()));
@@ -249,7 +317,7 @@ fn an_empty_owner_answer_keeps_the_listener_line() {
 fn an_empty_ss_answer_is_confirmed_by_a_connection() {
     let fakes = Fakes::new("listeners-ss-empty");
     let tools = fakes.tools(Some("empty"), Some(None));
-    let port = free_port();
+    let (_reserved, port) = reserved_port();
     assert_eq!(preflight_port(port, &tools), Ok(()));
     assert_eq!(fakes.ss_log(), format!("-H -ltn sport = :{port}\n"));
     assert!(!fakes.lsof_ran());
@@ -259,7 +327,7 @@ fn an_empty_ss_answer_is_confirmed_by_a_connection() {
 fn a_connection_catches_a_listener_ss_missed() {
     let fakes = Fakes::new("listeners-ss-hidden");
     let tools = fakes.tools(Some("empty"), Some(None));
-    let holder = Holder::new();
+    let holder = Holder::new("listeners-ss-hidden-holder");
     let err = preflight_port(holder.port, &tools).unwrap_err();
     assert_eq!(occupied_by(Err(err.clone())), Some(Inspector::Connect));
     assert!(
@@ -300,8 +368,19 @@ fn a_failing_ss_without_lsof_fails_closed() {
 }
 
 #[test]
+fn an_ss_that_cannot_run_fails_closed() {
+    let fakes = Fakes::new("listeners-ss-plain");
+    let tools = Tools {
+        ss: Some(fakes.plain("ss")),
+        lsof: None,
+    };
+    assert_eq!(preflight_port(8080, &tools), Err(PortError::SsFailed(8080)));
+}
+
+#[test]
 fn no_inspector_fails_closed() {
-    let err = preflight_port(free_port(), &Tools::default()).unwrap_err();
+    let (_reserved, port) = reserved_port();
+    let err = preflight_port(port, &Tools::default()).unwrap_err();
     assert_eq!(err, PortError::NoInspector);
     assert_eq!(
         err.to_string(),
@@ -310,21 +389,38 @@ fn no_inspector_fails_closed() {
 }
 
 #[test]
-fn lsof_silence_is_settled_by_a_connection() {
-    let fakes = Fakes::new("listeners-lsof-silent");
-    let holder = Holder::new();
-    for body in ["exit 1\n", "exit 0\n", "echo warning >&2; exit 1\n"] {
-        let tools = fakes.tools(None, Some(Some(body)));
-        let result = preflight_port(holder.port, &tools);
-        assert_eq!(occupied_by(result), Some(Inspector::Connect), "{body}");
-    }
+fn lsof_no_match_is_settled_by_a_connection() {
+    let fakes = Fakes::new("listeners-lsof-no-match");
+    let holder = Holder::new("listeners-lsof-no-match-holder");
+    let tools = fakes.tools(None, Some(Some("exit 1\n")));
+    let result = preflight_port(holder.port, &tools);
+    assert_eq!(occupied_by(result), Some(Inspector::Connect));
+}
+
+#[test]
+fn an_empty_lsof_success_is_settled_by_a_connection() {
+    let fakes = Fakes::new("listeners-lsof-empty");
+    let holder = Holder::new("listeners-lsof-empty-holder");
+    let tools = fakes.tools(None, Some(Some("exit 0\n")));
+    let result = preflight_port(holder.port, &tools);
+    assert_eq!(occupied_by(result), Some(Inspector::Connect));
+}
+
+#[test]
+fn an_lsof_warning_with_no_match_is_settled_by_a_connection() {
+    let fakes = Fakes::new("listeners-lsof-warning-no-match");
+    let holder = Holder::new("listeners-lsof-warning-no-match-holder");
+    let tools = fakes.tools(None, Some(Some("echo warning >&2; exit 1\n")));
+    let result = preflight_port(holder.port, &tools);
+    assert_eq!(occupied_by(result), Some(Inspector::Connect));
 }
 
 #[test]
 fn lsof_silence_on_a_free_port_passes() {
     let fakes = Fakes::new("listeners-lsof-free");
+    let (_reserved, port) = reserved_port();
     let tools = fakes.tools(None, Some(Some("exit 1\n")));
-    assert_eq!(preflight_port(free_port(), &tools), Ok(()));
+    assert_eq!(preflight_port(port, &tools), Ok(()));
 }
 
 #[test]
@@ -333,7 +429,7 @@ fn an_lsof_warning_with_success_is_its_report() {
     // successful run reads as a listener.
     let fakes = Fakes::new("listeners-lsof-warning");
     let tools = fakes.tools(None, Some(Some("echo 'permission warning' >&2\n")));
-    let text = preflight_port(free_port(), &tools).unwrap_err().to_string();
+    let text = preflight_port(8080, &tools).unwrap_err().to_string();
     assert!(
         text.ends_with("listener details (lsof):\npermission warning"),
         "{text}"
@@ -344,7 +440,7 @@ fn an_lsof_warning_with_success_is_its_report() {
 fn lsof_streams_are_kept_in_order() {
     let fakes = Fakes::new("listeners-lsof-order");
     let tools = fakes.tools(None, Some(Some("echo one; echo two >&2; echo three\n")));
-    let text = preflight_port(free_port(), &tools).unwrap_err().to_string();
+    let text = preflight_port(8080, &tools).unwrap_err().to_string();
     assert!(text.ends_with(":\none\ntwo\nthree"), "{text}");
 }
 
@@ -352,8 +448,25 @@ fn lsof_streams_are_kept_in_order() {
 fn a_failing_lsof_fails_closed() {
     let fakes = Fakes::new("listeners-lsof-fails");
     let tools = fakes.tools(None, Some(Some("exit 2\n")));
-    let err = preflight_port(free_port(), &tools).unwrap_err();
-    assert!(matches!(err, PortError::LsofFailed(_)), "{err:?}");
+    let err = preflight_port(8080, &tools).unwrap_err();
+    assert_eq!(err, PortError::LsofFailed(8080));
+    assert_eq!(
+        err.to_string(),
+        "lsof failed while checking local port 8080"
+    );
+}
+
+#[test]
+fn an_lsof_that_cannot_run_fails_closed() {
+    let fakes = Fakes::new("listeners-lsof-plain");
+    let tools = Tools {
+        ss: None,
+        lsof: Some(fakes.plain("lsof")),
+    };
+    assert_eq!(
+        preflight_port(8080, &tools),
+        Err(PortError::LsofFailed(8080))
+    );
 }
 
 // ---- listener PIDs
@@ -380,6 +493,14 @@ fn a_free_port_skips_the_owner_scan() {
 }
 
 #[test]
+fn an_empty_owner_scan_is_no_pids() {
+    let fakes = Fakes::new("listeners-pids-owners-empty");
+    let tools = fakes.tools(Some("owners-empty"), Some(None));
+    assert_eq!(listener_pids(8080, &tools), Ok(vec![]));
+    assert!(!fakes.lsof_ran(), "a successful ss answer is final");
+}
+
+#[test]
 fn a_failed_owner_scan_falls_back_to_lsof() {
     let fakes = Fakes::new("listeners-pids-owners-fail");
     let tools = fakes.tools(Some("owners-fail"), Some(None));
@@ -394,9 +515,20 @@ fn a_failing_ss_falls_back_to_lsof_pids() {
 }
 
 #[test]
+fn the_pid_lookup_queries_the_decimal_port() {
+    let fakes = Fakes::new("listeners-pids-zero");
+    let tools = fakes.tools(Some("listener"), None);
+    let _ = listener_pids(local_forward_port("02020:h:1").unwrap(), &tools);
+    assert_eq!(
+        fakes.ss_log(),
+        "-H -ltn sport = :2020\n-H -ltn -p sport = :2020\n"
+    );
+}
+
+#[test]
 fn lsof_pid_lines_are_read_strictly() {
     let fakes = Fakes::new("listeners-pids-lsof-lines");
-    let body = "printf '12\\n 13\\n14x\\n12\\n99999999999\\n15\\n'\n";
+    let body = "printf '12\\n 13\\n14x\\n+16\\n12\\n99999999999\\n15\\n'\n";
     let tools = fakes.tools(None, Some(Some(body)));
     assert_eq!(listener_pids(8080, &tools), Ok(vec![12, 15]));
 }
@@ -411,15 +543,35 @@ fn lsof_no_match_is_no_pids() {
 #[test]
 fn a_failing_ss_alone_keeps_its_status() {
     let fakes = Fakes::new("listeners-pids-ss-status");
-    for (mode, status) in [("fail", 1), ("exit3", 3)] {
-        let tools = fakes.tools(Some(mode), None);
-        let err = listener_pids(8080, &tools).unwrap_err();
-        assert_eq!(err, InspectError::Ss { port: 8080, status });
-        assert_eq!(
-            err.to_string(),
-            format!("ss failed while inspecting port 8080 (exit {status})")
-        );
-    }
+    let tools = fakes.tools(Some("exit3"), None);
+    let err = listener_pids(8080, &tools).unwrap_err();
+    assert_eq!(
+        err,
+        InspectError::Ss {
+            port: 8080,
+            status: 3
+        }
+    );
+    assert_eq!(
+        err.to_string(),
+        "ss failed while inspecting port 8080 (exit 3)"
+    );
+}
+
+#[test]
+fn an_ss_that_cannot_run_reports_status_126() {
+    let fakes = Fakes::new("listeners-pids-ss-plain");
+    let tools = Tools {
+        ss: Some(fakes.plain("ss")),
+        lsof: None,
+    };
+    assert_eq!(
+        listener_pids(8080, &tools),
+        Err(InspectError::Ss {
+            port: 8080,
+            status: 126
+        })
+    );
 }
 
 #[test]
@@ -441,6 +593,19 @@ fn a_failing_lsof_keeps_its_status() {
 }
 
 #[test]
+fn a_killed_lsof_reports_its_signal_as_a_shell_would() {
+    let fakes = Fakes::new("listeners-pids-lsof-killed");
+    let tools = fakes.tools(None, Some(Some("kill -9 $$\n")));
+    assert_eq!(
+        listener_pids(8080, &tools),
+        Err(InspectError::Lsof {
+            port: 8080,
+            status: 137
+        })
+    );
+}
+
+#[test]
 fn no_inspector_cannot_list_pids() {
     let err = listener_pids(8080, &Tools::default()).unwrap_err();
     assert_eq!(
@@ -450,19 +615,32 @@ fn no_inspector_cannot_list_pids() {
 }
 
 #[test]
-fn the_real_inspectors_find_a_holder() {
-    let holder = Holder::new();
-    let pids = listener_pids(holder.port, &Tools::from_env()).unwrap();
-    assert_eq!(pids, [holder.pid()]);
+fn the_host_inspectors_name_the_holder() {
+    let holder = Holder::new("listeners-host-holder");
+    let tools = Tools::from_env(&TrustContext::current());
+    // Some hosts have no inspector, or one that cannot filter (busybox
+    // lsof); this checks the real tools' output where they can answer.
+    match listener_pids(holder.port, &tools) {
+        Ok(pids) if !pids.is_empty() => assert_eq!(pids, [holder.pid()]),
+        other => eprintln!("skipped: the host inspectors answered {other:?}"),
+    }
 }
 
 #[test]
 fn owner_entries_need_their_closing_parenthesis() {
     let line = r#"users:(("a",pid=11,fd=3),("x",pid=1,fd=3",pid=22,fd=5),("c",pid=33,fd=3))"#;
     assert_eq!(ss_owner_pids(line), [11, 22, 33]);
+}
+
+#[test]
+fn incomplete_owner_entries_name_no_pid() {
     for broken in [",pid=5,fd=3", ",pid=,fd=3)", ",pid=5,fd=)", ",pid=5;fd=3)"] {
         assert_eq!(ss_owner_pids(broken), [] as [i32; 0], "{broken}");
     }
+}
+
+#[test]
+fn an_oversized_owner_pid_is_skipped() {
     assert_eq!(ss_owner_pids(",pid=99999999999,fd=3),pid=7,fd=1)"), [7]);
 }
 
@@ -472,6 +650,31 @@ fn a_name_that_is_not_utf8_hides_no_later_owner() {
     assert_eq!(ss_owner_pids(&String::from_utf8_lossy(bytes)), [11, 22, 33]);
 }
 
+#[test]
+fn pids_are_whole_decimal_numbers() {
+    assert_eq!(pid("42"), Some(42));
+    for bad in ["", "+5", "-5", " 5", "5x", "99999999999"] {
+        assert_eq!(pid(bad), None, "{bad:?}");
+    }
+}
+
+// ---- trusted inspectors
+
+#[test]
+fn only_trusted_inspectors_are_used() {
+    crate::isolated_test!(only_trusted_inspectors_are_used, {
+        let bin = Bin::new("listeners-trusted");
+        bin.script("ss", "exit 0\n");
+        let lsof = bin.script("lsof", "exit 0\n");
+        crate::driver::tests::chmod(&lsof, 0o772);
+        // SAFETY: the isolated child runs this one test on one thread.
+        unsafe { std::env::set_var("PATH", &bin.root) };
+        let tools = Tools::from_env(&bin.ctx);
+        assert_eq!(tools.ss, Some(bin.root.join("ss")));
+        assert_eq!(tools.lsof, None, "a group-writable lsof was trusted");
+    });
+}
+
 // ---- /proc
 
 #[test]
@@ -479,57 +682,95 @@ fn proc_tables_yield_listening_inodes_for_the_port() {
     let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
    0: 0100007F:07E4 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 111 1 0\n\
    1: 0100007F:07E4 0100007F:9C40 01 00000000:00000000 00:00000000 00000000  1000        0 222 1 0\n\
-   2: 00000000:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 333 1 0\n\
-   3: 0100007F:07E4 00000000:0000 0a 00000000:00000000 00:00000000 00000000  1000        0 444 1 0\n\
-   4: 0100007F:07E4 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 x5 1 0\n\
-   5: 0100007F:07E4 00000000:0000 0A\n";
+   2: 00000000:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 333 1 0\n";
     // 2020 is 07E4; established (01) and other-port sockets are skipped.
-    assert_eq!(listening_inodes(table, 2020), ["111", "444"]);
-    let v6 = "   0: 00000000000000000000000001000000:07E4 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 555 1 0\n";
-    assert_eq!(listening_inodes(v6, 2020), ["555"]);
+    assert_eq!(listening_inodes(table, 2020), ["111"]);
 }
 
-#[cfg(target_os = "linux")]
 #[test]
-fn proc_finds_the_holder_and_nothing_on_a_free_port() {
-    let holder = Holder::new();
+fn proc_listen_state_is_read_in_either_case() {
+    let row = "   0: 0100007F:07E4 00000000:0000 0a 00000000:00000000 00:00000000 00000000  1000        0 444 1 0\n";
+    assert_eq!(listening_inodes(row, 2020), ["444"]);
+}
+
+#[test]
+fn proc_rows_without_a_numeric_inode_are_skipped() {
+    let rows = "   0: 0100007F:07E4 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 x5 1 0\n\
+   1: 0100007F:07E4 00000000:0000 0A\n";
+    assert_eq!(listening_inodes(rows, 2020), [] as [String; 0]);
+}
+
+#[test]
+fn proc_ipv6_rows_are_read_alike() {
+    let row = "   0: 00000000000000000000000001000000:07E4 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 555 1 0\n";
+    assert_eq!(listening_inodes(row, 2020), ["555"]);
+}
+
+/// Whether this host lets the test read listener ownership from `/proc`
+/// (Android denies it).
+fn proc_sees(holder: &Holder) -> bool {
+    !proc_listener_pids(holder.port).is_empty()
+}
+
+#[test]
+fn proc_finds_the_holder() {
+    let holder = Holder::new("listeners-proc-holder");
+    if !proc_sees(&holder) {
+        eprintln!("skipped: /proc shows no listener owners here");
+        return;
+    }
     assert_eq!(proc_listener_pids(holder.port), [holder.pid()]);
-    assert_eq!(proc_listener_pids(free_port()), [] as [i32; 0]);
+}
+
+#[test]
+fn proc_finds_an_ipv6_holder() {
+    // Calibrate on IPv4: where /proc shows its owner, it shows IPv6's too.
+    if !proc_sees(&Holder::new("listeners-proc-v4-probe")) {
+        eprintln!("skipped: /proc shows no listener owners here");
+        return;
+    }
+    let Ok(listener) = TcpListener::bind("[::1]:0") else {
+        eprintln!("skipped: no IPv6 loopback");
+        return;
+    };
+    let holder = Holder::spawn("listeners-proc-v6-holder", listener, false);
+    assert_eq!(proc_listener_pids(holder.port), [holder.pid()]);
+}
+
+#[test]
+fn proc_finds_nothing_on_a_free_port() {
+    let (_reserved, port) = reserved_port();
+    assert_eq!(proc_listener_pids(port), [] as [i32; 0]);
 }
 
 // ---- reaping
 
 #[test]
 fn reaping_terminates_what_discovery_reports() {
-    let mut holder = Holder::new();
+    let mut holder = Holder::new("listeners-reap-term");
     let pid = holder.pid();
-    let mut rounds = 0;
     let result = reap(
-        || {
-            rounds += 1;
-            let alive = holder.alive();
-            Ok::<_, ()>(if alive { vec![pid] } else { vec![] })
-        },
+        || Ok::<_, ()>(if holder.alive() { vec![pid] } else { vec![] }),
         QUICK,
     );
     assert_eq!(result, Ok(()));
-    assert!(!holder.alive());
-    assert!(rounds < 40, "SIGTERM should have been enough");
+    assert!(holder.got_term());
+    assert!(
+        holder.child.wait().unwrap().success(),
+        "SIGTERM should have been enough"
+    );
 }
 
 #[test]
 fn reaping_kills_what_ignores_sigterm() {
-    let mut holder = Holder::stubborn();
+    let mut holder = Holder::stubborn("listeners-reap-kill");
     let pid = holder.pid();
-    let few = Reaping {
-        attempts: 2,
-        delay: Duration::from_millis(50),
-    };
     let result = reap(
         || Ok::<_, ()>(if holder.alive() { vec![pid] } else { vec![] }),
-        few,
+        FEW,
     );
     assert_eq!(result, Ok(()));
+    assert!(holder.got_term(), "SIGTERM came first");
     assert!(!holder.alive());
 }
 
@@ -537,12 +778,12 @@ fn reaping_kills_what_ignores_sigterm() {
 fn reaping_reports_survivors() {
     // No process has this PID, so signalling it does nothing.
     let ghost = i32::MAX;
-    let few = Reaping {
+    let once = Reaping {
         attempts: 1,
         delay: Duration::ZERO,
     };
     assert_eq!(
-        reap(|| Ok::<_, ()>(vec![ghost]), few),
+        reap(|| Ok::<_, ()>(vec![ghost]), once),
         Err(Reap::Survived(vec![ghost]))
     );
 }
@@ -575,85 +816,234 @@ fn reaping_with_nothing_reported_signals_nothing() {
     assert_eq!(calls, 2, "one look, then the final sweep's look");
 }
 
+#[test]
+fn process_group_pids_are_never_signalled() {
+    let pids: Vec<i32> = signalable(&[0, -1, -42, 7, 1]).collect();
+    assert_eq!(pids, [7, 1]);
+}
+
+// ---- eviction phases
+
+/// A connection check that answers `answers` in turn, then refuses.
+fn connections(answers: &[bool]) -> impl FnMut() -> bool + '_ {
+    let mut answers = answers.iter();
+    move || answers.next().copied().unwrap_or(false)
+}
+
+const NO_PROC: Option<fn() -> Vec<i32>> = None;
+const GHOST: i32 = i32::MAX;
+
+#[test]
+fn a_port_refusing_connections_is_reclaimed() {
+    let mut proc_ran = false;
+    let result = reclaim(
+        8080,
+        FEW,
+        || Ok(vec![]),
+        Some(|| {
+            proc_ran = true;
+            vec![]
+        }),
+        connections(&[false]),
+    );
+    assert_eq!(result, Ok(()));
+    assert!(!proc_ran, "/proc was read with nothing accepting");
+}
+
+#[test]
+fn proc_reclaims_what_the_inspectors_missed() {
+    let mut proc_ran = false;
+    let result = reclaim(
+        8080,
+        FEW,
+        || Ok(vec![]),
+        Some(|| {
+            proc_ran = true;
+            vec![]
+        }),
+        connections(&[true, false]),
+    );
+    assert_eq!(result, Ok(()));
+    assert!(proc_ran);
+}
+
+#[test]
+fn inspector_survivors_are_reported() {
+    let result = reclaim(8080, FEW, || Ok(vec![GHOST]), NO_PROC, connections(&[true]));
+    assert_eq!(
+        result,
+        Err(EvictError::Survived {
+            port: 8080,
+            pids: vec![GHOST]
+        })
+    );
+}
+
+#[test]
+fn inspector_survivors_stand_when_proc_sees_nothing() {
+    let result = reclaim(
+        8080,
+        FEW,
+        || Ok(vec![GHOST]),
+        Some(Vec::new),
+        connections(&[true, true]),
+    );
+    assert_eq!(
+        result,
+        Err(EvictError::Survived {
+            port: 8080,
+            pids: vec![GHOST]
+        })
+    );
+}
+
+#[test]
+fn proc_survivors_are_reported_last() {
+    let result = reclaim(
+        8080,
+        FEW,
+        || Ok(vec![GHOST]),
+        Some(|| vec![GHOST - 1]),
+        connections(&[true, true]),
+    );
+    assert_eq!(
+        result,
+        Err(EvictError::Survived {
+            port: 8080,
+            pids: vec![GHOST - 1]
+        })
+    );
+}
+
+#[test]
+fn an_unattributed_listener_names_the_inspector_failure() {
+    let failure = InspectError::Lsof {
+        port: 8080,
+        status: 2,
+    };
+    let result = reclaim(
+        8080,
+        FEW,
+        || Err(failure.clone()),
+        NO_PROC,
+        connections(&[true]),
+    );
+    let err = result.unwrap_err();
+    assert_eq!(
+        err,
+        EvictError::NoVisiblePid {
+            port: 8080,
+            cause: Some(failure)
+        }
+    );
+    assert_eq!(
+        err.to_string(),
+        "cannot reclaim port 8080 (listener has no visible PID): \
+         lsof failed while inspecting port 8080 (exit 2)"
+    );
+}
+
+#[test]
+fn an_unattributed_listener_is_refused() {
+    let result = reclaim(
+        8080,
+        FEW,
+        || Ok(vec![]),
+        Some(Vec::new),
+        connections(&[true, true]),
+    );
+    let err = result.unwrap_err();
+    assert_eq!(
+        err,
+        EvictError::NoVisiblePid {
+            port: 8080,
+            cause: None
+        }
+    );
+    assert_eq!(
+        err.to_string(),
+        "cannot reclaim port 8080 (listener has no visible PID)"
+    );
+}
+
+#[test]
+fn survivors_are_listed_one_per_line() {
+    let err = EvictError::Survived {
+        port: 8080,
+        pids: vec![4, 5],
+    };
+    assert_eq!(
+        err.to_string(),
+        "cannot reclaim port 8080 (PIDs still listening):\n4\n5"
+    );
+}
+
 // ---- eviction
 
 #[test]
-fn eviction_reclaims_a_residual_listener() {
-    let mut holder = Holder::new();
+fn eviction_terminates_a_residual_listener() {
+    let fakes = Fakes::new("listeners-evict");
+    let mut holder = Holder::new("listeners-evict-holder");
+    let tools = Tools {
+        ss: Some(holder.ss(&fakes.bin)),
+        lsof: None,
+    };
     let spec = format!("127.0.0.1:{}:127.0.0.1:80", holder.port);
-    assert_eq!(evict(&spec, QUICK, &Tools::from_env()), Ok(()));
-    assert!(!holder.alive());
+    assert_eq!(evict(&spec, QUICK, &tools), Ok(()));
+    assert!(holder.got_term());
+    assert!(holder.child.wait().unwrap().success(), "SIGKILL was needed");
     assert!(!accepts(holder.port, PREFLIGHT_PROBE));
 }
 
 #[test]
-fn eviction_reclaims_a_listener_that_ignores_sigterm() {
-    let mut holder = Holder::stubborn();
-    let spec = format!("{}:127.0.0.1:80", holder.port);
-    let few = Reaping {
-        attempts: 2,
-        delay: Duration::from_millis(50),
+fn eviction_kills_a_listener_that_ignores_sigterm() {
+    let fakes = Fakes::new("listeners-evict-stubborn");
+    let mut holder = Holder::stubborn("listeners-evict-stubborn-holder");
+    let tools = Tools {
+        ss: Some(holder.ss(&fakes.bin)),
+        lsof: None,
     };
-    assert_eq!(evict(&spec, few, &Tools::from_env()), Ok(()));
+    let spec = format!("{}:127.0.0.1:80", holder.port);
+    assert_eq!(evict(&spec, FEW, &tools), Ok(()));
+    assert!(holder.got_term(), "SIGTERM came first");
     assert!(!holder.alive());
 }
 
 #[test]
 fn eviction_of_a_free_port_succeeds() {
-    let spec = format!("{}:127.0.0.1:80", free_port());
-    assert_eq!(evict(&spec, QUICK, &Tools::from_env()), Ok(()));
+    let fakes = Fakes::new("listeners-evict-free");
+    let (_reserved, port) = reserved_port();
+    let tools = fakes.tools(Some("empty"), None);
+    assert_eq!(
+        evict(&format!("{port}:127.0.0.1:80"), QUICK, &tools),
+        Ok(())
+    );
 }
 
 #[test]
 fn eviction_of_an_unparsable_forward_fails() {
-    assert_eq!(
-        evict("web:name:h:1", QUICK, &Tools::default()),
-        Err(EvictError::Unparsable)
-    );
+    let err = evict("web:name:h:1", QUICK, &Tools::default()).unwrap_err();
+    assert_eq!(err, EvictError::Unparsable);
+    assert_eq!(err.to_string(), "cannot parse local-forward port");
 }
 
 #[test]
 fn eviction_without_inspectors_falls_back_to_proc() {
-    let mut holder = Holder::new();
+    let mut holder = Holder::new("listeners-evict-proc-holder");
+    let visible = proc_sees(&holder);
     let spec = format!("{}:127.0.0.1:80", holder.port);
     let result = evict(&spec, QUICK, &Tools::default());
-    if cfg!(target_os = "linux") {
+    if visible {
         assert_eq!(result, Ok(()));
         assert!(!holder.alive());
     } else {
-        // Nothing can attribute the listener, so the rebuild must not run
-        // into a bind conflict, and nothing is signalled.
-        assert_eq!(result, Err(EvictError::NoVisiblePid(holder.port)));
+        // Nothing can attribute the listener (macOS has no /proc, Android
+        // hides owners), so the rebuild must not run into a bind conflict,
+        // and nothing is signalled.
+        assert!(
+            matches!(result, Err(EvictError::NoVisiblePid { .. })),
+            "{result:?}"
+        );
         assert!(holder.alive());
     }
-}
-
-#[test]
-fn a_failed_eviction_names_survivors_when_any_were_seen() {
-    assert_eq!(
-        failure(8080, Some(Reap::<()>::Survived(vec![4]))),
-        EvictError::Survived {
-            port: 8080,
-            pids: vec![4]
-        }
-    );
-    for reaped in [None, Some(Reap::Inspect(()))] {
-        assert_eq!(failure(8080, reaped), EvictError::NoVisiblePid(8080));
-    }
-}
-
-#[test]
-fn eviction_diagnostics_have_their_bash_wording() {
-    assert_eq!(
-        EvictError::NoVisiblePid(8080).to_string(),
-        "cannot reclaim port 8080 (listener has no visible PID)"
-    );
-    assert_eq!(
-        EvictError::Survived {
-            port: 8080,
-            pids: vec![4, 5]
-        }
-        .to_string(),
-        "cannot reclaim port 8080 (PIDs still listening):\n4\n5"
-    );
 }

@@ -2,8 +2,9 @@
 //! local port is already taken, and the eviction a forced rebuild uses to
 //! reclaim one held by a residual or foreign owner.
 //!
-//! `ss` and `lsof` are the inspectors, found on `PATH` as Bash found them.
-//! `ss` answers from the kernel socket table in milliseconds while `lsof`
+//! `ss` and `lsof` are the inspectors. Bash ran whatever `PATH` named;
+//! here they pass the same trust checks as the transports, since their
+//! output decides which processes eviction signals. `ss` answers from the kernel socket table in milliseconds while `lsof`
 //! walks every readable descriptor and takes seconds on a busy host, so
 //! `ss` goes first and a failing `ss` means "unavailable", never "free".
 //! Neither can see every owner (Android hides other apps, unprivileged
@@ -11,8 +12,9 @@
 //! answer, and eviction falls back to reading `/proc` itself.
 
 use super::ports::local_forward_port;
-use crate::executable::{self, SearchEnv};
+use crate::trust::TrustContext;
 use std::collections::HashSet;
+use std::convert::Infallible;
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
@@ -32,7 +34,7 @@ const EVICTION_PROBE: Duration = Duration::from_secs(2);
 /// as the shell reported it.
 const NOT_EXECUTABLE: i32 = 126;
 
-/// The listener inspectors found on `PATH`.
+/// The listener inspectors.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Tools {
     /// `ss`, if found.
@@ -42,18 +44,16 @@ pub struct Tools {
 }
 
 impl Tools {
-    /// The inspectors this process's `PATH` names, found as Bash's
-    /// `command -v` found them.
-    pub fn from_env() -> Self {
-        let path = std::env::var_os("PATH");
-        let home = std::env::var_os("HOME");
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let search = SearchEnv {
-            path: path.as_deref(),
-            home: home.as_deref(),
-            cwd: &cwd,
+    /// The inspectors this process's `PATH` names that pass the trust
+    /// checks every dependency executable passes. One that is missing,
+    /// unusable, or untrusted counts as absent, so the preflight still
+    /// fails closed without it.
+    pub fn from_env(ctx: &TrustContext) -> Self {
+        let find = |name: &str| {
+            super::locate(OsStr::new(name), ctx)
+                .ok()
+                .map(|(path, _)| path)
         };
-        let find = |name: &str| executable::find_in_path(OsStr::new(name), &search).ok();
         Self {
             ss: find("ss"),
             lsof: find("lsof"),
@@ -84,6 +84,10 @@ impl Inspector {
 }
 
 /// Why a local forward's port failed its preflight.
+///
+/// [`PortError::Occupied`] displays as Bash's two diagnostic lines, the
+/// second followed by the inspector's report; a caller adding a prefix
+/// adds it to the first line only.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PortError {
     /// The forward names no port this driver can read.
@@ -157,7 +161,7 @@ pub fn preflight_argv(argv: &[String], tools: &Tools) -> Result<(), PortError> {
 }
 
 /// [`preflight_port`] for a local-forward specification.
-pub fn preflight_spec(spec: &str, tools: &Tools) -> Result<(), PortError> {
+fn preflight_spec(spec: &str, tools: &Tools) -> Result<(), PortError> {
     preflight_port(
         local_forward_port(spec).ok_or(PortError::Unparsable)?,
         tools,
@@ -165,16 +169,18 @@ pub fn preflight_spec(spec: &str, tools: &Tools) -> Result<(), PortError> {
 }
 
 /// Refuse `port` if something listens on it.
-pub fn preflight_port(port: u16, tools: &Tools) -> Result<(), PortError> {
+fn preflight_port(port: u16, tools: &Tools) -> Result<(), PortError> {
     let occupied = |inspector, details: String| PortError::Occupied {
         port,
         inspector,
         details,
     };
     let connected = || occupied(Inspector::Connect, String::new());
-    if let Some(ss) = &tools.ss
-        && let Ok(listeners) = ss_listeners(ss, port, false)
-    {
+    let listeners = tools
+        .ss
+        .as_deref()
+        .and_then(|ss| ss_listeners(ss, port, false).ok().map(|found| (ss, found)));
+    if let Some((ss, listeners)) = listeners {
         if listeners.is_empty() {
             // When netlink is denied (Android), ss reads a /proc/net view
             // that may be restricted and still exits zero, so an empty
@@ -261,7 +267,7 @@ impl std::error::Error for InspectError {}
 
 /// The PIDs `ss` or `lsof` show listening on `port`, each once. Empty
 /// means no visible listener, not a free port.
-pub fn listener_pids(port: u16, tools: &Tools) -> Result<Vec<i32>, InspectError> {
+fn listener_pids(port: u16, tools: &Tools) -> Result<Vec<i32>, InspectError> {
     let mut ss_status = None;
     if let Some(ss) = &tools.ss {
         // The owner query scans /proc, so a free port is answered by the
@@ -279,12 +285,7 @@ pub fn listener_pids(port: u16, tools: &Tools) -> Result<Vec<i32>, InspectError>
         }
     }
     if let Some(lsof) = &tools.lsof {
-        let output = Command::new(lsof)
-            .args(lsof_args(port, true))
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output();
+        let output = super::run_captured(lsof, lsof_args(port, true));
         let status = output.as_ref().map_or(NOT_EXECUTABLE, |o| code(o.status));
         return match output {
             Ok(output) if status == 0 || status == 1 => Ok(unique(
@@ -307,7 +308,7 @@ pub fn listener_pids(port: u16, tools: &Tools) -> Result<Vec<i32>, InspectError>
 ///
 /// This is slower than the inspectors, so eviction uses it only once a
 /// connection proves a listener the inspectors could not attribute.
-pub fn proc_listener_pids(port: u16) -> Vec<i32> {
+fn proc_listener_pids(port: u16) -> Vec<i32> {
     let mut inodes = HashSet::new();
     for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
         if let Ok(text) = fs::read_to_string(table) {
@@ -384,7 +385,12 @@ pub enum EvictError {
         pids: Vec<i32>,
     },
     /// The port accepts, but no method shows who listens.
-    NoVisiblePid(u16),
+    NoVisiblePid {
+        /// The port.
+        port: u16,
+        /// Why the inspectors could not answer, if they failed.
+        cause: Option<InspectError>,
+    },
 }
 
 impl fmt::Display for EvictError {
@@ -399,11 +405,15 @@ impl fmt::Display for EvictError {
                     pids.join("\n")
                 )
             }
-            Self::NoVisiblePid(port) => {
+            Self::NoVisiblePid { port, cause } => {
                 write!(
                     f,
                     "cannot reclaim port {port} (listener has no visible PID)"
-                )
+                )?;
+                match cause {
+                    Some(cause) => write!(f, ": {cause}"),
+                    None => Ok(()),
+                }
             }
         }
     }
@@ -413,37 +423,50 @@ impl std::error::Error for EvictError {}
 
 /// Evict every listener on a local forward's port, so a forced rebuild
 /// can bind it. Succeeds once nothing accepts on the port.
-///
-/// The inspectors go first; a failure there falls through to the
-/// connection check, since with nothing accepting there is nothing to
-/// evict. A listener that still accepts is then looked up in `/proc`, and
-/// one that no method can attribute fails the rebuild rather than letting
-/// it run into a bind conflict.
 pub fn evict(spec: &str, reaping: Reaping, tools: &Tools) -> Result<(), EvictError> {
     let port = local_forward_port(spec).ok_or(EvictError::Unparsable)?;
-    let mut survivors = reap(|| listener_pids(port, tools), reaping).err();
-    if !accepts(port, EVICTION_PROBE) {
+    let proc_readable = fs::File::open("/proc/net/tcp").is_ok();
+    reclaim(
+        port,
+        reaping,
+        || listener_pids(port, tools),
+        proc_readable.then_some(|| proc_listener_pids(port)),
+        || accepts(port, EVICTION_PROBE),
+    )
+}
+
+/// Eviction's phases. The inspectors go first; a failure there falls
+/// through to the connection check, since with nothing accepting there is
+/// nothing to evict. A listener that still accepts is then looked up in
+/// `/proc` when it is readable, and one that no method can attribute
+/// fails the rebuild rather than letting it run into a bind conflict.
+fn reclaim(
+    port: u16,
+    reaping: Reaping,
+    inspect: impl FnMut() -> Result<Vec<i32>, InspectError>,
+    proc: Option<impl FnMut() -> Vec<i32>>,
+    mut accepts: impl FnMut() -> bool,
+) -> Result<(), EvictError> {
+    let (mut survivors, cause) = match reap(inspect, reaping) {
+        Ok(()) => (None, None),
+        Err(Reap::Survived(pids)) => (Some(pids), None),
+        Err(Reap::Inspect(err)) => (None, Some(err)),
+    };
+    if !accepts() {
         return Ok(());
     }
-    if fs::File::open("/proc/net/tcp").is_ok() {
-        survivors = reap(|| Ok::<_, InspectError>(proc_listener_pids(port)), reaping)
-            .err()
-            .or(survivors);
-        if !accepts(port, EVICTION_PROBE) {
+    if let Some(mut proc) = proc {
+        if let Err(Reap::Survived(pids)) = reap(|| Ok::<_, Infallible>(proc()), reaping) {
+            survivors = Some(pids);
+        }
+        if !accepts() {
             return Ok(());
         }
     }
-    Err(failure(port, survivors))
-}
-
-/// The eviction error for a port that still accepts: the PIDs that
-/// survived SIGKILL if any phase saw some, otherwise that no method could
-/// attribute the listener.
-fn failure<E>(port: u16, reaped: Option<Reap<E>>) -> EvictError {
-    match reaped {
-        Some(Reap::Survived(pids)) => EvictError::Survived { port, pids },
-        _ => EvictError::NoVisiblePid(port),
-    }
+    Err(match survivors {
+        Some(pids) => EvictError::Survived { port, pids },
+        None => EvictError::NoVisiblePid { port, cause },
+    })
 }
 
 /// Why reaping stopped short.
@@ -485,13 +508,17 @@ fn reap<E>(
 }
 
 /// Send `sig` to each PID, ignoring failures: a listener may exit first.
-/// Zero and negative PIDs would address process groups, so they are
-/// never signalled.
 fn signal(pids: &[i32], sig: libc::c_int) {
-    for &pid in pids.iter().filter(|&&pid| pid > 0) {
+    for pid in signalable(pids) {
         // SAFETY: kill takes plain integers and touches no memory.
         unsafe { libc::kill(pid, sig) };
     }
+}
+
+/// The PIDs that name one process. Zero and negative PIDs would address
+/// process groups (zero, fwdports's own), so they are never signalled.
+fn signalable(pids: &[i32]) -> impl Iterator<Item = i32> + '_ {
+    pids.iter().copied().filter(|&pid| pid > 0)
 }
 
 /// Whether a TCP connection to `127.0.0.1:port` is accepted in `timeout`.
@@ -503,18 +530,13 @@ fn accepts(port: u16, timeout: Duration) -> bool {
 /// exit status when it fails. The port is passed in decimal, so a spec's legal
 /// leading zero never reaches `ss` as octal.
 fn ss_listeners(ss: &Path, port: u16, owners: bool) -> Result<String, i32> {
-    let mut command = Command::new(ss);
-    command.args(["-H", "-ltn"]);
+    let mut args = vec!["-H", "-ltn"];
     if owners {
-        command.arg("-p");
+        args.push("-p");
     }
-    let output = command
-        .arg(format!("sport = :{port}"))
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .map_err(|_| NOT_EXECUTABLE)?;
+    let filter = format!("sport = :{port}");
+    args.push(&filter);
+    let output = super::run_captured(ss, args).map_err(|_| NOT_EXECUTABLE)?;
     if !output.status.success() {
         return Err(code(output.status));
     }
@@ -636,21 +658,30 @@ fn run_merged(path: &Path, args: &[String]) -> io::Result<(i32, String)> {
 }
 
 /// A pipe whose ends close on exec, so only the descriptors a child is
-/// given survive into it.
+/// given survive into it. Linux creates it that way atomically; macOS has
+/// no `pipe2`, so a child another thread starts in the instant before the
+/// flags are set can hold the write end, and a read waits for it to exit.
 fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     let mut fds = [0; 2];
-    // SAFETY: pipe fills two descriptors on success; each is owned once.
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    // SAFETY: pipe2 fills two descriptors on success.
+    let created = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    // SAFETY: pipe fills two descriptors on success.
+    let created = unsafe { libc::pipe(fds.as_mut_ptr()) };
+    if created != 0 {
         return Err(io::Error::last_os_error());
     }
-    let (reader, writer) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    // SAFETY: both descriptors were just created and nothing else owns them.
+    let ends = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     for fd in fds {
-        // SAFETY: fd is one of the descriptors just created and owned above.
+        // SAFETY: fd is one of the descriptors owned by `ends` above.
         if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
             return Err(io::Error::last_os_error());
         }
     }
-    Ok((reader, writer))
+    Ok(ends)
 }
 
 #[cfg(test)]

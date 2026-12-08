@@ -4,6 +4,7 @@
 pub mod argv;
 pub mod config;
 pub mod gate;
+pub mod prepare;
 
 use super::{LocateError, locate, record, version_text};
 use crate::executable::ExecutableError;

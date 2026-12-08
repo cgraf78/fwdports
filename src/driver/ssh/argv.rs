@@ -146,7 +146,6 @@ pub fn build(
     leg: &Identifier,
     target_override: Option<&str>,
 ) -> Result<Launch, ArgvError> {
-    let mut driver = None;
     let mut host = None;
     let (mut local, mut remote) = (Vec::new(), Vec::new());
     let mut options: [(&str, Option<&str>); 6] = [
@@ -159,7 +158,6 @@ pub fn build(
     ];
     for record in records {
         match record {
-            Record::Leg { leg: l, driver: d } if l == leg => driver = Some(d.as_str()),
             Record::Set { leg: l, key, value } if l == leg => {
                 let value = value.as_str();
                 match key.as_str() {
@@ -181,7 +179,7 @@ pub fn build(
             _ => {}
         }
     }
-    if !matches!(driver, Some(SSH | AUTOSSH)) {
+    if !matches!(driver(records, leg), Some(SSH | AUTOSSH)) {
         return Err(ArgvError::NotSsh(leg.clone()));
     }
     // An empty override is no override, as Bash's `-n` test treated it.
@@ -228,6 +226,14 @@ pub fn build(
     Ok(Launch {
         argv,
         target: target.to_owned(),
+    })
+}
+
+/// `leg`'s driver: its last `leg` record, as Bash's loop left it.
+pub(crate) fn driver<'a>(records: &'a [Record], leg: &Identifier) -> Option<&'a str> {
+    records.iter().rev().find_map(|record| match record {
+        Record::Leg { leg: l, driver } if l == leg => Some(driver.as_str()),
+        _ => None,
     })
 }
 

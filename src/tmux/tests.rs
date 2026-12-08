@@ -842,7 +842,7 @@ fn control_identity_parses_a_window_and_pane() {
 fn control_identity_without_the_shape_is_invalid() {
     assert_eq!(
         session::control_identity("garbled"),
-        Err(session::Shape::Invalid)
+        Err(session::IdentityShape::Invalid)
     );
 }
 
@@ -850,7 +850,7 @@ fn control_identity_without_the_shape_is_invalid() {
 fn control_identity_without_a_window_number_is_invalid() {
     assert_eq!(
         session::control_identity("@:%2"),
-        Err(session::Shape::Invalid)
+        Err(session::IdentityShape::Invalid)
     );
 }
 
@@ -858,7 +858,7 @@ fn control_identity_without_a_window_number_is_invalid() {
 fn control_identity_with_a_stray_pane_suffix_is_malformed() {
     assert_eq!(
         session::control_identity("@1:%2x"),
-        Err(session::Shape::Malformed)
+        Err(session::IdentityShape::Malformed)
     );
 }
 
@@ -866,7 +866,7 @@ fn control_identity_with_a_stray_pane_suffix_is_malformed() {
 fn control_identity_with_a_stray_window_suffix_is_malformed() {
     assert_eq!(
         session::control_identity("@1x:%2"),
-        Err(session::Shape::Malformed)
+        Err(session::IdentityShape::Malformed)
     );
 }
 
@@ -875,7 +875,7 @@ fn control_identity_shaped_by_a_later_pane_marker_is_malformed() {
     // Bash's glob `@[0-9]*:%[0-9]*` matched through the second `:%`.
     assert_eq!(
         session::control_identity("@1:%x:%2"),
-        Err(session::Shape::Malformed)
+        Err(session::IdentityShape::Malformed)
     );
 }
 
@@ -1065,6 +1065,7 @@ fn pane_location_names_an_empty_window_name_custom() {
 fn errors_display_their_diagnostics() {
     let cases = [
         (TmuxError::Failed, "tmux command failed"),
+        (TmuxError::Killed, "tmux was killed by a signal"),
         (
             TmuxError::Unavailable,
             "tmux or initial pane command is unavailable",

@@ -100,9 +100,10 @@ pub fn create<C: AsRef<OsStr>>(
     let (session_part, pane_part) = reply.split_once(':').unwrap_or((&reply, ""));
     let session = SessionId::parse(session_part).ok_or(TmuxError::InvalidSessionIdentity)?;
     let Some(pane) = PaneId::parse(pane_part) else {
-        // The session was created and named; without its pane it cannot
-        // be verified, so remove it by the ID tmux just reported.
-        let _ = server.quiet(&["kill-session", "-t", &session.to_string()]);
+        // The session was created; without its pane it cannot be
+        // verified, so remove it by the ID tmux reported, once it reads
+        // back with the nonce `-e` installed.
+        let _ = abort(server, session, nonce, Stderr::Quiet);
         return Err(TmuxError::InvalidSessionIdentity);
     };
 
@@ -453,10 +454,14 @@ pub fn create_control_window<C: AsRef<OsStr>>(
         Err(shape) => {
             let aborted = abort(server, session, nonce, Stderr::Quiet).is_ok();
             return Err(match (shape, aborted) {
-                (Shape::Invalid, true) => TmuxError::InvalidControllerIdentity,
-                (Shape::Invalid, false) => TmuxError::CannotAbortAfterInvalidControllerIdentity,
-                (Shape::Malformed, true) => TmuxError::MalformedControllerIdentity,
-                (Shape::Malformed, false) => TmuxError::CannotAbortAfterMalformedControllerIdentity,
+                (IdentityShape::Invalid, true) => TmuxError::InvalidControllerIdentity,
+                (IdentityShape::Invalid, false) => {
+                    TmuxError::CannotAbortAfterInvalidControllerIdentity
+                }
+                (IdentityShape::Malformed, true) => TmuxError::MalformedControllerIdentity,
+                (IdentityShape::Malformed, false) => {
+                    TmuxError::CannotAbortAfterMalformedControllerIdentity
+                }
             });
         }
     };
@@ -473,7 +478,7 @@ pub fn create_control_window<C: AsRef<OsStr>>(
 
 /// How a `new-window` reply failed to identify the window and pane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Shape {
+pub(super) enum IdentityShape {
     /// Not `@DIGIT...:%DIGIT...` at all.
     Invalid,
     /// That shape, but not two plain numbers.
@@ -483,7 +488,7 @@ pub(super) enum Shape {
 /// Parse `new-window`'s `@N:%N` reply. Bash told a reply missing the
 /// shape (its glob `@[0-9]*:%[0-9]*`) from one with the shape but stray
 /// characters, and printed different diagnostics for them.
-pub(super) fn control_identity(reply: &str) -> Result<(WindowId, PaneId), Shape> {
+pub(super) fn control_identity(reply: &str) -> Result<(WindowId, PaneId), IdentityShape> {
     let digit_first = |text: &str| text.starts_with(|c: char| c.is_ascii_digit());
     // The glob's `*` matches anything, so any `:%DIGIT` after the first
     // digit completes the shape, not only the first `:%`.
@@ -495,12 +500,12 @@ pub(super) fn control_identity(reply: &str) -> Result<(WindowId, PaneId), Shape>
                 .any(|(at, _)| at >= 1 && digit_first(&rest[at + 2..]))
         });
     if !shaped {
-        return Err(Shape::Invalid);
+        return Err(IdentityShape::Invalid);
     }
     reply
         .split_once(':')
         .and_then(|(w, p)| Some((WindowId::parse(w)?, PaneId::parse(p)?)))
-        .ok_or(Shape::Malformed)
+        .ok_or(IdentityShape::Malformed)
 }
 
 /// Check the controller pane's placement, then name the window and keep

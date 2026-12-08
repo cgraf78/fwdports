@@ -261,15 +261,19 @@ impl std::error::Error for VerifyError {
 enum Shape {
     /// Exactly the recorded pane, leader, and terminal, not dead.
     Live,
-    /// Gone, reaped, or held dead by remain-on-exit.
+    /// Gone, or reaped (every field empty).
     Down,
-    /// The recorded pane, not yet dead, without a leader PID: tmux clears
-    /// the PID when the terminal closes, which a leader can survive.
+    /// The recorded pane with its terminal closed: held dead, or (since
+    /// tmux 3.8) without a PID. tmux marks a pane dead when its terminal
+    /// closes, which a leader that ignores the hangup survives, so only
+    /// the leader's own record can say it ended.
     Closed,
 }
 
-/// Map a failed query to [`Liveness::Down`] only when tmux ran and said
-/// no; a client that could not start proves nothing either way.
+/// Map a failed query to [`Liveness::Down`] only when the tmux client ran
+/// and exited unsuccessfully, as it does for a missing server, session,
+/// or pane; a client that could not start or was killed by a signal
+/// proves nothing either way.
 fn absent(err: TmuxError) -> Result<Liveness, VerifyError> {
     match err {
         TmuxError::Failed => Ok(Liveness::Down),
@@ -350,13 +354,10 @@ fn classify(snapshot: &str, evidence: &Evidence) -> Result<Shape, VerifyError> {
     if same_pane && pid == evidence.leader.to_string() && tty == evidence.tty && dead == "0" {
         return Ok(Shape::Live);
     }
-    // A pane held by remain-on-exit is conclusively down. Without a PID it
-    // is down only if its leader is gone, which the caller checks. Any
-    // other mismatch is ambiguous and fails closed.
-    if same_pane && dead == "1" {
-        return Ok(Shape::Down);
-    }
-    if same_pane && number(pid).is_none() {
+    // The recorded pane, dead or without a PID, is down only once its
+    // leader is gone, which the caller checks. Any other mismatch is
+    // ambiguous and fails closed.
+    if same_pane && (dead == "1" || number(pid).is_none()) {
         return Ok(Shape::Closed);
     }
     Err(VerifyError::IdentityChanged)
@@ -371,10 +372,15 @@ fn check_exited(table: &impl ProcessTable, evidence: &Evidence) -> Result<(), Ve
         .inspect(evidence.leader.get())
         .map_err(|_| VerifyError::LeaderUninspectable)?;
     match process {
-        Some(p) if !p.is_inert() && p.start.as_ref() == Some(&evidence.start) => {
-            Err(VerifyError::LeaderOutlivedTerminal)
-        }
-        _ => Ok(()),
+        None => Ok(()),
+        Some(p) if p.is_inert() => Ok(()),
+        // A live process whose start the kernel withholds (on macOS, one
+        // running as another effective user) may be the leader itself.
+        Some(p) => match &p.start {
+            None => Err(VerifyError::LeaderUninspectable),
+            Some(start) if *start == evidence.start => Err(VerifyError::LeaderOutlivedTerminal),
+            Some(_) => Ok(()),
+        },
     }
 }
 

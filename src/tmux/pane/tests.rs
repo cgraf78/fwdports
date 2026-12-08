@@ -400,9 +400,9 @@ fn wire_shape_of_a_closed_terminal_is_closed() {
 }
 
 #[test]
-fn wire_shape_of_a_dead_pane_without_a_pid_is_down() {
+fn wire_shape_of_a_dead_pane_without_a_pid_is_closed() {
     let shape = classify("$3\t%7\t\t/dev/pts/9\t1", &wire_evidence());
-    assert_eq!(shape.unwrap(), Shape::Down);
+    assert_eq!(shape.unwrap(), Shape::Closed);
 }
 
 #[test]
@@ -413,10 +413,11 @@ fn wire_shape_of_a_reaped_pane_is_down() {
 }
 
 #[test]
-fn wire_shape_of_a_retained_pane_is_down() {
-    // tmux 3.7 and earlier keep the PID on a remain-on-exit pane.
+fn wire_shape_of_a_retained_pane_is_closed() {
+    // tmux 3.7 and earlier keep the PID on a dead pane, and mark a pane
+    // dead when its terminal closes, even if the leader runs on.
     let shape = classify("$3\t%7\t4242\t/dev/pts/9\t1", &wire_evidence());
-    assert_eq!(shape.unwrap(), Shape::Down);
+    assert_eq!(shape.unwrap(), Shape::Closed);
 }
 
 #[test]
@@ -555,20 +556,32 @@ fn verify_refuses_a_leader_that_outlived_its_terminal() {
     record(&test.server, &System, session, pane, &binding, &fixture.ctx).unwrap();
     test.ctl(&["send-keys", "-t", &pane.to_string(), "Enter"]);
 
-    // Older tmux keeps the PID and the leader stays verifiably live; either
-    // way, the running leader must never read as down.
+    // tmux marks the pane dead (before 3.8) or clears its PID (3.8) once
+    // it sees the terminal close; where it never sees that (macOS keeps
+    // the controlling terminal open), the pane stays verifiably live.
+    // The running leader must never read as down.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while std::time::Instant::now() < deadline {
-        let verdict = verify(&test.server, &System, &binding, &fixture.ctx);
+    let mut verdict;
+    loop {
+        verdict = verify(&test.server, &System, &binding, &fixture.ctx);
         assert!(
             !matches!(verdict, Ok(Liveness::Down)),
             "running leader read as down"
         );
-        if matches!(verdict, Err(VerifyError::LeaderOutlivedTerminal)) {
-            return;
+        if matches!(verdict, Err(VerifyError::LeaderOutlivedTerminal))
+            || std::time::Instant::now() >= deadline
+        {
+            break;
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+    assert!(
+        matches!(
+            verdict,
+            Err(VerifyError::LeaderOutlivedTerminal) | Ok(Liveness::Live)
+        ),
+        "{verdict:?}"
+    );
 }
 
 #[test]
@@ -606,6 +619,14 @@ fn closed_terminal_with_the_leader_running_is_ambiguous() {
         matches!(err, VerifyError::LeaderOutlivedTerminal),
         "{err:?}"
     );
+}
+
+#[test]
+fn closed_terminal_with_a_leader_start_withheld_is_ambiguous() {
+    let scene = Scene::recorded("pane-closed-withheld");
+    let withheld = Doctored(|p| Some(Process { start: None, ..p }));
+    let err = check_exited(&withheld, &scene.evidence()).unwrap_err();
+    assert!(matches!(err, VerifyError::LeaderUninspectable), "{err:?}");
 }
 
 #[test]

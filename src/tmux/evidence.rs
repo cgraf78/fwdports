@@ -352,8 +352,8 @@ fn bind(generation: &Path, expected: Sha256, values: &[&[u8]]) -> Option<Evidenc
 
 /// A canonical decimal number bounded to `u32`. Bash's `^[0-9]+$` also
 /// took leading zeros, but then compared the text with tmux's and the
-/// kernel's canonical spelling, so `0123` never matched anything; refusing
-/// it here keeps that outcome without a parse that would make it match.
+/// kernel's canonical spelling, so `0123` never matched a live pane;
+/// refusing it keeps that from turning into a match through a parse.
 fn number(bytes: &[u8]) -> Option<u32> {
     if bytes.is_empty()
         || !bytes.iter().all(u8::is_ascii_digit)

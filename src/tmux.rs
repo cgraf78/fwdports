@@ -83,6 +83,8 @@ pub enum TmuxError {
     Spawn(io::Error),
     /// A tmux command exited unsuccessfully.
     Failed,
+    /// A tmux client was killed by a signal before it could answer.
+    Killed,
     /// The tmux executable is not executable, or the pane command is
     /// empty.
     Unavailable,
@@ -135,6 +137,7 @@ impl fmt::Display for TmuxError {
         match self {
             Self::Spawn(err) => write!(f, "cannot run tmux: {err}"),
             Self::Failed => f.write_str("tmux command failed"),
+            Self::Killed => f.write_str("tmux was killed by a signal"),
             Self::Unavailable => f.write_str("tmux or initial pane command is unavailable"),
             Self::SocketNotAbsolute => f.write_str("tmux socket path must be absolute"),
             Self::UnsafeSocketParent => f.write_str("tmux socket parent is unsafe"),
@@ -250,7 +253,12 @@ impl Server {
             });
         let output = command.output().map_err(TmuxError::Spawn)?;
         if !output.status.success() {
-            return Err(TmuxError::Failed);
+            // An exit code is tmux's answer; its absence means the client
+            // never gave one.
+            return Err(match output.status.code() {
+                Some(_) => TmuxError::Failed,
+                None => TmuxError::Killed,
+            });
         }
         // Every reply parsed here is ASCII; anything else (a window name,
         // say) is only ever compared or replaced, never trusted.

@@ -857,7 +857,11 @@ fn ettun_survivor_of_an_exited_leader_fails_closed() {
     let Interrupt::Pending(pending) = interrupt_ettun(&scene.system(3)).unwrap() else {
         panic!("the interrupt finished the stop");
     };
-    // Ctrl-C ends the leader; its separately grouped worker stays.
+    // The leader exits after the first interrupt (ended here directly:
+    // whether Ctrl-C reaches it depends on the shell's job control);
+    // its separately grouped worker stays.
+    // SAFETY: kill sends a signal to one PID the fixture just started.
+    unsafe { libc::kill(scene.leader as libc::pid_t, libc::SIGKILL) };
     scene.test.wait_dead(scene.session, scene.pane);
     let err = finish_ettun(&scene.system(3), pending).unwrap_err();
     assert!(

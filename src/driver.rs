@@ -4,6 +4,7 @@
 
 pub mod autossh;
 pub mod et;
+pub mod ettun;
 pub mod external;
 pub mod launch;
 pub mod listeners;

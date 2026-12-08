@@ -206,6 +206,13 @@ impl SealedTempFile {
         self.path = None;
         Ok(())
     }
+
+    /// Publish at a name that must be new, without an existence-check race.
+    /// The successful hardlink owns the sealed inode; drop removes the
+    /// temporary name regardless of whether the new link could be created.
+    pub(crate) fn persist_new(self, dest: &Path) -> io::Result<()> {
+        fs::hard_link(self.path.as_ref().expect("set until persisted"), dest)
+    }
 }
 
 /// Create the directory `PREFIX` followed by eight random characters,

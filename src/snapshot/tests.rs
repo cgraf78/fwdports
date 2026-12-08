@@ -82,6 +82,35 @@ fn copies_executable_with_private_mode_and_digest() {
 }
 
 #[test]
+fn pinned_snapshot_does_not_replace_a_destination_created_during_copy() {
+    let fx = Fixture::new("snapshot-pinned-destination-race");
+    let dest = fx.out.join("driver");
+    let identity = FileIdentity::lstat(&fx.source).unwrap();
+    let digest = digest::sha256_file(&fx.source).unwrap();
+    let err = snapshot_pinned_with(&fx.source, &identity, &digest, &dest, &ctx(), || {
+        fs::write(&dest, b"created by another publisher").unwrap();
+    })
+    .unwrap_err();
+    assert!(matches!(err, SnapshotError::DestinationExists));
+    assert_eq!(fs::read(&dest).unwrap(), b"created by another publisher");
+    assert_eq!(entries(&fx.out), ["driver"]);
+}
+
+#[test]
+fn pinned_snapshot_refuses_source_drift_during_copy() {
+    let fx = Fixture::new("snapshot-pinned-source-race");
+    let dest = fx.out.join("driver");
+    let identity = FileIdentity::lstat(&fx.source).unwrap();
+    let digest = digest::sha256_file(&fx.source).unwrap();
+    let err = snapshot_pinned_with(&fx.source, &identity, &digest, &dest, &ctx(), || {
+        fs::write(&fx.source, b"changed while copied").unwrap();
+    })
+    .unwrap_err();
+    assert!(matches!(err, SnapshotError::Changed));
+    assert!(entries(&fx.out).is_empty());
+}
+
+#[test]
 fn file_kind_gets_mode_0600() {
     let fx = Fixture::new("snapshot-file");
     chmod(&fx.source, 0o644);

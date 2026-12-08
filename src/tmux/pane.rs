@@ -218,13 +218,15 @@ pub enum VerifyError {
     NonceChanged,
     /// tmux reports the pane with another session, leader, or terminal.
     IdentityChanged,
-    /// tmux shows the pane live but its leader cannot be read.
+    /// The leader's record, or a process at its PID that may be it,
+    /// cannot be read.
     LeaderUninspectable,
     /// The leader no longer matches its recorded lifetime, terminal,
     /// session, group, or parent.
     OwnershipChanged,
-    /// tmux shows the pane's terminal closed, but the recorded leader
-    /// lifetime still runs.
+    /// tmux no longer shows the pane live (its terminal closed, or the
+    /// pane, session, or server is gone), but the recorded leader lifetime
+    /// still runs.
     LeaderOutlivedTerminal,
     /// tmux could not be run at all, which says nothing about the server.
     Tmux(TmuxError),
@@ -309,9 +311,9 @@ fn observe(server: &Server, binding: &Binding, evidence: &Evidence) -> Result<Sh
 
     // A missing server, session, or pane is gone; existing but mismatched
     // evidence is ambiguity, reported so status never turns it into a
-    // right to signal. The session check and nonce
-    // query share one client normally; if it fails, they run apart to tell
-    // a missing session (down) from an unreadable nonce (ambiguous).
+    // right to signal. The session check and nonce query share one client
+    // normally; if it fails, they run apart to tell a missing session
+    // (gone) from an unreadable nonce (ambiguous).
     let recorded = match server.quiet(&[
         "has-session",
         "-t",
@@ -387,12 +389,13 @@ fn check_exited(table: &impl ProcessTable, evidence: &Evidence) -> Result<(), Ve
             Some(start) if *start == evidence.start => Err(VerifyError::LeaderOutlivedTerminal),
             Some(_) => Ok(()),
             // The kernel withholds the start of a process running as
-            // another effective user (macOS). The leader heads its own
-            // session and group for life, so a process in another group or
-            // session is a reused PID; one that may be the leader is
-            // ambiguous.
-            None if p.pgid != evidence.pgid.get()
-                || p.sid.is_some_and(|sid| sid != evidence.sid) =>
+            // another effective user (macOS). A leader recorded heading its
+            // own session and group (as tmux's `setsid` makes it) keeps
+            // both for life, so a process in another group or session is a
+            // reused PID; one that may be the leader is ambiguous.
+            None if evidence.owner().is_some()
+                && (p.pgid != evidence.pgid.get()
+                    || p.sid.is_some_and(|sid| sid != evidence.sid)) =>
             {
                 Ok(())
             }

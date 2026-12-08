@@ -754,6 +754,21 @@ fn closed_terminal_with_a_withheld_start_in_another_session_is_down() {
 }
 
 #[test]
+fn closed_terminal_with_a_withheld_start_in_the_leader_group_is_ambiguous() {
+    // macOS reports neither start nor session for another user's process.
+    let scene = Scene::recorded("pane-closed-withheld-same");
+    let withheld = Doctored(|p| {
+        Some(Process {
+            start: None,
+            sid: None,
+            ..p
+        })
+    });
+    let err = check_exited(&withheld, &scene.evidence()).unwrap_err();
+    assert!(matches!(err, VerifyError::LeaderUninspectable), "{err:?}");
+}
+
+#[test]
 fn closed_terminal_with_an_unreadable_leader_is_ambiguous() {
     let scene = Scene::recorded("pane-closed-unreadable");
     let err = check_exited(&Unreadable, &scene.evidence()).unwrap_err();

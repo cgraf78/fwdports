@@ -370,6 +370,30 @@ fn create_leaves_a_session_reading_back_another_nonce() {
 }
 
 #[test]
+fn create_kills_its_session_when_the_pane_reads_back_elsewhere() {
+    // Only the combined read-back carries `display-message`.
+    let test = TestServer::new("tmux-elsewhere");
+    let server = wrapped(
+        &test,
+        "tmux-other-session",
+        &format!(
+            "for a; do [ \"$a\" = display-message ] && {{ \"$REAL\" \"$@\" >/dev/null; \
+             printf 'FWDPORTS_GENERATION={NONCE}\\n$9\\n'; exit 0; }}; done\n"
+        ),
+    );
+    let err = session::create(
+        &server,
+        &ident("fwdports"),
+        NONCE,
+        &test.dir,
+        &test.waiter(&test.dir.join("leader")),
+    )
+    .unwrap_err();
+    assert!(matches!(err, TmuxError::OwnershipUnverified), "{err:?}");
+    assert!(!test.succeeds(&["has-session", "-t", "fwdports"]));
+}
+
+#[test]
 fn abort_created_kills_a_session_holding_the_nonce() {
     let (test, session, _) = started("tmux-abort");
     session::abort_created(&test.server, session, NONCE).unwrap();

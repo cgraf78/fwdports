@@ -163,7 +163,9 @@ pub(super) fn expand<S: AsRef<str>>(ssh: &Path, args: &[S], target: &str) -> Opt
 /// Refuse `expansion` if it holds a setting `policy` does not allow.
 fn refuse_ambient(expansion: &[u8], policy: Policy) -> Result<(), ConfigError> {
     let text = String::from_utf8_lossy(expansion);
-    for line in text.lines() {
+    // Split at newlines only: a carriage return stays in the value, as it
+    // did for Bash's `read`, so `remotecommand none\r` is not `none`.
+    for line in text.split('\n') {
         // Bash's `read -r keyword remainder`: the first word, then the rest
         // with surrounding whitespace removed.
         let line = line.trim_start_matches([' ', '\t']);

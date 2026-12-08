@@ -31,7 +31,7 @@ impl Scene {
             .to_vec()
     }
 
-    fn check(&self) -> Result<PathBuf, Drift> {
+    fn check(&self) -> Result<PathBuf, GateError> {
         check(&self.dir, &Self::args())
     }
 
@@ -60,7 +60,7 @@ fn preparation_records_identity_and_digest_privately() {
 #[test]
 fn matching_generation_launches() {
     let scene = Scene::new("ssh-gate-match");
-    let mut command = command(&scene.dir, &Scene::args()).unwrap().unwrap();
+    let mut command = command(&scene.dir, &Scene::args()).unwrap();
     assert!(command.status().unwrap().success());
     assert_eq!(scene.launches(), "-N -T shell.example.com\n");
     assert_eq!(scene.drift(), None);
@@ -72,11 +72,11 @@ fn config_drift_refuses_the_launch() {
     scene
         .bin
         .set_effective("hostname changed.example.com\nuser example\n");
-    assert_eq!(scene.check(), Err(Drift::Config));
+    assert_eq!(scene.check(), Err(GateError::Drift(Drift::Config)));
     let marker = scene.drift().unwrap();
     assert_eq!(marker, "ssh-config-drift\n");
     assert!(!marker.contains("changed.example.com"));
-    assert!(command(&scene.dir, &Scene::args()).unwrap().is_err());
+    assert!(command(&scene.dir, &Scene::args()).is_err());
     assert_eq!(scene.launches(), "", "drift launched a transport");
 }
 
@@ -103,7 +103,7 @@ fn replaced_executable_is_binary_drift() {
     let replacement = scene.bin.root.join("ssh.new");
     fs::copy(&scene.ssh, &replacement).unwrap();
     fs::rename(&replacement, &scene.ssh).unwrap();
-    assert_eq!(scene.check(), Err(Drift::Binary));
+    assert_eq!(scene.check(), Err(GateError::Drift(Drift::Binary)));
     assert_eq!(scene.drift().unwrap(), "ssh-binary-drift\n");
 }
 
@@ -111,14 +111,14 @@ fn replaced_executable_is_binary_drift() {
 fn changed_mode_is_binary_drift() {
     let scene = Scene::new("ssh-gate-mode");
     chmod(&scene.ssh, 0o755);
-    assert_eq!(scene.check(), Err(Drift::Binary));
+    assert_eq!(scene.check(), Err(GateError::Drift(Drift::Binary)));
 }
 
 #[test]
 fn missing_executable_is_binary_drift() {
     let scene = Scene::new("ssh-gate-missing");
     fs::remove_file(&scene.ssh).unwrap();
-    assert_eq!(scene.check(), Err(Drift::Binary));
+    assert_eq!(scene.check(), Err(GateError::Drift(Drift::Binary)));
 }
 
 #[test]
@@ -126,7 +126,11 @@ fn missing_records_are_binary_drift() {
     for name in [IDENTITY_FILE, DIGEST_FILE] {
         let scene = Scene::new(&format!("ssh-gate-no-{name}"));
         fs::remove_file(scene.dir.join(name)).unwrap();
-        assert_eq!(scene.check(), Err(Drift::Binary), "{name}");
+        assert_eq!(
+            scene.check(),
+            Err(GateError::Drift(Drift::Binary)),
+            "{name}"
+        );
     }
 }
 
@@ -140,7 +144,11 @@ fn corrupt_digest_is_binary_drift() {
     ] {
         let scene = Scene::new("ssh-gate-corrupt-digest");
         fs::write(scene.dir.join(DIGEST_FILE), text).unwrap();
-        assert_eq!(scene.check(), Err(Drift::Binary), "{text:?}");
+        assert_eq!(
+            scene.check(),
+            Err(GateError::Drift(Drift::Binary)),
+            "{text:?}"
+        );
     }
 }
 
@@ -154,7 +162,7 @@ fn identity_record_without_a_path_is_binary_drift() {
         .map(|l| format!("{l}\n"))
         .collect();
     fs::write(scene.dir.join(IDENTITY_FILE), kept).unwrap();
-    assert_eq!(scene.check(), Err(Drift::Binary));
+    assert_eq!(scene.check(), Err(GateError::Drift(Drift::Binary)));
 }
 
 #[test]
@@ -163,7 +171,7 @@ fn failing_expansion_is_config_drift() {
     // Same identity, so only the expansion can fail: make it unreadable.
     fs::remove_file(scene.bin.root.join("effective")).unwrap();
     fs::create_dir(scene.bin.root.join("effective")).unwrap();
-    assert_eq!(scene.check(), Err(Drift::Config));
+    assert_eq!(scene.check(), Err(GateError::Drift(Drift::Config)));
 }
 
 #[test]
@@ -177,8 +185,123 @@ fn the_last_argument_is_the_target() {
 #[test]
 fn launch_without_arguments_is_a_usage_error() {
     let scene = Scene::new("ssh-gate-usage");
-    assert!(command(&scene.dir, &[]).is_none());
+    let err = command(&scene.dir, &[]).unwrap_err();
+    assert_eq!(err, GateError::Usage);
+    assert_eq!(err.exit_code(), 64);
     assert_eq!(scene.launches(), "");
+}
+
+#[test]
+fn check_without_arguments_touches_no_drift_record() {
+    let scene = Scene::new("ssh-gate-usage-check");
+    assert_eq!(check(&scene.dir, &[]), Err(GateError::Usage));
+    assert_eq!(scene.drift(), None, "a usage error recorded drift");
+    fs::write(scene.dir.join(DRIFT_FILE), "ssh-binary-drift\n").unwrap();
+    assert_eq!(check(&scene.dir, &[]), Err(GateError::Usage));
+    assert_eq!(scene.drift().as_deref(), Some("ssh-binary-drift\n"));
+}
+
+#[test]
+fn drift_exits_with_ex_config() {
+    assert_eq!(GateError::Drift(Drift::Binary).exit_code(), 78);
+    assert_eq!(GateError::Drift(Drift::Config).exit_code(), 78);
+}
+
+#[test]
+fn identity_record_is_read_as_bash_read_it() {
+    let scene = Scene::new("ssh-gate-record-tabs");
+    let path = scene.dir.join(IDENTITY_FILE);
+    let record = fs::read_to_string(&path).unwrap();
+    // Runs of tabs separate, and surrounding tabs are trimmed.
+    let spaced = record.replace("path\t", "\tpath\t\t").replace('\n', "\t\n");
+    fs::write(&path, &spaced).unwrap();
+    assert!(scene.check().is_ok(), "{spaced:?}");
+    // A bare `path` line empties the path again.
+    fs::write(&path, format!("{record}path\n")).unwrap();
+    assert_eq!(scene.check(), Err(GateError::Drift(Drift::Binary)));
+}
+
+#[test]
+fn digest_record_may_end_in_several_newlines() {
+    let scene = Scene::new("ssh-gate-digest-newlines");
+    let path = scene.dir.join(DIGEST_FILE);
+    let digest = fs::read_to_string(&path).unwrap();
+    fs::write(&path, format!("{digest}\n\n")).unwrap();
+    assert!(scene.check().is_ok());
+}
+
+#[test]
+fn linked_records_are_binary_drift() {
+    for name in [IDENTITY_FILE, DIGEST_FILE] {
+        let scene = Scene::new(&format!("ssh-gate-linked-{name}"));
+        let record = scene.dir.join(name);
+        let elsewhere = scene.bin.root.join(format!("copy-{name}"));
+        fs::rename(&record, &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &record).unwrap();
+        assert_eq!(
+            scene.check(),
+            Err(GateError::Drift(Drift::Binary)),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn arguments_that_are_not_text_are_config_drift() {
+    use std::os::unix::ffi::OsStringExt;
+    let scene = Scene::new("ssh-gate-bytes");
+    let args = [
+        OsString::from("-N"),
+        OsString::from_vec(b"shell\xffexample".to_vec()),
+    ];
+    assert_eq!(
+        check(&scene.dir, &args),
+        Err(GateError::Drift(Drift::Config))
+    );
+}
+
+#[test]
+fn failed_preparation_leaves_no_ready_marker() {
+    let scene = Scene::new("ssh-gate-prepare-fails");
+    assert!(scene.dir.join(DIGEST_FILE).exists());
+    // A directory where the identity goes makes its publication fail.
+    fs::remove_file(scene.dir.join(IDENTITY_FILE)).unwrap();
+    fs::create_dir(scene.dir.join(IDENTITY_FILE)).unwrap();
+    let ssh = resolve(scene.ssh.as_os_str(), &scene.bin.ctx).unwrap();
+    let err = prepare(&scene.dir, &ssh, digest::sha256(b"")).unwrap_err();
+    assert!(matches!(err, PrepareError::Publish(_)), "{err:?}");
+    assert!(
+        !scene.dir.join(DIGEST_FILE).exists(),
+        "an old digest survived"
+    );
+}
+
+#[test]
+fn digest_publication_failure_leaves_no_ready_marker() {
+    let bin = Bin::new("ssh-gate-digest-fails");
+    let ssh = resolve(bin.ssh("OpenSSH_9.9p1").as_os_str(), &bin.ctx).unwrap();
+    let dir = bin.root.join("generation");
+    fs::create_dir(&dir).unwrap();
+    fs::create_dir(dir.join(DIGEST_FILE)).unwrap();
+    // The directory at the digest's path cannot be removed as a file, so
+    // preparation stops before writing the identity.
+    let err = prepare(&dir, &ssh, digest::sha256(b"")).unwrap_err();
+    assert!(matches!(err, PrepareError::Directory(_)), "{err:?}");
+    assert!(!dir.join(IDENTITY_FILE).exists());
+}
+
+#[test]
+fn uncreatable_directory_is_refused() {
+    let bin = Bin::new("ssh-gate-no-dir");
+    let ssh = resolve(bin.ssh("OpenSSH_9.9p1").as_os_str(), &bin.ctx).unwrap();
+    let file = bin.root.join("file");
+    fs::write(&file, "").unwrap();
+    let err = prepare(&file.join("generation"), &ssh, digest::sha256(b"")).unwrap_err();
+    assert!(matches!(err, PrepareError::Directory(_)), "{err:?}");
+    assert!(
+        err.to_string()
+            .starts_with("cannot prepare the SSH gate directory")
+    );
 }
 
 #[test]

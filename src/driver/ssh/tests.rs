@@ -70,14 +70,14 @@ fn resolution_records_path_identity_and_version() {
     let bin = Bin::new("ssh-resolve");
     let ssh = bin.ssh("OpenSSH_9.9p1, test crypto");
     let resolved = resolve(ssh.as_os_str(), &bin.ctx).unwrap();
-    assert_eq!(resolved.path, ssh);
-    assert_eq!(resolved.version, "OpenSSH_9.9p1");
-    assert_eq!(resolved.identity, FileIdentity::lstat(&ssh).unwrap());
+    assert_eq!(resolved.path(), ssh);
+    assert_eq!(resolved.version(), "OpenSSH_9.9p1");
+    assert_eq!(*resolved.identity(), FileIdentity::lstat(&ssh).unwrap());
     let record = String::from_utf8(resolved.record()).unwrap();
     let want = format!(
         "path\t{}\nidentity\t{}\nversion\tOpenSSH_9.9p1\n",
         ssh.display(),
-        resolved.identity.record()
+        resolved.identity().record()
     );
     assert_eq!(record, want);
 }
@@ -165,7 +165,37 @@ fn version_older_than_7_6_is_refused() {
 fn version_7_6_is_accepted() {
     let bin = Bin::new("ssh-resolve-floor");
     let resolved = resolve(bin.ssh("OpenSSH_7.6p1 Ubuntu").as_os_str(), &bin.ctx).unwrap();
-    assert_eq!(resolved.version, "OpenSSH_7.6p1");
+    assert_eq!(resolved.version(), "OpenSSH_7.6p1");
+}
+
+#[test]
+fn a_path_with_a_newline_is_unrecordable() {
+    let bin = Bin::new("ssh-resolve-newline");
+    let dir = bin.root.join("odd\nbin");
+    fs::create_dir(&dir).unwrap();
+    chmod(&dir, 0o700);
+    let ssh = dir.join("ssh");
+    crate::test_support::write_script(&ssh, "echo OpenSSH_9.9p1 >&2\n");
+    let err = resolve(ssh.as_os_str(), &bin.ctx).unwrap_err();
+    assert!(matches!(err, ResolveError::UnrecordablePath(_)), "{err:?}");
+}
+
+#[test]
+fn oversized_version_number_is_too_old() {
+    let bin = Bin::new("ssh-resolve-oversized");
+    let ssh = bin.ssh("OpenSSH_18446744073709551610.0");
+    let err = resolve(ssh.as_os_str(), &bin.ctx).unwrap_err();
+    assert!(matches!(err, ResolveError::TooOld(_)), "{err:?}");
+}
+
+#[test]
+fn requested_command_comes_from_the_environment() {
+    crate::isolated_test!(requested_command_comes_from_the_environment, {
+        let bin = Bin::new("ssh-command-env");
+        // SAFETY: the isolated child runs this one test on one thread.
+        unsafe { std::env::set_var(COMMAND_ENV, "my-ssh") };
+        assert_eq!(command_from_env(&bin.ctx).unwrap(), "my-ssh");
+    });
 }
 
 macro_rules! versions {
@@ -188,5 +218,7 @@ versions! {
     version_without_minor: "OpenSSH_9" => None,
     version_without_digits: "OpenSSH_x.y OpenSSH_7.9" => Some(("OpenSSH_7.9", 7, 9)),
     version_absent: "Dropbear" => None,
-    version_minor_beyond_u32: "OpenSSH_7.99999999999" => Some(("OpenSSH_7.99999999999", 7, u32::MAX)),
+    version_minor_beyond_u32: "OpenSSH_7.99999999999" => Some(("OpenSSH_7.99999999999", 0, 0)),
+    version_with_empty_minor: "OpenSSH_9." => None,
+    version_with_leading_zeros: "OpenSSH_08.01" => Some(("OpenSSH_08.01", 8, 1)),
 }

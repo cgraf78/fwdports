@@ -33,6 +33,8 @@ ports! {
     no_colon_name: "web" => None,
     bracket_without_port: "[::1]" => None,
     bracket_with_empty_port: "[::1]::h:1" => None,
+    empty_first_field: ":8080:h:1" => Some(8080),
+    bracket_without_colon: "[::1]8080:h:1" => None,
 }
 
 fn id(text: &str) -> Identifier {

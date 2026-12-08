@@ -154,6 +154,12 @@ fn override_replaces_the_host() {
 }
 
 #[test]
+fn empty_override_falls_back_to_the_host() {
+    let launch = build(&basic(), &id("web"), Some("")).unwrap();
+    assert_eq!(launch.target, "shell.example.com");
+}
+
+#[test]
 fn override_is_held_to_the_same_grammar() {
     let err = build(&basic(), &id("web"), Some("-oProxyCommand=x")).unwrap_err();
     assert_eq!(err, ArgvError::UnsafeHost(id("web")));
@@ -300,6 +306,17 @@ fn publication_writes_target_then_argv() {
             0o600
         );
     }
+}
+
+#[test]
+fn failed_target_publication_publishes_no_argv() {
+    let bin = Bin::new("ssh-argv-target-fails");
+    let launch = web(&basic()).unwrap();
+    let target = bin.root.join("ssh-target");
+    fs::create_dir(&target).unwrap();
+    let argv = bin.root.join("ssh-argv");
+    assert!(launch.publish(&argv, &target).is_err());
+    assert!(!argv.exists(), "the completion marker came first");
 }
 
 #[test]

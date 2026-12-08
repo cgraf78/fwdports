@@ -55,6 +55,11 @@ points. Bash's gate was a script copied into each generation, whose
 existence marked the gate ready; here the check is a function of the
 binary, and the generation-local executable that enters it is published
 with the runner in slice 8, which decides how a gate reaches the binary.
+The digest covers what OpenSSH expands for the gate's arguments, which
+does not include a remote command or options such as `-E`, so the runner
+must pass the gate the generation's own published argv and target rather
+than arguments it receives, and must exec under umask 077 as Bash's gate
+script ran.
 
 Generation-time helpers that Bash ships as separate scripts (the SSH, ET, and
 ettun gates, the ET SSH wrapper, the built-in runner, and the Darwin session
@@ -142,8 +147,10 @@ contract was stricter in Bash than written, which the table says.
 | Synchronized panes | A Ctrl-C typed into a pane whose window had `synchronize-panes` on was copied into every pane of the window, including unrecorded ones and other ettun legs | The interrupt first turns `synchronize-panes` off for the recorded pane, in the same tmux command sequence; a stop that fails leaves it off on that pane |
 | Empty window names | `read` collapsed the empty field, so a pane in a window renamed to the empty string had no reported location | The window is reported with the name `custom`, as any other non-identifier name is |
 | SSH gate identity | The gate compared the `ssh` file's device, inode, mode, size, and whole-second modification time | It also compares the owner, the sub-second modification time, and the change time, so a replacement that restores the old metadata, or a `chmod` and back, is drift too |
-| Duplicate local ports | Built-in local forwards were compared as written, so `8080` and `08080` passed as different ports although both bind 8080 | Ports are compared as numbers (`local forward port 8080 is claimed more than once`) |
-| autossh version record | The whole `autossh -V` output was recorded, so a multi-line answer broke the one-line `version` record | The line naming autossh is recorded |
+| Duplicate local ports | Built-in local forwards were compared as written, so `8080` and `08080` passed as different ports although both bind 8080 | Ports are compared as numbers, and the diagnostic names the port in plain decimal (`local forward port 8080 is claimed more than once`, where Bash echoed `08080`) |
+| autossh version record | The whole `autossh -V` output was recorded, so a multi-line answer broke the one-line `version` record | The first line naming autossh is recorded, without trailing whitespace; output that is not UTF-8 is read lossily |
 | Unrecordable executable paths | An `ssh` or autossh path containing a newline was written into its record and split it | Resolution refuses it (`OpenSSH executable path cannot be recorded`) |
-| Dependency diagnostics | An unavailable `ssh` reported only the requested name, and an autossh that could not be inspected failed silently | The cause is reported (`OpenSSH executable is not available: ssh: executable not found`, `cannot identify autossh executable`) |
+| Dependency diagnostics | An unavailable `ssh` reported only the requested name, and an autossh that could not be inspected failed silently | The cause is reported (`OpenSSH executable is not available: ssh: executable not found`, `autossh is not available: executable not found`, `cannot identify autossh executable`) |
 | Version probes | `ssh -V`, `autossh -V`, and `ssh -G` inherited the caller's standard input | They run with no input, so a probe can never read from or block on the user's terminal |
+| Oversized OpenSSH versions | A version number too large for Bash's arithmetic wrapped to an arbitrary value, usually negative and so refused, sometimes small or positive | Any number too large to compare is refused (`OpenSSH 7.6 or newer is required`) |
+| SSH gate records and arguments | The gate followed a symlink at `ssh-identity` or `ssh-digest`, and passed arguments that are not text through to `ssh -G` | A linked record is binary drift, and an argument that is not text (the argv grammar is ASCII) is configuration drift |

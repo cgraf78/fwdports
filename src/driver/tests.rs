@@ -77,23 +77,36 @@ fn builtin_drivers_are_exactly_the_four() {
 }
 
 #[test]
-fn dependency_metadata_needs_a_trusted_owner_and_private_writes() {
-    let bin = Bin::new("driver-metadata");
+fn location_needs_private_writes() {
+    let bin = Bin::new("driver-locate-mode");
     let tool = bin.script("tool", "exit 0\n");
-    let meta = || fs::symlink_metadata(&tool).unwrap();
-    assert!(trusted_metadata(&meta(), &bin.ctx));
+    assert!(locate(tool.as_os_str(), &bin.ctx).is_ok());
     for mode in [0o720, 0o702] {
         chmod(&tool, mode);
-        assert!(!trusted_metadata(&meta(), &bin.ctx), "{mode:o}");
+        let err = locate(tool.as_os_str(), &bin.ctx).unwrap_err();
+        assert!(matches!(err, LocateError::Writable(_)), "{mode:o} {err:?}");
     }
-    chmod(&tool, 0o755);
-    let stranger = TrustContext {
-        euid: bin.ctx.euid.wrapping_add(1).max(1),
-        ..bin.ctx.clone()
-    };
-    if meta().uid() != 0 {
-        assert!(!trusted_metadata(&meta(), &stranger));
-    }
+}
+
+#[test]
+fn record_fields_follow_bash_read() {
+    let parsed: Vec<(&[u8], &[u8])> =
+        record::fields(b"path\t/a\tb\n\tkey\t\tvalue\t\nbare\n").collect();
+    let want: [(&[u8], &[u8]); 4] = [
+        (b"path", b"/a\tb"),
+        (b"key", b"value"),
+        (b"bare", b""),
+        (b"", b""),
+    ];
+    assert_eq!(parsed, want);
+}
+
+#[test]
+fn records_are_written_one_key_per_line() {
+    let mut out = Vec::new();
+    record::push(&mut out, record::PATH, b"/usr/bin/ssh");
+    record::push(&mut out, record::VERSION, b"OpenSSH_9.9p1");
+    assert_eq!(out, b"path\t/usr/bin/ssh\nversion\tOpenSSH_9.9p1\n");
 }
 
 #[test]
@@ -109,6 +122,15 @@ fn version_text_needs_success() {
     let bin = Bin::new("driver-version-fail");
     let tool = bin.script("tool", "echo 'tool 1.0'; exit 1\n");
     assert!(version_text(&tool).is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn probes_read_no_input() {
+    let bin = Bin::new("driver-probe-stdin");
+    let tool = bin.script("tool", "readlink /proc/$$/fd/0\n");
+    let output = run_captured(&tool, ["-V"]).unwrap();
+    assert_eq!(output.stdout, b"/dev/null\n");
 }
 
 #[test]

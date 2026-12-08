@@ -28,7 +28,7 @@ pub const MAX_INHERITANCE_DEPTH: usize = 20;
 /// Schema version written on the first line of a resolved profile.
 pub const RESOLVED_SCHEMA_VERSION: u32 = 1;
 /// Driver assigned to a `leg` record that names none.
-pub const DEFAULT_DRIVER: &str = "ssh";
+pub const DEFAULT_DRIVER: &str = crate::driver::SSH;
 /// Host every `loopback` check probes.
 pub const LOOPBACK_HOST: &str = "127.0.0.1";
 

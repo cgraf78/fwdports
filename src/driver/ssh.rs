@@ -5,8 +5,8 @@ pub mod argv;
 pub mod config;
 pub mod gate;
 
-use super::{shared_writable, trusted_owner, version_text};
-use crate::executable::{self, ExecutableError};
+use super::{LocateError, locate, record, version_text};
+use crate::executable::ExecutableError;
 use crate::fileio::{self, PublishError};
 use crate::trust::{FileIdentity, Platform, TrustContext};
 use std::ffi::{OsStr, OsString};
@@ -18,8 +18,8 @@ use std::path::{Path, PathBuf};
 /// platform's.
 pub const COMMAND_ENV: &str = "FWDPORTS_SSH_COMMAND";
 
-/// The oldest OpenSSH release supported, as (major, minor): 7.6 added
-/// the `-G` and option handling the generation's binding relies on.
+/// The oldest OpenSSH release accepted, as (major, minor): the floor Bash
+/// enforced.
 const MINIMUM_VERSION: (u32, u32) = (7, 6);
 
 /// No `ssh` was named and the platform has none.
@@ -70,13 +70,12 @@ pub fn command_from_env(ctx: &TrustContext) -> Result<OsString, NoStockSsh> {
 /// A resolved OpenSSH executable: the canonical path, the identity of the
 /// file there, and the version it reported.
 #[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Only [`resolve`] makes one, so its path always fits its record.
 pub struct Openssh {
-    /// The canonical path.
-    pub path: PathBuf,
-    /// The file's identity when it was resolved.
-    pub identity: FileIdentity,
-    /// The version text, such as `OpenSSH_9.9p1`.
-    pub version: String,
+    path: PathBuf,
+    identity: FileIdentity,
+    version: String,
 }
 
 /// Why OpenSSH could not be resolved.
@@ -144,18 +143,13 @@ impl std::error::Error for ResolveError {}
 /// Resolve `requested` (a name searched on `PATH`, or a path) to a trusted
 /// OpenSSH 7.6 or newer.
 pub fn resolve(requested: &OsStr, ctx: &TrustContext) -> Result<Openssh, ResolveError> {
-    let path = executable::resolve(requested, ctx)
-        .map_err(|err| ResolveError::Unavailable(requested.to_owned(), err))?;
-    if !recordable(&path) {
-        return Err(ResolveError::UnrecordablePath(path));
-    }
-    let meta = fs::symlink_metadata(&path).map_err(|_| ResolveError::Unidentified(path.clone()))?;
-    if !trusted_owner(&meta, ctx) {
-        return Err(ResolveError::UntrustedOwner(path));
-    }
-    if shared_writable(&meta) {
-        return Err(ResolveError::Writable(path));
-    }
+    let (path, meta) = locate(requested, ctx).map_err(|err| match err {
+        LocateError::Unavailable(err) => ResolveError::Unavailable(requested.to_owned(), err),
+        LocateError::Unrecordable(path) => ResolveError::UnrecordablePath(path),
+        LocateError::Unidentified(path) => ResolveError::Unidentified(path),
+        LocateError::UntrustedOwner(path) => ResolveError::UntrustedOwner(path),
+        LocateError::Writable(path) => ResolveError::Writable(path),
+    })?;
     let text = version_text(&path).map_err(|_| ResolveError::VersionQuery(path.clone()))?;
     let Some((version, major, minor)) = openssh_version(&text) else {
         return Err(ResolveError::UnrecognizedVersion(path));
@@ -170,13 +164,10 @@ pub fn resolve(requested: &OsStr, ctx: &TrustContext) -> Result<Openssh, Resolve
     })
 }
 
-/// Whether a path fits one tab-separated record line.
-fn recordable(path: &Path) -> bool {
-    !path.as_os_str().as_encoded_bytes().contains(&b'\n')
-}
-
 /// The first `OpenSSH_MAJOR.MINOR...` token in `text`, up to whitespace or
-/// a comma, with its major and minor numbers.
+/// a comma, with its major and minor numbers. A number too large to
+/// compare reads as 0.0, so it is refused as too old: Bash's arithmetic
+/// wrapped it, typically negative.
 fn openssh_version(text: &str) -> Option<(String, u32, u32)> {
     let mut rest = text;
     while let Some(at) = rest.find("OpenSSH_") {
@@ -191,10 +182,9 @@ fn openssh_version(text: &str) -> Option<(String, u32, u32)> {
             .map(split_digits)
             .filter(|(minor, _)| !minor.is_empty());
         if let (false, Some((minor, _))) = (major.is_empty(), minor) {
-            // Saturated: a number too large for u32 is still "new enough",
-            // and Bash's arithmetic would not have rejected it either.
-            let parse = |s: &str| s.parse().unwrap_or(u32::MAX);
-            return Some((token.to_owned(), parse(major), parse(minor)));
+            let numbers = major.parse().ok().zip(minor.parse().ok());
+            let (major, minor) = numbers.unwrap_or((0, 0));
+            return Some((token.to_owned(), major, minor));
         }
         rest = &rest[at + "OpenSSH_".len()..];
     }
@@ -210,19 +200,36 @@ fn split_digits(text: &str) -> (&str, &str) {
 }
 
 impl Openssh {
+    /// The canonical path.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The file's identity when it was resolved.
+    pub fn identity(&self) -> &FileIdentity {
+        &self.identity
+    }
+
+    /// The version text, such as `OpenSSH_9.9p1`.
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
     /// The record Bash wrote as `ssh-source`: `path`, `identity`, and
     /// `version` lines. The path is written as its raw bytes.
     pub fn record(&self) -> Vec<u8> {
-        let mut out = b"path\t".to_vec();
-        out.extend_from_slice(self.path.as_os_str().as_encoded_bytes());
-        out.extend_from_slice(
-            format!(
-                "\nidentity\t{}\nversion\t{}\n",
-                self.identity.record(),
-                self.version
-            )
-            .as_bytes(),
+        let mut out = Vec::new();
+        record::push(
+            &mut out,
+            record::PATH,
+            self.path.as_os_str().as_encoded_bytes(),
         );
+        record::push(
+            &mut out,
+            record::IDENTITY,
+            self.identity.record().as_bytes(),
+        );
+        record::push(&mut out, record::VERSION, self.version.as_bytes());
         out
     }
 

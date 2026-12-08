@@ -6,12 +6,13 @@ pub mod autossh;
 pub mod ports;
 pub mod ssh;
 
+use crate::executable::{self, ExecutableError};
 use crate::trust::TrustContext;
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 /// The OpenSSH driver.
@@ -34,26 +35,99 @@ pub fn is_builtin(driver: &str) -> bool {
     BUILTIN.contains(&driver)
 }
 
-/// Whether a dependency executable is owned by root or the effective UID.
-fn trusted_owner(meta: &fs::Metadata, ctx: &TrustContext) -> bool {
-    meta.uid() == 0 || meta.uid() == ctx.euid
+/// Why a dependency executable was not located, in the order the checks
+/// run. Each driver words these in its own diagnostics.
+#[derive(Debug)]
+enum LocateError {
+    /// The requested executable cannot be found, or its ancestors are not
+    /// trusted.
+    Unavailable(ExecutableError),
+    /// The path cannot be written in a line-oriented record.
+    Unrecordable(PathBuf),
+    /// The executable cannot be inspected.
+    Unidentified(PathBuf),
+    /// The executable is owned by someone other than root or the user.
+    UntrustedOwner(PathBuf),
+    /// The executable is writable by group or other.
+    Writable(PathBuf),
 }
 
-/// Whether a dependency executable is writable by group or other.
-fn shared_writable(meta: &fs::Metadata) -> bool {
-    meta.mode() & 0o022 != 0
+/// The canonical path of the dependency executable `requested` names, and
+/// its metadata, once its ancestors, owner, and mode are trusted.
+fn locate(requested: &OsStr, ctx: &TrustContext) -> Result<(PathBuf, fs::Metadata), LocateError> {
+    let path = executable::resolve(requested, ctx).map_err(LocateError::Unavailable)?;
+    if !record::recordable(&path) {
+        return Err(LocateError::Unrecordable(path));
+    }
+    let Ok(meta) = fs::symlink_metadata(&path) else {
+        return Err(LocateError::Unidentified(path));
+    };
+    if meta.uid() != 0 && meta.uid() != ctx.euid {
+        return Err(LocateError::UntrustedOwner(path));
+    }
+    if meta.mode() & 0o022 != 0 {
+        return Err(LocateError::Writable(path));
+    }
+    Ok((path, meta))
 }
 
-/// Whether a dependency executable's metadata is trusted. (Its ancestors
-/// were checked when it was resolved.)
-fn trusted_metadata(meta: &fs::Metadata, ctx: &TrustContext) -> bool {
-    trusted_owner(meta, ctx) && !shared_writable(meta)
+/// The tab-separated records a resolved dependency is written as, and
+/// their reading: one owner for the keys and the line format that the
+/// resolvers write and the SSH gate reads back.
+mod record {
+    use std::path::Path;
+
+    /// The canonical executable path.
+    pub const PATH: &str = "path";
+    /// The executable's file identity.
+    pub const IDENTITY: &str = "identity";
+    /// The version the executable reported.
+    pub const VERSION: &str = "version";
+
+    /// Whether a path fits one record line.
+    pub fn recordable(path: &Path) -> bool {
+        !path.as_os_str().as_encoded_bytes().contains(&b'\n')
+    }
+
+    /// `KEY<TAB>VALUE<LF>` appended to `out`.
+    pub fn push(out: &mut Vec<u8>, key: &str, value: &[u8]) {
+        out.extend_from_slice(key.as_bytes());
+        out.push(b'\t');
+        out.extend_from_slice(value);
+        out.push(b'\n');
+    }
+
+    /// Each line's key and value as Bash's `IFS=$'\t' read -r kind value`
+    /// split them: surrounding tabs trimmed, the key ending at the first
+    /// tab run, and the value the rest. A line without a tab is a key with
+    /// an empty value.
+    pub fn fields(bytes: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+        bytes.split(|b| *b == b'\n').map(|line| {
+            let line = trim_tabs(line);
+            match line.iter().position(|b| *b == b'\t') {
+                Some(at) => (&line[..at], trim_tabs(&line[at..])),
+                None => (line, &line[line.len()..]),
+            }
+        })
+    }
+
+    fn trim_tabs(bytes: &[u8]) -> &[u8] {
+        let start = bytes
+            .iter()
+            .position(|b| *b != b'\t')
+            .unwrap_or(bytes.len());
+        let end = bytes
+            .iter()
+            .rposition(|b| *b != b'\t')
+            .map_or(start, |i| i + 1);
+        &bytes[start..end.max(start)]
+    }
 }
 
 /// What `PATH -V` printed, stdout then stderr, when it exits zero. Tools
 /// print their version on either stream (OpenSSH on stderr), and Bash
-/// read both together; the order does not matter to the searches made
-/// over it.
+/// read both together. Bash interleaved them as written; a caller that
+/// takes the first matching line sees stdout's lines first.
 fn version_text(path: &Path) -> io::Result<String> {
     let output = run_captured(path, [OsStr::new("-V")])?;
     if !output.status.success() {

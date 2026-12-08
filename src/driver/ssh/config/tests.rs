@@ -133,6 +133,12 @@ ambient! {
     proxy_command_is_refused_for_et_proxy: "proxycommand nc %h %p", Policy::EtProxy => Some(Ambient::ProxyCommand),
     proxy_command_passes_for_ssh: "proxycommand nc %h %p", Policy::Ssh => None,
     indented_keyword_is_still_read: "  remotecommand  uptime  ", Policy::Ssh => Some(Ambient::RemoteCommand),
+    setenv_is_refused_for_et: "setenv A=1", Policy::Et => Some(Ambient::SetEnv),
+    proxy_command_is_refused_for_et: "proxycommand nc %h %p", Policy::Et => Some(Ambient::ProxyCommand),
+    proxy_command_none_passes_for_et: "proxycommand none", Policy::Et => None,
+    agent_forwarding_is_refused_for_et_proxy: "forwardagent yes", Policy::EtProxy => Some(Ambient::AgentForwarding),
+    bare_remote_command_is_refused: "remotecommand", Policy::Ssh => Some(Ambient::RemoteCommand),
+    remote_command_none_with_carriage_return_is_refused: "remotecommand none\r", Policy::Ssh => Some(Ambient::RemoteCommand),
 }
 
 #[test]
@@ -152,6 +158,38 @@ fn full_expansion_failure_is_refused() {
     );
     let err = effective_digest(&ssh, "h", &argv(&["-L", "1:h:1"]), Policy::Ssh).unwrap_err();
     assert_eq!(err.to_string(), "OpenSSH effective configuration failed");
+}
+
+#[test]
+fn without_forwards_openssh_runs_once() {
+    let bin = Bin::new("ssh-config-once");
+    bin.set_effective("user u\n");
+    let ssh = bin.script(
+        "ssh",
+        &format!(
+            "echo run >>'{}/runs'; cat '{}/effective'\n",
+            bin.root.display(),
+            bin.root.display()
+        ),
+    );
+    // The readiness probe ran it once already.
+    fs::remove_file(bin.root.join("runs")).unwrap();
+    effective_digest(&ssh, "h", &argv(&["-N", "-T"]), Policy::Ssh).unwrap();
+    let runs = fs::read_to_string(bin.root.join("runs")).unwrap();
+    assert_eq!(runs.lines().count(), 1);
+}
+
+#[test]
+fn a_directory_or_plain_file_is_unusable() {
+    let bin = Bin::new("ssh-config-unusable-kinds");
+    let dir = bin.root.join("dir");
+    fs::create_dir(&dir).unwrap();
+    let plain = bin.root.join("plain");
+    fs::write(&plain, "").unwrap();
+    for ssh in [dir, plain] {
+        let err = effective_digest(&ssh, "h", &[], Policy::Ssh).unwrap_err();
+        assert_eq!(err, ConfigError::Unavailable, "{}", ssh.display());
+    }
 }
 
 #[test]

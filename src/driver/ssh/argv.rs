@@ -184,7 +184,11 @@ pub fn build(
     if !matches!(driver, Some(SSH | AUTOSSH)) {
         return Err(ArgvError::NotSsh(leg.clone()));
     }
-    let target = target_override.or(host).unwrap_or("");
+    // An empty override is no override, as Bash's `-n` test treated it.
+    let target = target_override
+        .filter(|t| !t.is_empty())
+        .or(host)
+        .unwrap_or("");
     if !safe_target(target) {
         return Err(ArgvError::UnsafeHost(leg.clone()));
     }

@@ -965,3 +965,49 @@ fn real_system_chain_is_trusted() {
         Ok(())
     );
 }
+
+#[test]
+fn identity_record_changes_with_every_compared_field() {
+    let base = FileIdentity {
+        uid: 1000,
+        mode: 0o755,
+        dev: 66,
+        ino: 4242,
+        size: 1024,
+        mtime: (1_700_000_000, 5),
+        ctime: (1_700_000_001, 7),
+    };
+    assert_eq!(
+        base.record(),
+        "66:4242:755:1024:1700000000.5:1700000001.7:1000"
+    );
+    let variants = [
+        FileIdentity { uid: 0, ..base },
+        FileIdentity {
+            mode: 0o750,
+            ..base
+        },
+        FileIdentity { dev: 67, ..base },
+        FileIdentity { ino: 4243, ..base },
+        FileIdentity { size: 1025, ..base },
+        FileIdentity {
+            mtime: (1_700_000_000, 6),
+            ..base
+        },
+        FileIdentity {
+            mtime: (1_700_000_002, 5),
+            ..base
+        },
+        FileIdentity {
+            ctime: (1_700_000_001, 8),
+            ..base
+        },
+        FileIdentity {
+            ctime: (1_700_000_003, 7),
+            ..base
+        },
+    ];
+    for variant in variants {
+        assert_ne!(variant.record(), base.record(), "{variant:?}");
+    }
+}

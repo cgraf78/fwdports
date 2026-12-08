@@ -1,13 +1,12 @@
 //! The autossh driver's own dependency: the autossh executable that
 //! supervises the gated OpenSSH launch.
 
-use super::{trusted_metadata, version_text};
-use crate::executable::{self, ExecutableError};
+use super::{LocateError, locate, record, version_text};
+use crate::executable::ExecutableError;
 use crate::fileio::{self, PublishError};
 use crate::trust::TrustContext;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 /// The environment variable that names the autossh to run.
@@ -18,11 +17,11 @@ pub const DEFAULT_COMMAND: &str = "autossh";
 
 /// A resolved autossh executable.
 #[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Only [`resolve`] makes one, so its path always fits its record.
 pub struct Autossh {
-    /// The canonical path.
-    pub path: PathBuf,
-    /// The version line it reported.
-    pub version: String,
+    path: PathBuf,
+    version: String,
 }
 
 /// Why autossh could not be resolved.
@@ -68,14 +67,14 @@ pub fn command_from_env() -> OsString {
 /// Resolve `requested` to a trusted autossh. Only an explicitly selected
 /// executable is used: nothing falls back to another name.
 pub fn resolve(requested: &OsStr, ctx: &TrustContext) -> Result<Autossh, ResolveError> {
-    let path = executable::resolve(requested, ctx).map_err(ResolveError::Unavailable)?;
-    if path.as_os_str().as_encoded_bytes().contains(&b'\n') {
-        return Err(ResolveError::UnrecordablePath);
-    }
-    let meta = fs::symlink_metadata(&path).map_err(|_| ResolveError::Unidentified)?;
-    if !trusted_metadata(&meta, ctx) {
-        return Err(ResolveError::UntrustedMetadata);
-    }
+    let (path, _) = locate(requested, ctx).map_err(|err| match err {
+        LocateError::Unavailable(err) => ResolveError::Unavailable(err),
+        LocateError::Unrecordable(_) => ResolveError::UnrecordablePath,
+        LocateError::Unidentified(_) => ResolveError::Unidentified,
+        LocateError::UntrustedOwner(_) | LocateError::Writable(_) => {
+            ResolveError::UntrustedMetadata
+        }
+    })?;
     let text = version_text(&path).map_err(|_| ResolveError::VersionQuery)?;
     // Bash recorded the whole output, so a multi-line answer broke its
     // one-line record; the line naming autossh is what identifies it.
@@ -90,12 +89,26 @@ pub fn resolve(requested: &OsStr, ctx: &TrustContext) -> Result<Autossh, Resolve
 }
 
 impl Autossh {
+    /// The canonical path.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The version line it reported.
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
     /// The record Bash wrote as `autossh-source`: `path` and `version`
     /// lines, the path as its raw bytes.
     pub fn record(&self) -> Vec<u8> {
-        let mut out = b"path\t".to_vec();
-        out.extend_from_slice(self.path.as_os_str().as_encoded_bytes());
-        out.extend_from_slice(format!("\nversion\t{}\n", self.version).as_bytes());
+        let mut out = Vec::new();
+        record::push(
+            &mut out,
+            record::PATH,
+            self.path.as_os_str().as_encoded_bytes(),
+        );
+        record::push(&mut out, record::VERSION, self.version.as_bytes());
         out
     }
 

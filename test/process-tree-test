@@ -1714,27 +1714,63 @@ ettun_runner_force_case() {
   kill_test_server "$PROC_SOCKET"
 }
 
+retire_ettun_fixture_leader() {
+  local attempt=0 verify_status=0 records=''
+
+  # The fixture's TERM trap exits its verified pane leader, but the worker
+  # deliberately lives in a separate process group in the same session.
+  # Start the assertion after tmux sees that exact pane as gone rather than
+  # racing the two production Ctrl-C requests against Bash's exit timing.
+  fwdports_tmux_verify_pane "$TMUX_BIN" "$PROC_SOCKET" "$PROC_GENERATION" \
+    "$PROC_DIGEST" "$PROC_EVIDENCE" || return 1
+  command kill -TERM -- "$PROC_LEADER" || return 1
+  while [[ $attempt -lt 200 ]]; do
+    verify_status=0
+    fwdports_tmux_verify_pane "$TMUX_BIN" "$PROC_SOCKET" "$PROC_GENERATION" \
+      "$PROC_DIGEST" "$PROC_EVIDENCE" 2>/dev/null || verify_status=$?
+    if [[ $verify_status -eq 1 && -s $PROC_LEADER_MARKER ]] &&
+      records=$(_fwdports_process_session_live_records "$PROC_SID" "$PROC_EVIDENCE") &&
+      [[ $'\n'$records == *$'\n'"$PROC_CHILD"$'\t'* ]]; then
+      return 0
+    fi
+    sleep 0.01
+    attempt=$((attempt + 1))
+  done
+  printf 'fixture did not reach a dead pane with a live session member (pane status %s, records %q)\n' \
+    "$verify_status" "$records" >&2
+  return 1
+}
+
 ettun_session_survivor_case() {
-  local tmp output error status worker_alive=0
+  local tmp output error status diagnostic state worker_alive=0
   tmp=$(_tmpdir) || return 1
   termination_fixture "$tmp" ettun-leak || return 1
   output=$tmp/output
   error=$tmp/error
 
-  set +e
-  fwdports_tmux_terminate_pane "$TMUX_BIN" "$PROC_SOCKET" "$PROC_ROOT" \
-    active "$PROC_GENERATION" "$PROC_DIGEST" "$PROC_EVIDENCE" \
-    3 0.02 ettun-session >"$output" 2>"$error"
-  status=$?
-  set -e
-  kill -0 "$PROC_CHILD" 2>/dev/null && worker_alive=1
+  if retire_ettun_fixture_leader 2>"$error"; then
+    status=0
+    fwdports_tmux_terminate_pane "$TMUX_BIN" "$PROC_SOCKET" "$PROC_ROOT" \
+      active "$PROC_GENERATION" "$PROC_DIGEST" "$PROC_EVIDENCE" \
+      3 0.02 ettun-session >"$output" 2>"$error" || status=$?
+    if state=$(LC_ALL=C ps -o stat= -p "$PROC_CHILD" 2>/dev/null); then
+      state=${state//[[:space:]]/}
+      [[ -n $state && $state != [ZX]* ]] && worker_alive=1
+    fi
 
-  _assert_exit "ettun session cleanup: surviving worker fails closed" 74 \
-    "$status"
-  _assert_eq "ettun session cleanup: does not guess at survivor ownership" 1 \
-    "$worker_alive"
-  _assert_contains "ettun session cleanup: retained state is actionable" \
-    "recorded session remains" "$(<"$error")"
+    _assert_exit "ettun session cleanup: surviving worker fails closed" 74 \
+      "$status"
+    _assert_eq "ettun session cleanup: does not guess at survivor ownership" 1 \
+      "$worker_alive"
+    diagnostic=$(<"$error")
+    if [[ $diagnostic == *'recorded session remains'* ]]; then
+      _pass "ettun session cleanup: retained state is actionable"
+    else
+      _fail "ettun session cleanup: expected 'recorded session remains', got '${diagnostic:-<empty>}'"
+    fi
+  else
+    _fail "ettun session cleanup: could not establish the survivor fixture ($(<"$error"))"
+  fi
 
   kill -KILL -- "-$PROC_CHILD" 2>/dev/null || true
   kill_test_server "$PROC_SOCKET"

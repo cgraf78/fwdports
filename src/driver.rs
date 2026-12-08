@@ -168,6 +168,7 @@ fn vet(meta: &fs::Metadata, ctx: &TrustContext) -> Result<(), Vetting> {
 /// their reading: one owner for the keys and the line format that the
 /// resolvers write and the SSH gate reads back.
 mod record {
+    use crate::digest::{self, Sha256};
     use crate::trust::{self, FileIdentity};
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
@@ -237,6 +238,18 @@ mod record {
         path.is_file()
             && trust::is_executable(path)
             && FileIdentity::lstat(path).is_ok_and(|now| now.record() == identity)
+    }
+
+    /// The absolute executable and digest only if the published identity
+    /// and bytes still match on this launch attempt.
+    pub fn verified(file: &Path) -> Option<(PathBuf, Sha256)> {
+        let (path, identity, digest) = executable(file)?;
+        let expected = Sha256::from_hex(&digest?)?;
+        (path.is_absolute()
+            && unchanged(&path, &identity)
+            && digest::sha256_file(&path).ok()? == expected
+            && unchanged(&path, &identity))
+        .then_some((path, expected))
     }
 
     fn trim_tabs(bytes: &[u8]) -> &[u8] {

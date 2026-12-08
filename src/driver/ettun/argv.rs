@@ -8,9 +8,9 @@ use crate::driver::{ForwardKind, driver};
 use std::fmt;
 
 const TRANSPORT: &str = "transport";
-const LOCAL: &str = "--local";
-const REVERSE: &str = "--reverse";
-const JUMP: &str = "--jump-host";
+pub(super) const LOCAL: &str = "--local";
+pub(super) const REVERSE: &str = "--reverse";
+pub(super) const JUMP: &str = "--jump-host";
 
 #[derive(Debug)]
 enum Reason {
@@ -196,7 +196,7 @@ fn checked_forward(spec: &str, dir: ForwardKind) -> Result<Forward<'_>, Reason> 
     Ok(forward)
 }
 
-fn host_token(host: &str, extra: &[u8]) -> bool {
+pub(super) fn host_token(host: &str, extra: &[u8]) -> bool {
     let mut bytes = host.bytes();
     bytes
         .next()

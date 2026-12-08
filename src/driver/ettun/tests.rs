@@ -55,6 +55,132 @@ fn malformed_adapter_capabilities_do_not_become_a_legacy_empty_record() {
     }
 }
 
+#[test]
+fn prepare_publishes_a_custom_adapter_as_a_pinned_foreground_dependency() {
+    use super::{dependencies, files, prepare};
+    use crate::digest::sha256_file;
+    use crate::driver::{Commands, listeners::Tools, tests::Bin};
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin = Bin::new("ettun-prepare-adapter");
+    let engine = bin.script(
+        "engine",
+        "printf '%s\\n' 'Usage: ettun VIA LOCAL_PORT TARGET TARGET_PORT' \
+         'Provider contract: remote-port-slot-v1' 'ettun VIA [--jump-host JUMP_HOST]'\n",
+    );
+    let adapter = bin.script(
+        "adapter",
+        "case $1 in --fwdports-validate) exit 0 ;; \
+         --ettun-capabilities) printf '%s\\n' connect-v2 fwdports-prepare-v1 ;; \
+         --fwdports-prepare-v1) exit 72 ;; *) exit 64 ;; esac\n",
+    );
+    let runtime = bin.root.join("leg");
+    fs::create_dir(&runtime).unwrap();
+    let profile = profile(&format!(
+        "{REMOTE}set relay transport {}\n",
+        adapter.display()
+    ));
+    let leg = Identifier::parse("relay").unwrap();
+    let manifest = bin.root.join("manifest");
+    let canonical = profile.to_canonical();
+    fs::write(&manifest, &canonical).unwrap();
+    let hash = sha256_file(&manifest).unwrap();
+    let prepared = prepare::prepare(
+        prepare::Request {
+            records: &profile.records,
+            leg: &leg,
+            override_host: None,
+        },
+        &hash,
+        &runtime,
+        &dependencies::Commands {
+            engine: engine.into(),
+            et: "unused-missing-et".into(),
+        },
+        &Commands::from_env(),
+        &bin.ctx,
+        &Tools::from_env(&bin.ctx),
+    )
+    .unwrap();
+    assert!(!prepared.stock_et());
+    assert_eq!(
+        fs::read(runtime.join(files::ARGV)).unwrap(),
+        b"edge\n--reverse\n2222\nreverse.example\n22\n"
+    );
+    assert_eq!(
+        fs::read(runtime.join(files::ADAPTER_CAPABILITIES)).unwrap(),
+        b"connect-v2\nfwdports-prepare-v1\n"
+    );
+    assert_eq!(
+        fs::metadata(runtime.join(files::ADAPTER))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert!(!runtime.join(files::ET_SOURCE).exists());
+    assert_eq!(
+        prepare::interactive(&manifest, &leg, &runtime)
+            .unwrap()
+            .unwrap()
+            .code(),
+        Some(72)
+    );
+    let command = super::gate::launch(&runtime).unwrap();
+    assert_eq!(
+        command.get_program(),
+        runtime.join(files::ENGINE).as_os_str()
+    );
+    assert_eq!(
+        command.get_args().collect::<Vec<_>>(),
+        ["edge", "--reverse", "2222", "reverse.example", "22"]
+    );
+    assert!(command.get_envs().any(|(key, value)| {
+        key == dependencies::TRANSPORT_ENV
+            && value == Some(runtime.join(files::ADAPTER).as_os_str())
+    }));
+    fs::write(
+        runtime.join(files::ARGV),
+        b"edge\n--reverse\n--help\nreverse.example\n22\n",
+    )
+    .unwrap();
+    assert_eq!(super::gate::launch(&runtime).unwrap_err().exit_code(), 78);
+    assert_eq!(
+        fs::read_to_string(runtime.join(files::DRIFT)).unwrap(),
+        "ettun-generation-drift\n"
+    );
+}
+
+#[test]
+fn stock_et_accepts_only_bound_dynamic_arguments_in_reviewed_positions() {
+    use super::gate::allowed_et_args;
+    use std::ffi::OsString;
+    let args = |list: &[&str]| list.iter().map(OsString::from).collect::<Vec<_>>();
+    let direct = args(&[
+        "--no-terminal",
+        "--no-persist",
+        "--keepalive",
+        "5",
+        "--terminal-path",
+        "env NO_TMUX=1 etterminal",
+        "--tunnel",
+        "31001:31001",
+        "--command",
+        "command",
+        "edge",
+    ]);
+    assert!(allowed_et_args(&direct, "edge", None));
+    assert!(!allowed_et_args(&direct, "other", None));
+    assert!(!allowed_et_args(&direct, "edge", Some("jump")));
+    let mut routed = args(&["--jumphost", "jump"]);
+    routed.extend(direct);
+    assert!(allowed_et_args(&routed, "edge", Some("jump")));
+    assert!(!allowed_et_args(&routed, "edge", Some("different-jump")));
+    routed[9] = "--another-option".into();
+    assert!(!allowed_et_args(&routed, "edge", Some("jump")));
+}
+
 fn profile(extra: &str) -> ResolvedProfile {
     let root = test_dir("ettun-argv");
     let config = root.join("profiles.conf");

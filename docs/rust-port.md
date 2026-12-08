@@ -83,10 +83,13 @@ ettun gates, the ET SSH wrapper, the built-in runner, and the Darwin session
 enumerator) become internal modes of the one binary. They are not a public
 interface.
 
-The generation keeps one private copy of the binary that prepared it. Each
-leg's runner and its gate entry points are hardlinks to that image, published
-before the leg's `driver-kind` record. Replacing the installed command therefore
-cannot change a running generation's launch behavior. The runner is passed
+The generation pins the binary that prepared it and publishes each leg's
+runner and gates before the leg's `driver-kind` record. Desktop systems use
+hardlinks. Android's app policy blocks them, so Termux uses private regular
+copies and verifies their bytes against the pinned file. The entries must
+keep their own executable names so ET can reach the SSH bootstrap shim.
+Replacing the installed command therefore cannot change a running
+generation's launch behavior. The runner is passed
 to tmux as direct argv, supervises one child for SSH, autossh, and ET, and
 replaces itself for ettun so the actual tunnel retains the pane's PID and tty.
 

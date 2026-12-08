@@ -3,9 +3,21 @@ use crate::digest;
 use crate::runtime::{generation, root};
 use crate::test_support::{test_dir, write_script};
 use crate::tmux::PaneId;
-use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use crate::trust::RecordViolation;
+use std::fs::{self, DirBuilder};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
 use std::process::{Command, ExitStatus};
+
+/// The Bash fixtures protect each directory that participates in trust.
+/// Request the same mode for every ancestor we create, even if the emulator
+/// or the test caller allows group/other writes in its umask.
+fn private_tree(path: &Path) {
+    DirBuilder::new()
+        .mode(PRIVATE_DIR_MODE)
+        .recursive(true)
+        .create(path)
+        .unwrap();
+}
 
 struct Fixture {
     home: PathBuf,
@@ -18,8 +30,11 @@ impl Fixture {
     /// A real, isolated configuration tree with the driver installed.
     fn new() -> Self {
         let home = test_dir("external").canonicalize().unwrap();
+        // The shared scratch helper does not constrain the mode of HOME;
+        // symlink tests use it as a real trust anchor, not merely a temp dir.
+        fs::set_permissions(&home, fs::Permissions::from_mode(PRIVATE_DIR_MODE)).unwrap();
         let config = home.join(".config/fwdports");
-        fs::create_dir_all(config.join("drivers.d")).unwrap();
+        private_tree(&config.join("drivers.d"));
         let fixture = Self {
             home,
             config,
@@ -86,13 +101,14 @@ fn discovers_the_configured_executable() {
 fn rejects_a_writable_executable() {
     let fixture = Fixture::new();
     fs::set_permissions(fixture.source(), fs::Permissions::from_mode(0o777)).unwrap();
-    assert!(
-        fixture
-            .discover(None)
-            .unwrap_err()
-            .to_string()
-            .contains("untrusted")
-    );
+    assert!(matches!(
+        fixture.discover(None),
+        Err(Error::Trust(TrustError::UntrustedNode(
+            NodeRole::Path,
+            path,
+            RecordViolation::UntrustedWrite,
+        ))) if path == fixture.source()
+    ));
 }
 
 #[test]
@@ -115,7 +131,7 @@ fn keeps_the_visible_link_for_a_trusted_managed_executable() {
     let target = fixture
         .home
         .join(".dotfiles-overlay/home/.config/fwdports/drivers.d/example");
-    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    private_tree(target.parent().unwrap());
     fs::rename(fixture.source(), &target).unwrap();
     symlink(
         "../../../.dotfiles-overlay/home/.config/fwdports/drivers.d/example",
@@ -158,7 +174,7 @@ fn rejects_a_symlinked_driver_directory() {
 fn snapshots_a_managed_symlink_and_compares_the_target_bytes() {
     let fixture = Fixture::new();
     let target = fixture.home.join("overlay/example");
-    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    private_tree(target.parent().unwrap());
     fs::rename(fixture.source(), &target).unwrap();
     symlink(&target, fixture.source()).unwrap();
     let generation = fixture.generation();
@@ -359,7 +375,7 @@ fn failed_digest_publication_discards_only_the_new_executable() {
     let generation = fixture.generation();
     let drivers = generation.join("drivers");
     let digest = drivers.join("example.digest");
-    fs::create_dir_all(&digest).unwrap();
+    private_tree(&digest);
     let err = fixture.snapshot(&generation, None).unwrap_err();
     assert!(
         err.to_string()
@@ -400,7 +416,7 @@ printf '%s:%s:%s\n' "$1" "$#" "${5-unset}" >>"$4/events"
     let manifest = generation.join("manifest");
     let leg = Identifier::parse("fixture").unwrap();
     let runtime = generation.join("legs/fixture");
-    fs::create_dir_all(&runtime).unwrap();
+    private_tree(&runtime);
     (driver, manifest, leg, runtime)
 }
 

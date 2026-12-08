@@ -2,7 +2,6 @@
 
 [![Tests](https://github.com/cgraf78/fwdports/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/cgraf78/fwdports/actions/workflows/test.yml?query=branch%3Amain)
 [![License](https://img.shields.io/badge/license-MIT-67ac09)](LICENSE)
-[![Bash](https://img.shields.io/badge/bash-%3E%3D3.2-blue)](#requirements)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20WSL%20%7C%20Termux-lightgrey)](#requirements)
 
 `fwdports` keeps the port forwards you depend on declared in one config file
@@ -21,33 +20,42 @@ each checked local port accepts connections.
 
 ## Install
 
-Native release archives contain a ready-to-run `bin/fwdports` and do not need
-the Bash modules below. See [native releases](docs/release.md) for archive
-verification and the transition from a checkout install.
-
-The checkout installer still installs the Bash command during the release
-transition:
-
 ```bash
 curl -fsSL https://raw.githubusercontent.com/cgraf78/fwdports/main/install.sh | bash
 ```
 
-The installer maintains a checkout under
-`${XDG_DATA_HOME:-$HOME/.local/share}/cgraf78/checkouts/fwdports` and publishes
-one symlink at `${PREFIX:-$HOME/.local}/bin/fwdports`. The command and its
-`lib/fwdports` modules therefore always come from the same revision; there is
-no copied library tree that can drift from the executable.
+The installer selects a native archive from the
+[GitHub releases](https://github.com/cgraf78/fwdports/releases), verifies its
+SHA-256 checksum, and publishes a command link at `$HOME/.local/bin/fwdports`
+or `$PREFIX/bin/fwdports` on Termux. The release lives under the installer's
+private directory in `${XDG_DATA_HOME:-$HOME/.local/share}/cgraf78`. Rerun
+the same command to update. Pass `--version TAG` to install a specific
+release, or `--bin-dir /absolute/path` to select a different command directory.
+With a supported, authenticated GitHub CLI, online installs also verify the
+release attestation. Pass `--require-attestation` to require that check.
 
-To own the checkout yourself:
+For a local or offline archive, pass `--archive PATH` and keep its
+`PATH.sha256` sidecar alongside it. Use only an archive you trust. To install
+from a source checkout instead, build the binary with Cargo:
 
 ```bash
 git clone https://github.com/cgraf78/fwdports.git
 cd fwdports
-bash install.sh
+cargo install --locked --path .
 ```
 
-The installer may retarget an existing symlink, but it refuses to replace a
-real file or directory. `BIN_DIR` selects an explicit command destination.
+### Upgrade from the Bash checkout
+
+Run `fwdports stop` with the old command before switching. The native
+command recognizes the configuration but does not adopt a live Bash
+generation. If only the native command is available, `fwdports start --force`
+explicitly replaces the old generation after checking the replacement's
+dependencies. The standalone installer refuses to replace an independently
+managed command link, including one from the old checkout.
+If you installed from the checkout yourself, move its command link aside
+after checking its target, or choose a separate `--bin-dir`. If Shdeps
+manages the command, update it through Shdeps instead of running this
+installer over its paths.
 
 ## Configuration
 
@@ -102,13 +110,13 @@ state is a no-churn success while the generation is live and its checks pass.
 A dead generation, dead controller, or restart-policy health failure is
 replaced sequentially; `preserve` keeps a still-live degraded generation.
 A differing configuration requires `--force`, which checks the replacement
-dependencies first, then unconditionally tears down and rebuilds: stale
-pointers and generations are cleared without validation, any residual session
-under the owned name is killed, and listeners on the desired local-forward
-ports are evicted before the replacement starts. A matching configuration
-under `--force` rebuilds as well. Two generations never overlap. Where the
-platform exposes no way to identify a listener owner (Android), force
-refuses loudly instead of rebuilding into the conflict.
+dependencies first, then deliberately resets the configured private scope.
+It stops a residual session only when it can establish ownership, retires
+stale generation state, and evicts listeners on the desired local-forward
+ports only after revalidating their process identity. A matching
+configuration under `--force` rebuilds as well. Two generations never
+overlap. Where the platform exposes no way to identify a listener owner
+(Android), force refuses instead of starting a replacement in conflict.
 
 `fwdports attach` connects to that session through its private socket while
 retaining the user's normal tmux configuration, including mouse, copy-mode,
@@ -199,31 +207,30 @@ name, port, or a stale PID. See [docs/security.md](docs/security.md).
 
 ## Requirements
 
-- Bash 3.2 or newer
 - tmux
-- OpenSSH
-- netcat
+- OpenSSH for `ssh`, `autossh`, `et`, and stock-ET-backed `ettun` profiles
 - `lsof` or `ss` for local-listener diagnostics
 - autossh only for profiles that select it
 - Eternal Terminal 7.0.0 or newer only for profiles that select `et`
 - `ettun` and either Eternal Terminal 7.0.0 or newer, or a validated adapter,
   only for profiles that select `ettun`
 - base64, gzip, mkfifo, od, and tee for profiles that select `ettun`
-- Python 3.9 or newer with `os.getsid` support on macOS only for profiles that select
-  `ettun`
 
-Numeric minimums are claimed only for versions exercised by CI. Current
-platform results and intentional limitations are kept in the design document.
+No Bash, Python, or netcat is needed by the native command itself. The
+standalone installer uses Bash and system archive tools. Numeric minimums
+are claimed only for versions exercised by CI. See the design document for
+the supported platforms and intentional limitations.
 
 ## Development
 
 ```bash
+cargo test --locked
 bash test/run
 ```
 
-The suites use isolated HOME/XDG roots, tmux sockets, and loopback listeners.
-Process and tmux suites run sequentially so timing assertions measure the code
-rather than contention between tests. See [test/README.md](test/README.md).
+The Rust tests use isolated HOME/XDG roots, tmux sockets, and loopback
+listeners. The remaining shell suites check the installer, release
+packaging, examples, and support tooling. See [test/README.md](test/README.md).
 
 ## License
 

@@ -1,8 +1,7 @@
 [package]
 name = "fwdports"
-# Cargo requires SemVer here. Releases are cut from tags at the cutover
-# slice; until then this crate is not installed and the version is only
-# what local builds print.
+# Cargo requires SemVer here. The release packager stamps binaries with the
+# immutable release tag instead of this local build version.
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"

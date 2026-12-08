@@ -19,23 +19,17 @@ jobs:
   shell:
     uses: cgraf78/actions/.github/workflows/shell-ci.yml@54058ae8eb8edd83e935fee08047d54f2191b33f
     with:
-      # Process groups, tmux direct argv, and BSD command adapters materially
-      # differ on macOS, Linux, and Termux, so every PR gets the full shared
-      # matrix rather than deferring compatibility to a schedule. The separate
-      # job below keeps the stock macOS Bash 3.2 promise explicit: shared CI
-      # intentionally installs a current Bash before it invokes consumers.
+      # Keep the shell installer, release tooling, and shared test harness
+      # covered on each platform alongside the separate native CLI matrix.
       matrix-set: full
-      profiles: base,python,tmux-pinned,openssh-netcat-lsof,procps
+      profiles: base,tmux-pinned,procps
       shellcheck-inventory-path: .github/shellcheck-files.txt
       test-command: |-
         set -euo pipefail
         test "$(command -v tmux)" = "$CI_TMUX_PINNED_BIN"
         # Exercise relative fixture entry points with a caller's CDPATH set.
         CDPATH=. bash test/run
-      # The repository-owned installer authenticates checkout files through
-      # Git. Use the shared suite profile rather than a runtime-only image so
-      # Termux exercises that same trust boundary instead of skipping it.
-      termux-profiles: base,python,tmux,openssh-netcat-lsof,procps
+      termux-profiles: base,tmux,procps
       termux-command: bash test/run
 
   macos-bash32:
@@ -64,51 +58,28 @@ jobs:
           [[ ${BASH_VERSINFO[0]} -eq 3 && ${BASH_VERSINFO[1]} -eq 2 ]]
 
           # Keep env-based shebangs and child `bash` calls on the same stock
-          # interpreter. This prevents a preinstalled Homebrew Bash from
-          # making the job look more portable than the installed command is.
+          # interpreter for the installer and the remaining shell suites.
           stock_bin="$RUNNER_TEMP/fwdports-stock-bash"
           mkdir -p "$stock_bin"
           ln -s /bin/bash "$stock_bin/bash"
           export PATH="$stock_bin:$PATH"
-          # The interactive stdin case drives a real tmux pane when available.
-          # Exercise it with the shared binary, even on images that ship tmux.
+          # The harness drives private tmux servers in its own tests.
           test "$(command -v tmux)" = "$CI_TMUX_PINNED_BIN"
           export FWDPORTS_TEST_TMUX_BIN="$CI_TMUX_PINNED_BIN"
 
-          install_prefix="$RUNNER_TEMP/fwdports-bash32"
-          PREFIX="$install_prefix" /bin/bash install.sh
-          [[ -L "$install_prefix/bin/fwdports" ]]
-          "$install_prefix/bin/fwdports" --version
-
-          for suite in autossh-driver builtin-runner cli config driver-api \
-            et-driver ettun-driver examples install portability ssh-driver; do
-            /bin/bash "test/$suite-test"
-          done
-
-          # Bash 3.2 treats the length of an empty nounset array as unbound.
-          # Exercise the controller's no-pane rollback under stock Bash.
-          /bin/bash test/controller-test no-pane-stop
-
-          # Bash 3.2 can report a nounset abort as success; the harness must
-          # still fail a suite that never reaches its summary.
-          /bin/bash test/harness-test nounset-abort
-          /bin/bash test/harness-test missing-summary
+          CDPATH=. /bin/bash test/run
 
   rust:
     uses: cgraf78/actions/.github/workflows/rust-ci.yml@54058ae8eb8edd83e935fee08047d54f2191b33f
     with:
-      # The native port must hold the same platform promises as the shell
-      # implementation it replaces, so it runs the full matrix on every PR.
-      # The shared defaults own fmt, locked all-target Clippy, the rustdoc
-      # missing-docs lint, audit, and `cargo test --locked`.
+      # The installed CLI runs the full matrix on every PR. Shared defaults
+      # own fmt, locked all-target Clippy, rustdoc, audit, and the Rust tests.
       matrix-set: full
       # rust-version is a compatibility promise; check it in the required
       # gate instead of leaving it aspirational.
       msrv-toolchain: "1.85"
-      # The tmux tests drive a real private server, the same pinned build
-      # the shell suites use. The live migration fixture also starts the old
-      # Bash command, which needs procps for its pane identity checks.
-      profiles: tmux-pinned,procps
+      # Use the same pinned build as the shell installer and harness tests.
+      profiles: tmux-pinned
       test-command: |
         # Container jobs run as root but mount a checkout owned by the host
         # runner. The CLI correctly refuses scripts under those ancestors.
@@ -194,7 +165,7 @@ jobs:
       - name: Require all fwdports compatibility checks
         shell: bash
         run: |-
-          printf 'Shared shell CI: %s\n' "$SHELL_RESULT"
+          printf 'Installer and shell tooling: %s\n' "$SHELL_RESULT"
           printf 'Stock macOS Bash 3.2: %s\n' "$BASH32_RESULT"
           printf 'Stock ET 7.0.0 contract: %s\n' "$STOCK_ET_RESULT"
           printf 'Native Rust CI: %s\n' "$RUST_RESULT"

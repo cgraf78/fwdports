@@ -109,9 +109,9 @@ if [[ $_FWDPORTS_TEST_TMP_BASE == *:* ]]; then
 fi
 _FWDPORTS_TEST_TMP_ROOT=$(mktemp -d \
   "$_FWDPORTS_TEST_TMP_BASE/f.XXXXXX") || {
-  printf 'fwdports test: cannot create temporary root\n' >&2
-  exit 1
-}
+    printf 'fwdports test: cannot create temporary root\n' >&2
+    exit 1
+  }
 case "$_FWDPORTS_TEST_TMP_ROOT" in
   "$_FWDPORTS_TEST_TMP_BASE"/f.*) ;;
   *)
@@ -156,19 +156,26 @@ _test_tmux() {
 
 _FWDPORTS_TEST_PANE_FORMAT='#{pid}:#{start_time} #{pane_id} #{pane_dead} #{pane_pid}'
 
-# Compare the worker's group and process start time. Reuse the runtime's
-# procfs/BSD identity adapter without loading runtime state into every suite.
-_test_tmux_worker_identity() (
-  local worker=$1 group=$2 observed state extra
-  local test_lib
+# Compare the fixture worker's group and process start time without
+# depending on the installed CLI. Tests here also run without Cargo.
+_test_tmux_worker_identity() {
+  local worker=$1 group=$2 observed state extra stat_line
+  local -a fields
   observed=$(LC_ALL=C ps -o pgid= -o stat= -p "$worker" 2>/dev/null) || return 1
   read -r observed state extra <<<"$observed"
   [[ $observed == "$group" && -n $state && $state != [ZX]* && -z $extra ]] || return 1
-  test_lib=${BASH_SOURCE[0]%/*}
-  # shellcheck source=../../lib/fwdports/runtime.sh
-  source "$test_lib/../../lib/fwdports/runtime.sh"
-  _fwdports_process_start_identity "$worker"
-)
+  if [[ -r /proc/$worker/stat ]]; then
+    IFS= read -r stat_line </proc/"$worker"/stat || return 1
+    # Field 22 is at index 19 after removing PID and the parenthesized command.
+    IFS=' ' read -r -a fields <<<"${stat_line##*) }" || return 1
+    [[ ${fields[19]:-} =~ ^[0-9]+$ ]] || return 1
+    printf 'linux:%s\n' "${fields[19]}"
+  else
+    observed=$(LC_ALL=C ps -o lstart= -p "$worker" 2>/dev/null) || return 1
+    [[ $observed == *[![:space:]]* ]] || return 1
+    printf 'bsd:%s\n' "$observed"
+  fi
+}
 
 # A fixture that can outlive its pane must register a persistent worker
 # while tmux still identifies that pane's process group. The record lives

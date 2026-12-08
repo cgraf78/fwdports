@@ -178,7 +178,7 @@ case_suffix=()
 expected_terminal=etterminal
 run_stock_et 'et driver'
 
-# ettun's stock option prefix as ettun-et-gate.sh pins it, among the harness's
+# ettun's stock option prefix as the native ET gate pins it, among the harness's
 # own logging, telemetry, and port options. --no-persist is an
 # ET 7.1 option that 7.0 must ignore without consuming the next argument, and
 # the terminal path must reach the remote bootstrap verbatim so the login

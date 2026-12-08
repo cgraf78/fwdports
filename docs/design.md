@@ -159,11 +159,7 @@ reviewed ET argv shapes: the long-option form, whose
 `--terminal-path 'env NO_TMUX=1 etterminal'` is pinned literally because it
 runs as remote shell text, and, while installed ettun versions catch up, the
 earlier short-option form. It also checks ettun's non-core local commands
-(base64, gzip, mkfifo, od, and tee) during dependency preflight. On macOS it
-additionally resolves the exact Python 3.9-or-newer backend reported by an
-isolated interpreter, runs the installed session enumerator's bounded
-`os.getsid` capability probe in isolated mode, and snapshots the helper plus
-backend identity and digest into the generation. Standard
+(base64, gzip, mkfifo, od, and tee) during dependency preflight. Standard
 `admin`-group-writable macOS application and package-manager ancestry is
 accepted only when the current user belongs to that root-capable group; other
 shared groups and non-sticky world-writable ancestry remain invalid. The
@@ -299,13 +295,10 @@ session, PID/start identity, tty, platform session metadata, and PGID evidence.
 Cleanup revalidates that evidence before signalling the owned foreground
 process group. For ettun, which creates additional worker process groups in
 the same session, tmux's authenticated pane leader PID is the kernel SID
-anchor. Linux and Termux select that SID from one strict `ps` snapshot. Darwin's
-sanitized `ps sess` pointer is not a POSIX SID, so a generation-owned Python
-helper validates a same-real-UID `ps` snapshot and queries each PID with
-`os.getsid`. Each scan rechecks both the helper and interpreter identities and
-digests, and Python isolated mode excludes ambient startup customization. The
-probe child's lifetime is tied to a parent-owned pipe so interruption cannot
-leave a detached probe session behind. Two complete scans with no live member
+anchor. Linux and Termux read the kernel process information under `/proc`.
+On macOS, the native process enumerator reads the process table with libproc
+and calls `getsid(2)` because the `ps sess` value is not a POSIX SID.
+Two complete scans with no live member
 are required before absence is accepted. Zombie and dead rows remain ownership
 evidence but are excluded from liveness because they cannot execute or retain a
 forwarding socket. Cleanup then uses ettun's bounded first- and second-Ctrl-C
@@ -334,7 +327,8 @@ server retirement are lifecycle invariants, not presentation preferences.
 
 ## Compatibility
 
-The implementation targets Bash 3.2 syntax and provides adapters for BSD/GNU
-`stat`, SHA tools, canonicalization, process tables, and netcat variants.
-Published numeric tool minimums remain conditional on exact-version CI lanes
-covering every relied-on feature.
+The native command runs on Linux (including WSL), macOS, and Android/Termux.
+Tests cover native filesystem, process, and socket behavior, with real tmux
+on each platform. The release produces x86_64 and AArch64 archives for Linux,
+macOS, and Android. Published numeric tool minimums remain conditional on
+exact-version CI lanes covering every relied-on feature.

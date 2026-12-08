@@ -27,7 +27,7 @@ Built-in executable parents are checked back to the filesystem root. A
 structurally recognized `$PREFIX` in an actual Termux runtime is a trust anchor
 because Android's app sandbox protects ancestors using policy that ordinary
 Unix mode bits cannot represent; the prefix node and every descendant are still
-validated. Both Bash's Android `OSTYPE` and the app-data prefix shape must
+validated. Both the Android build target and the app-data prefix shape must
 match; a generic caller-supplied `PREFIX` grants no such exception. Darwin also
 accepts an `admin`-group-writable, non-world-writable ancestor only when its
 owner is root or the current user and the current user belongs to that standard
@@ -47,13 +47,9 @@ Most drivers are bounded by the pane leader's process group; KILL is used only
 after a bounded condition wait and a second ownership check. Public ettun
 deliberately creates additional worker process groups, so its boundary is the
 complete kernel process session anchored by the authenticated tmux pane leader
-PID. Linux and Termux select the SID from a strict `ps` snapshot. On Darwin, a
-generation-owned helper filters one same-real-UID snapshot and calls
-`os.getsid` for each PID because `ps sess` is a sanitized kernel pointer. The
-helper and exact Python backend are identity- and digest-bound to the
-generation, revalidated before every scan, and invoked in isolated mode. A
-stable launcher cannot redirect later scans to replacement backend bytes. The
-probe's detached child also exits when its parent-liveness pipe closes. Every
+PID. Linux and Termux read process data under `/proc`. On macOS, the native
+enumerator reads the process table with libproc and calls `getsid(2)` because
+`ps sess` is a sanitized kernel pointer. Every
 platform requires two complete scans with no live member. Zombie and dead rows
 remain ownership evidence but are inert for cleanup because they cannot execute,
 fork, receive another signal, or retain a forwarding socket. Its first terminal
@@ -71,7 +67,7 @@ user identity, or otherwise escape that process session.
 
 Local-listener discovery is diagnostic only. `lsof` or `ss` can explain a
 conflict; when Android hides another process from `lsof`, a bounded loopback
-netcat probe can still identify the occupied endpoint. None of those results
+TCP connect probe can still identify the occupied endpoint. None of those results
 grants authority to stop the owner, except through an explicit forced start:
 `--force` evicts listeners on the desired local-forward ports (SIGTERM, then
 SIGKILL) after its dependency checks pass, so the rebuild cannot observe a
@@ -160,5 +156,5 @@ are inspected. Unverifiable remnants are reported and retained rather than
 adopted or deleted. This conservative choice favors not signalling an unrelated
 process over automatic cleanup in ambiguous states.
 
-Shell cannot guarantee cleanup after SIGKILL, host loss, or power failure.
+The command cannot guarantee cleanup after SIGKILL, host loss, or power failure.
 Those limits are documented rather than hidden behind unsafe PID guesses.

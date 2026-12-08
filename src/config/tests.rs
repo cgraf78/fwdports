@@ -62,6 +62,27 @@ fn minimal_profile() {
 }
 
 #[test]
+fn published_examples_resolve_with_the_production_parser() {
+    let config = include_bytes!("../../examples/tunnels.conf");
+    for (profile, leg, driver) in [
+        ("ssh-default", "web", "ssh"),
+        ("ssh-resilient", "web", "autossh"),
+        ("et-direct", "resilient", "et"),
+        ("ettun-relay", "desktop", "ettun"),
+        ("executable-driver", "demonstration", "example"),
+    ] {
+        let resolved = run(profile, config, profile)
+            .unwrap_or_else(|error| panic!("example profile {profile} must resolve: {error}"));
+        assert!(
+            resolved
+                .lines()
+                .any(|row| row == format!("leg\t{leg}\t{driver}")),
+            "{profile} selected the wrong driver: {resolved}"
+        );
+    }
+}
+
+#[test]
 fn default_ssh() {
     assert_eq!(
         ok("implicit", "profile demo\nleg web\n"),

@@ -2,103 +2,80 @@
 
 ## About
 
-`fwdports` is a Bash 3.2-compatible CLI (`bin/fwdports`) that keeps declared
-port forwards running in one private tmux session. Its modules live in
-`lib/fwdports/`; `lib/fwdports/README.md` gives per-module ownership, and
-`session-enumerator.py` is the macOS-only Python helper. Configuration is
-parsed as records and never evaluated as shell.
-
-A full-parity Rust port is in progress (`docs/rust-port.md`): the crate in
-`src/` grows one slice per PR beside the Bash implementation, which stays the
-installed command until the cutover slice. A slice ports its Bash module's
-behavior and the cases of the suites that pin it as Rust tests; record any
-deliberate fail-closed difference in that doc's divergence ledger.
+`fwdports` is a native Rust CLI that keeps declared port forwards running in a
+private tmux session. Configuration is parsed as records and never evaluated
+as shell. `docs/rust-port.md` records the Bash migration and its intentional
+fail-closed differences.
 
 ## Layout
 
-- `bin/fwdports`: the command; `lib/fwdports/`: its modules (not a sourced API).
-- `docs/`: `design.md` (grammar and lifecycle contract), `drivers.md`
-  (executable driver protocol), `security.md` (ownership and cleanup rules).
-- `examples/`: `tunnels.conf` and `drivers.d/`, read directly by
-  `test/examples-test`, so keep them valid.
-- `support/`: `install-checkout.sh` (installer delegate) and
-  `verify-stock-et-contract.sh` (CI's real-ET gate).
-- `test/`: `run`, the `*-test` suites, and `lib/test.sh`; see `test/README.md`.
+- `src/main.rs`, `src/cli.rs`, and `src/command/`: public CLI and command
+  composition. `src/controller/`, `src/runtime/`, `src/tmux/`, and
+  `src/process/` own lifecycle behavior and authority.
+- `src/driver/`: built-in drivers, generation-pinned runner, and the external
+  process ABI. `tests/`: real binary and private tmux integration.
+- `docs/`: design and configuration grammar, driver API, security, and releases.
+- `examples/`: copyable configuration and external driver tested by Rust and
+  `test/examples-test`.
+- `support/verify-stock-et-contract.sh`: CI's real-ET gate.
+- `scripts/` and `test/`: release and Termux tooling and their shell tests.
 
 ## Invariants
 
 - Fail closed on unknown or incomplete ownership evidence. Never kill by name,
-  port, or stale PID (`docs/security.md`).
+  bare port, or stale PID (`docs/security.md`).
 - Claim numeric version minimums only when CI exercises them.
-- External drivers stay behind the process-based protocol in `docs/drivers.md`.
+- External drivers stay behind the process ABI in `docs/drivers.md`.
+- Never adopt a live generation from the retired Bash implementation. The
+  ordinary migration is to stop it with the old command before switching.
+- The `ettun` driver checks the engine's three help markers (`Usage:`,
+  `ettun VIA [--jump-host JUMP_HOST]`, and
+  `Provider contract: remote-port-slot-v1`). An adapter must pass
+  `--fwdports-validate`; the driver's `--ettun-capabilities` query requires
+  `connect-v2` for reverse routes but permits absent capabilities for local-only
+  routes. The ettun repository documents its side of this contract.
 
 ## Testing
 
-- Local and CI: `bash test/run`. It runs every executable `test/*-test`
-  sequentially; never parallelize them, because suites own tmux sockets,
-  process groups, and timing. A regular `test/*-test` file without the
-  executable bit fails the run, so `chmod +x` every new suite.
-- Linux and macOS CI, including stock macOS Bash, use shared `tmux-pinned`
-  for real tmux cases. Termux uses its native tmux. Follow the
-  [managed tmux update procedure](https://github.com/cgraf78/actions/blob/main/docs/workflow-api.md#updating-the-managed-tmux-build).
-- Single case: `bash test/<suite>-test <case>`. An unknown case fails.
-- Rust: `cargo test --locked`, `cargo fmt --check`, and
+- Run `cargo test --locked`, `cargo fmt --check`, and
   `cargo clippy --locked --all-targets --all-features -- -D warnings`.
-  Unit tests create scratch directories beside the test executable (never
-  the system temp directory, which Debian CI mounts noexec); use
-  `test_support::test_dir`. CI's Termux leg runs the cross-built test
-  executables in the emulator via `scripts/termux-build-tests.sh` and
-  `scripts/termux-ci.sh`.
-- `test/session-enumerator-test.py` runs from `test/process-tree-test`.
-  `test/run` never runs ShellCheck; lint is CI-only (see below).
-- Stock Bash 3.2 (macOS): put a `bash` symlink to `/bin/bash` first on PATH,
-  run `PREFIX=$tmp /bin/bash install.sh`, then `/bin/bash test/<suite>-test`
-  for autossh-driver, builtin-runner, cli, config, driver-api, et-driver,
-  ettun-driver, examples, install, portability, and ssh-driver, then
-  `/bin/bash test/controller-test no-pane-stop`. New suites in that list must
-  stay Bash 3.2-clean; an empty array under `nounset` counts as unbound.
-- Real ET (CI only): `bash support/verify-stock-et-contract.sh <absolute et>`
-  against the checksummed upstream ET 7.0.0 arm64 `.deb`.
-
-## Test isolation
-
-- Use only the harness's tmux wrapper: `-S <suite-root>/...`, `-f /dev/null`,
-  `TMUX=''`, `TMUX_PANE=''`. Never touch the default tmux server.
-- Stop servers with `fwdports stop` or `kill_test_server`. The harness fails a
-  case that leaks a server and sweeps again on exit.
+  Use `test_support::test_dir` for unit fixtures. CI may mount the system
+  temporary directory noexec, so executable fixtures live beside the test
+  binary or in the suite's explicit test root. Do not rely on ambient HOME,
+  SSH config, tmux sockets, or network destinations.
+- Tmux tests use private sockets; never touch the default server. Linux and
+  macOS use shared `tmux-pinned`, and Termux runs its native tmux against the
+  transported Rust binaries. See the shared
+  [tmux update procedure](https://github.com/cgraf78/actions/blob/main/docs/workflow-api.md#updating-the-managed-tmux-build).
+- Run `bash test/run` for the offline release/installer, examples, license,
+  CI contract, and shell harness suites. It runs every executable
+  `test/*-test` sequentially; new suites must have the executable bit.
+  Run one case with `bash test/<suite>-test <case>`; an unknown case fails.
+- Shell support tooling also runs under stock macOS /bin/bash 3.2. Keep new
+  cases in that lane compatible with its nounset behavior.
+- Changes to ET argv must pass `bash support/verify-stock-et-contract.sh
+  <absolute et>` in CI against the checksummed upstream ET 7.0.0 arm64
+  package. The ettun driver shares that contract.
 
 ## CI and generated files
 
-- CI's ShellCheck job fails on any shell program missing from
-  `.github/shellcheck-files.txt` (untracked files included) and on stale
-  rows; local `test/run` does not detect this. Before pushing, run
-  `bash <actions@lock>/.github/actions/shellcheck-inventory/run.sh "$PWD" .github/shellcheck-files.txt`,
-  where `<actions@lock>` is a cgraf78/actions checkout at the SHA in
-  `.github/cgraf78-actions.lock`.
-- `install.sh` is generated by cgraf78/actions checkout-installer and
-  byte-checked by `actions-sync`; never edit it. Install logic lives in
-  `support/install-checkout.sh`. After editing
-  `scripts/checkout-installer.conf`, run `consumer-ci/sync.sh <this checkout>`
-  from a cgraf78/actions checkout at the SHA in `.github/cgraf78-actions.lock`.
+- Before pushing run `bash <actions@lock>/.github/actions/shellcheck-inventory/run.sh
+  "$PWD" .github/shellcheck-files.txt` from the fwdports checkout. The inventory
+  must match all shell files, including untracked ones.
+- Do not edit the generated `install.sh` or vendored release scripts. Change
+  `scripts/release.conf` or the shared producer and run
+  `consumer-ci/sync.sh <this checkout>` from a clean cgraf78/actions checkout
+  at the SHA in `.github/cgraf78-actions.lock`.
 - `.github/cgraf78-actions.lock` and every `uses: cgraf78/actions/...@sha`
   move together, only via `consumer-ci/sync.sh`.
-- Workflow-pinning tests: `test/portability-test` pins `test.yml` text (the
-  `macos-bash32` job, `needs: [shell, macos-bash32, stock-et-contract, rust]`,
-  and `test "$RUST_RESULT" = success`) and the retry trigger; `test/license-test` pins the LICENSE text. Edit them
-  together with the files they check.
-- `retry-infrastructure.yml` keys on the workflow name `Tests`; don't rename it.
-- Changes to ET argv must pass the stock-ET gate, whose contract ettun shares.
-- The `ettun` driver (`lib/fwdports/drivers.sh`) string-matches three
-  `ettun --help` lines (the `Usage:` line, `ettun VIA [--jump-host JUMP_HOST]`,
-  and `Provider contract: remote-port-slot-v1`). A configured `transport`
-  adapter must pass fwdports' own `ADAPTER --fwdports-validate` check
-  (`docs/design.md`; not part of ettun's protocol). fwdports also queries it
-  with ettun's `ADAPTER --ettun-capabilities` protocol: a failed or empty
-  answer is accepted for local-only routes, but reverse routes require
-  `connect-v2`. The ettun repo's AGENTS.md documents the `--help` and
-  capability contract from its side; change both together.
+- Keep the workflow/check names `Tests`, `Required`, and
+  `cgraf78/actions sync`. `retry-infrastructure.yml` watches `Tests` and
+  the required gate must still wait for shell, native Rust, stock Bash
+  tooling, and stock ET. `test/portability-test` pins these contracts;
+  `test/license-test` pins the LICENSE text.
 
 ## Release
 
-The checkout installer still tracks `main` until the native cutover. Tagging
-and verification for native artifacts are documented in `docs/release.md`.
+Follow `docs/release.md` for native archives, version stamping, and
+verification. The public installer consumes already-published release
+archives, not source checkouts.

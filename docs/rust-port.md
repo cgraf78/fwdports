@@ -1,9 +1,10 @@
 # Rust port
 
-`fwdports` is being ported from Bash to a single Rust binary with full
-behavioral parity: the same CLI, configuration grammar, executable driver
-protocol, status vocabulary, exit codes, diagnostics, and fail-closed
-ownership rules described in `design.md`, `drivers.md`, and `security.md`.
+`fwdports` was ported from Bash to a single Rust binary. This migration
+record tracks the CLI, configuration grammar, executable driver protocol,
+status vocabulary, exit codes, diagnostics, and ownership rules described
+in `design.md`, `drivers.md`, and `security.md`. The divergence ledger
+records deliberate changes in behavior.
 
 ## Why
 
@@ -18,12 +19,14 @@ themselves (`ssh`, `et`, `ettun`), and external drivers.
 
 ## Delivery
 
-Each slice is one pull request against `main`, merged once CI is green and
-adversarial review findings are resolved. The Rust crate grows beside the
-shipped Bash implementation, which stays the installed command until the
-cutover slice. Each slice ports one ownership area together with the behavior
-its Bash suites pin, rewritten as Rust tests; a Bash suite is deleted only in
-the slice that ports all of its cases.
+The crate grew next to the installed Bash implementation in small,
+reviewed slices. The final cutover switches the public installer only
+after a native release is verified and the managed Shdeps dependency has
+switched. The table names historical Bash sources and suites from before
+retirement. Their product behavior is checked by the Rust unit and
+integration suites, while tests for the examples, license, archive,
+installer, and workflow survive as support contracts. The pinned stock ET
+artifact remains the upstream check that local fakes cannot replace.
 
 | Slice | Area | Bash sources | Pinning suites |
 | --- | --- | --- | --- |
@@ -38,7 +41,7 @@ the slice that ports all of its cases.
 | 9 | External driver API | `driver-api.sh` | `driver-api-test` |
 | 10 | Controller | `controller.sh` | `controller-test` |
 | 11 | Command composition and CLI | `core.sh`, `bin/fwdports` | `cli-test`, `cli-integration-test` |
-| 12 | Cutover: release binaries, installer, Bash removal | `install.sh`, `support/` | `install-test`, `portability-test` |
+| 12 | Cutover: release binaries, installer, Bash removal | `install.sh`, `support/` | `release-test`, `portability-test` |
 
 Slice 5 lands as two pull requests: tmux session, window, and pane
 operations with the pane evidence record first, then pane termination and

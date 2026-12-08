@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# A fake Cargo supplies the executable until the native CLI lands. The archive,
-# checksum, payload modes, metadata, and smoke hook are the real release path.
+# A fake Cargo keeps these portable cases independent of target toolchains.
+# The archive, checksum, payload modes, metadata, and smoke hook are real.
 # shellcheck disable=SC2329,SC2034 # The harness invokes named cases indirectly.
 
 set -u
@@ -68,7 +68,7 @@ archive_case() {
   local tmp archive listings metadata output status
   tmp=$(_tmpdir) || return 1
   fixture "$tmp" || return 1
-  output=$(release_command "$tmp" scripts/package-release.sh "$RUST_TARGET" "$PLATFORM" 2>&1)
+  output=$(release_command "$tmp" env CDPATH=. scripts/package-release.sh "$RUST_TARGET" "$PLATFORM" 2>&1)
   status=$?
   _assert_exit "release: package builds with the target and tag" 0 "$status"
   [[ $status -eq 0 ]] || {
@@ -76,6 +76,8 @@ archive_case() {
   }
   archive=$tmp/repo/dist/fwdports-$TAG-$PLATFORM.tar.gz
   _assert_file "release: checksum is next to the archive" "$archive.sha256"
+  _assert_eq "release: checksum sidecar has one record with CDPATH set" 1 \
+    "$(($(wc -l <"$archive.sha256")))"
   listings=$(tar -tzf "$archive") || return 1
   _assert_contains "release: native executable is in bin" './bin/fwdports' "$listings"
   _assert_contains "release: archive carries its install metadata" './.fwdports-install.json' "$listings"

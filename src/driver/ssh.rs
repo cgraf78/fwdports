@@ -68,6 +68,26 @@ pub fn command_from_env(ctx: &TrustContext) -> Result<OsString, NoStockSsh> {
     command(std::env::var_os(COMMAND_ENV), ctx)
 }
 
+/// Why the selected OpenSSH could not be resolved.
+#[derive(Debug)]
+pub enum Unresolved {
+    /// No `ssh` was named and the platform has none.
+    NoSsh(NoStockSsh),
+    /// OpenSSH could not be resolved.
+    Ssh(ResolveError),
+}
+
+impl fmt::Display for Unresolved {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoSsh(err) => err.fmt(f),
+            Self::Ssh(err) => err.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for Unresolved {}
+
 /// A resolved OpenSSH executable: the canonical path, the identity of the
 /// file there, and the version it reported.
 ///

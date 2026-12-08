@@ -1,17 +1,13 @@
 //! A leg's OpenSSH argv, built from its resolved records.
 
 use crate::config::{Identifier, Record};
-use crate::driver::ports::LOCAL_FORWARD;
-use crate::driver::{AUTOSSH, SSH};
-use crate::fileio::{self, PublishError};
+use crate::driver::keys::{HOST, LOCAL_FORWARD, REMOTE_FORWARD};
+use crate::driver::launch::Launch;
+use crate::driver::{AUTOSSH, ForwardKind, SSH, driver};
 use std::fmt;
-use std::fs;
-use std::path::Path;
 
 /// The option keys an SSH-family leg accepts.
 mod key {
-    pub const HOST: &str = "host";
-    pub const REMOTE_FORWARD: &str = "remote-forward";
     pub const IDENTITY_FILE: &str = "identity-file";
     pub const CONNECT_TIMEOUT: &str = "connect-timeout";
     pub const SERVER_ALIVE_INTERVAL: &str = "server-alive-interval";
@@ -47,24 +43,6 @@ const FIXED: [&str; 18] = [
     "PermitLocalCommand=no",
 ];
 
-/// A leg's launch: the options, then the target as a separate element.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Launch {
-    /// The OpenSSH options, one argv element each.
-    pub argv: Vec<String>,
-    /// The destination.
-    pub target: String,
-}
-
-/// Which forward a refusal concerns.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ForwardKind {
-    /// `local-forward`.
-    Local,
-    /// `remote-forward`.
-    Remote,
-}
-
 /// Why a leg's argv could not be built.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ArgvError {
@@ -87,11 +65,8 @@ pub enum ArgvError {
 impl fmt::Display for ArgvError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::UnsafeForward(leg, ForwardKind::Local) => {
-                write!(f, "unsafe local-forward for leg {leg}")
-            }
-            Self::UnsafeForward(leg, ForwardKind::Remote) => {
-                write!(f, "unsafe remote-forward for leg {leg}")
+            Self::UnsafeForward(leg, kind) => {
+                write!(f, "unsafe {} for leg {leg}", kind.key())
             }
             Self::UnknownKey(leg, key) => write!(f, "unknown SSH key for leg {leg}: {key}"),
             Self::NotSsh(leg) => write!(f, "leg is not an SSH driver: {leg}"),
@@ -161,13 +136,13 @@ pub fn build(
             Record::Set { leg: l, key, value } if l == leg => {
                 let value = value.as_str();
                 match key.as_str() {
-                    key::HOST => host = Some(value),
+                    HOST => host = Some(value),
                     LOCAL_FORWARD if safe_forward(value) => local.push(value),
                     LOCAL_FORWARD => {
                         return Err(ArgvError::UnsafeForward(leg.clone(), ForwardKind::Local));
                     }
-                    key::REMOTE_FORWARD if safe_forward(value) => remote.push(value),
-                    key::REMOTE_FORWARD => {
+                    REMOTE_FORWARD if safe_forward(value) => remote.push(value),
+                    REMOTE_FORWARD => {
                         return Err(ArgvError::UnsafeForward(leg.clone(), ForwardKind::Remote));
                     }
                     other => match options.iter_mut().find(|(k, _)| *k == other) {
@@ -227,30 +202,6 @@ pub fn build(
         argv,
         target: target.to_owned(),
     })
-}
-
-/// `leg`'s driver: its last `leg` record, as Bash's loop left it.
-pub(crate) fn driver<'a>(records: &'a [Record], leg: &Identifier) -> Option<&'a str> {
-    records.iter().rev().find_map(|record| match record {
-        Record::Leg { leg: l, driver } if l == leg => Some(driver.as_str()),
-        _ => None,
-    })
-}
-
-impl Launch {
-    /// Publish the argv (one element per line) at `argv_path` and the
-    /// target at `target_path`. The argv goes last: callers treat its
-    /// existence as the completion marker, so a failed target write never
-    /// exposes a runnable partial launch, and a failed argv write removes
-    /// the target again.
-    pub fn publish(&self, argv_path: &Path, target_path: &Path) -> Result<(), PublishError> {
-        fileio::publish_private(target_path, format!("{}\n", self.target).as_bytes())?;
-        let mut argv = self.argv.join("\n");
-        argv.push('\n');
-        fileio::publish_private(argv_path, argv.as_bytes()).inspect_err(|_| {
-            let _ = fs::remove_file(target_path);
-        })
-    }
 }
 
 #[cfg(test)]

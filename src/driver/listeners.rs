@@ -164,8 +164,9 @@ pub fn preflight_argv(argv: &[String], tools: &Tools) -> Result<(), PortError> {
     Ok(())
 }
 
-/// [`preflight_port`] for a local-forward specification.
-fn preflight_spec(spec: &str, tools: &Tools) -> Result<(), PortError> {
+/// Refuse the local-forward specification `spec` if something listens
+/// on the port it binds.
+pub fn preflight_spec(spec: &str, tools: &Tools) -> Result<(), PortError> {
     preflight_port(
         local_forward_port(spec).ok_or(PortError::Unparsable)?,
         tools,

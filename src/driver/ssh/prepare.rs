@@ -10,10 +10,9 @@ use super::{NoStockSsh, Openssh, ResolveError};
 use crate::config::{Identifier, Record};
 use crate::driver::autossh;
 use crate::driver::listeners::{self, PortError, Tools};
-use crate::driver::{AUTOSSH, SSH};
+use crate::driver::{AUTOSSH, Commands, SSH, driver};
 use crate::fileio::PublishError;
 use crate::trust::TrustContext;
-use std::ffi::OsString;
 use std::fmt;
 use std::path::Path;
 
@@ -24,25 +23,6 @@ pub const ARGV_FILE: &str = "ssh-argv";
 pub const TARGET_FILE: &str = "ssh-target";
 /// The resolved autossh record, for an `autossh` leg.
 pub const AUTOSSH_FILE: &str = "autossh-source";
-
-/// The commands a leg asks for, as the environment selects them.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Commands {
-    /// The requested `ssh`, or `None` for the platform's own.
-    pub ssh: Option<OsString>,
-    /// The requested `autossh`.
-    pub autossh: OsString,
-}
-
-impl Commands {
-    /// The commands this process's environment selects.
-    pub fn from_env() -> Self {
-        Self {
-            ssh: std::env::var_os(super::COMMAND_ENV),
-            autossh: autossh::command_from_env(),
-        }
-    }
-}
 
 /// Why a leg could not be prepared or its dependencies resolved.
 #[derive(Debug)]
@@ -112,7 +92,7 @@ pub fn prepare(
     let digest = config::effective_digest(ssh.path(), &launch.target, &launch.argv, Policy::Ssh)
         .map_err(PrepareError::Config)?;
     gate::prepare(runtime, &ssh, digest).map_err(PrepareError::Gate)?;
-    if argv::driver(records, leg) == Some(AUTOSSH) {
+    if driver(records, leg) == Some(AUTOSSH) {
         resolve_autossh(commands, ctx)?
             .publish(&runtime.join(AUTOSSH_FILE))
             .map_err(PrepareError::AutosshRecord)?;
@@ -133,7 +113,7 @@ pub fn check_dependencies(
     commands: &Commands,
     ctx: &TrustContext,
 ) -> Result<(), PrepareError> {
-    let autossh = match argv::driver(records, leg) {
+    let autossh = match driver(records, leg) {
         Some(SSH) => false,
         Some(AUTOSSH) => true,
         _ => return Err(PrepareError::Argv(ArgvError::NotSsh(leg.clone()))),
@@ -146,8 +126,10 @@ pub fn check_dependencies(
 }
 
 fn resolve_ssh(commands: &Commands, ctx: &TrustContext) -> Result<Openssh, PrepareError> {
-    let requested = super::command(commands.ssh.clone(), ctx).map_err(PrepareError::NoSsh)?;
-    super::resolve(&requested, ctx).map_err(PrepareError::Ssh)
+    commands.openssh(ctx).map_err(|err| match err {
+        super::Unresolved::NoSsh(err) => PrepareError::NoSsh(err),
+        super::Unresolved::Ssh(err) => PrepareError::Ssh(err),
+    })
 }
 
 fn resolve_autossh(

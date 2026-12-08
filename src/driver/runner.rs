@@ -1,8 +1,8 @@
 //! Generation-local entry points and supervision for built-in transports.
 //!
-//! A generation copies the program once, then uses hardlinks for its runners
-//! and gates. This keeps every later exec on the generation's code even if a
-//! package manager replaces the installed binary, without copying it per leg.
+//! A generation pins the running program, then publishes its runners and gates
+//! from that image. Desktop launchers are hardlinks. Android's app policy
+//! requires regular copies, which are checked against the same pinned bytes.
 
 use super::et::files;
 use super::launch::read_argv;
@@ -108,7 +108,7 @@ pub fn pin(generation: &Path) -> io::Result<PathBuf> {
 }
 
 /// Copy the opened executable rather than following an installed path again.
-fn publish_image(generation: &Path, mut image: File) -> io::Result<PathBuf> {
+fn publish_image(generation: &Path, image: File) -> io::Result<PathBuf> {
     private_dir(generation)?;
     let dest = generation.join(PINNED_PROGRAM);
     absent(&dest)?;
@@ -119,16 +119,23 @@ fn publish_image(generation: &Path, mut image: File) -> io::Result<PathBuf> {
             "not an executable program image",
         ));
     }
-    let mut temp = TempFile::create(&generation.join(".fwdports.program."))?;
+    stage_image(image, &before, &dest)?;
+    Ok(dest)
+}
+
+/// Bind a publication to the bytes of an open image. Copy first, then seal
+/// and publish without replacing another owner's file.
+fn stage_image(mut image: File, before: &Metadata, dest: &Path) -> io::Result<()> {
+    let directory = dest.parent().expect("runtime image resides in a directory");
+    let mut temp = TempFile::create(&directory.join(".fwdports.program."))?;
     if io::copy(&mut image, temp.file())? != before.len()
-        || FileIdentity::from(&image.metadata()?) != FileIdentity::from(&before)
+        || FileIdentity::from(&image.metadata()?) != FileIdentity::from(before)
     {
         return Err(io::Error::other(
             "running program changed while being copied",
         ));
     }
-    temp.seal(PRIVATE_PROGRAM_MODE)?.persist_new(&dest)?;
-    Ok(dest)
+    temp.seal(PRIVATE_PROGRAM_MODE)?.persist_new(dest)
 }
 
 /// The running path, and whether it is being loaded by Termux's system linker.
@@ -164,24 +171,44 @@ pub fn publish(program: &Path, runtime: &Path, kind: Kind) -> io::Result<PathBuf
     let marker = runtime.join(KIND_FILE);
     absent(&marker)?;
 
-    let mut links = Vec::new();
+    let mut published = Vec::new();
     let result = (|| {
         for entry in kind.gates().into_iter().chain([RUNNER.into()]) {
             let path = runtime.join(entry);
             private_dir(path.parent().expect("entry contains a parent"))?;
-            fs::hard_link(program, &path)?;
-            links.push(path);
+            publish_alias(program, &path)?;
+            published.push(path);
         }
         fileio::publish_private(&marker, format!("{}\n", kind.name()).as_bytes())
             .map_err(io::Error::other)?;
         Ok(runtime.join(RUNNER))
     })();
     if result.is_err() {
-        for path in links {
+        for path in published {
             let _ = fs::remove_file(path);
         }
     }
     result
+}
+
+/// Keep the entry's real basename for dispatch. A symlink could make an
+/// external process's exec of the SSH shim resolve to the pinned basename
+/// instead of the wrapper name which it entered.
+fn publish_alias(program: &Path, alias: &Path) -> io::Result<()> {
+    #[cfg(target_os = "android")]
+    {
+        copy_alias(program, alias)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        fs::hard_link(program, alias)
+    }
+}
+
+#[cfg(any(test, target_os = "android"))]
+fn copy_alias(program: &Path, alias: &Path) -> io::Result<()> {
+    let (image, before) = open_private_image(program)?;
+    stage_image(image, &before, alias)
 }
 
 /// Command to pass to tmux for a published runner. A single-element command
@@ -313,12 +340,64 @@ impl Entry {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn same_program(pinned: &Path, alias: &Path) -> io::Result<()> {
     if !valid_program(pinned)?.same_inode(&valid_program(alias)?) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "runtime entry does not match its generation",
-        ));
+        return Err(mismatched_image());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "android")]
+fn same_program(pinned: &Path, alias: &Path) -> io::Result<()> {
+    check_copied_alias(pinned, alias)
+}
+
+fn mismatched_image() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "runtime entry does not match its generation",
+    )
+}
+
+/// Read a private regular image without following symbolic links. The
+/// metadata belongs to the descriptor whose bytes will be compared.
+#[cfg(any(test, target_os = "android"))]
+fn open_private_image(path: &Path) -> io::Result<(File, Metadata)> {
+    let image = fileio::open_regular(path)?;
+    let metadata = image.metadata()?;
+    if !private_mode(&metadata, PRIVATE_PROGRAM_MODE) {
+        return Err(mismatched_image());
+    }
+    Ok((image, metadata))
+}
+
+/// A copied alias must have the pinned image's exact bytes, stay unchanged
+/// throughout the comparison, and satisfy the existing owner and mode rules.
+#[cfg(any(test, target_os = "android"))]
+fn check_copied_alias(pinned: &Path, alias: &Path) -> io::Result<()> {
+    use std::io::Read;
+
+    let (mut pinned, expected) = open_private_image(pinned)?;
+    let (mut alias, actual) = open_private_image(alias)?;
+    let mut left = expected.len();
+    if left != actual.len() {
+        return Err(mismatched_image());
+    }
+    let (mut a, mut b) = ([0u8; 32 * 1024], [0u8; 32 * 1024]);
+    while left != 0 {
+        let amount = left.min(a.len() as u64) as usize;
+        pinned.read_exact(&mut a[..amount])?;
+        alias.read_exact(&mut b[..amount])?;
+        if a[..amount] != b[..amount] {
+            return Err(mismatched_image());
+        }
+        left -= amount as u64;
+    }
+    if FileIdentity::from(&pinned.metadata()?) != FileIdentity::from(&expected)
+        || FileIdentity::from(&alias.metadata()?) != FileIdentity::from(&actual)
+    {
+        return Err(mismatched_image());
     }
     Ok(())
 }
@@ -431,8 +510,7 @@ fn run_builtin(runtime: &Path, kind: Kind) -> i32 {
     }
 }
 
-/// Verify the alias right before spawning it. The inode is common to every
-/// wrapper in this private generation, but not to an unrelated executable.
+/// Verify the alias against its private generation immediately before spawn.
 fn bound_command(runtime: &Path, name: &str) -> io::Result<Command> {
     let generation = leg_generation(runtime)?;
     let gate = runtime.join(name);

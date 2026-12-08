@@ -33,22 +33,99 @@ impl Tree {
         }
         Self { generation, leg }
     }
+
+    /// Pin a tiny executable-shaped file for non-executing publication tests.
+    fn pin_fixture(&self) -> PathBuf {
+        let source = write_program(&self.generation.join("installed"), b"fixture program");
+        publish_image(&self.generation, File::open(source).unwrap()).unwrap()
+    }
 }
 
 #[test]
 fn publication_binds_the_gate_to_the_generation_copy() {
     let t = Tree::new();
-    let image = pin(&t.generation).unwrap();
+    let image = t.pin_fixture();
     let runner = publish(&image, &t.leg, Kind::Ssh).unwrap();
     assert_eq!(runner, t.leg.join("builtin-runner"));
     assert_eq!(fs::read(t.leg.join("driver-kind")).unwrap(), b"ssh\n");
     let pinned = FileIdentity::lstat(&image).unwrap();
-    assert!(pinned.same_inode(&FileIdentity::lstat(&runner).unwrap()));
-    assert!(pinned.same_inode(&FileIdentity::lstat(&t.leg.join("ssh-gate")).unwrap()));
+    for alias in [runner, t.leg.join("ssh-gate")] {
+        assert_eq!(
+            pinned.same_inode(&FileIdentity::lstat(&alias).unwrap()),
+            !cfg!(target_os = "android")
+        );
+        assert_eq!(fs::read(alias).unwrap(), b"fixture program");
+    }
     assert_eq!(
         fs::metadata(image).unwrap().permissions().mode() & 0o7777,
         0o700
     );
+}
+
+#[test]
+fn copied_alias_accepts_identical_private_bytes() {
+    let t = Tree::new();
+    let pinned = write_program(&t.generation.join(PINNED_PROGRAM), b"program bytes");
+    let alias = write_program(&t.leg.join(SSH_GATE), b"program bytes");
+    assert!(
+        !FileIdentity::lstat(&pinned)
+            .unwrap()
+            .same_inode(&FileIdentity::lstat(&alias).unwrap())
+    );
+    check_copied_alias(&pinned, &alias).unwrap();
+}
+
+#[test]
+fn copied_alias_rejects_a_different_image_of_the_same_length() {
+    let t = Tree::new();
+    // A shared prefix and file length must not hide a change near the end.
+    let mut bytes = vec![b'a'; 64 * 1024 + 1];
+    let pinned = write_program(&t.generation.join(PINNED_PROGRAM), &bytes);
+    *bytes.last_mut().unwrap() = b'b';
+    let alias = write_program(&t.leg.join(SSH_GATE), &bytes);
+    assert!(check_copied_alias(&pinned, &alias).is_err());
+}
+
+#[test]
+fn copied_alias_does_not_follow_a_symlink_to_the_pinned_image() {
+    let t = Tree::new();
+    let pinned = write_program(&t.generation.join(PINNED_PROGRAM), b"program bytes");
+    let alias = t.leg.join(SSH_GATE);
+    symlink(&pinned, &alias).unwrap();
+    assert!(check_copied_alias(&pinned, &alias).is_err());
+}
+
+#[test]
+fn copied_alias_rejects_public_permissions_even_with_matching_bytes() {
+    let t = Tree::new();
+    let pinned = write_program(&t.generation.join(PINNED_PROGRAM), b"program bytes");
+    let alias = write_program(&t.leg.join(SSH_GATE), b"program bytes");
+    fs::set_permissions(&alias, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(check_copied_alias(&pinned, &alias).is_err());
+}
+
+#[test]
+fn copy_publication_keeps_an_existing_alias() {
+    let t = Tree::new();
+    let pinned = t.pin_fixture();
+    let alias = t.leg.join(SSH_GATE);
+    copy_alias(&pinned, &alias).unwrap();
+    check_copied_alias(&pinned, &alias).unwrap();
+    fs::write(&alias, b"previous owner").unwrap();
+    assert_eq!(
+        copy_alias(&pinned, &alias).unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(fs::read(alias).unwrap(), b"previous owner");
+    assert_eq!(fs::read(pinned).unwrap(), b"fixture program");
+}
+
+/// An executable-shaped fixture avoids copying the test harness in tests
+/// that check file publication rather than running a pane.
+fn write_program(path: &Path, bytes: &[u8]) -> PathBuf {
+    fs::write(path, bytes).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    path.to_owned()
 }
 
 #[test]
@@ -84,7 +161,7 @@ fn publishes_only_entries_the_prepared_transport_uses() {
         ),
     ] {
         let t = Tree::new();
-        let image = pin(&t.generation).unwrap();
+        let image = t.pin_fixture();
         publish(&image, &t.leg, driver).unwrap();
         assert_eq!(fs::read_to_string(t.leg.join("driver-kind")).unwrap(), tag);
         for (name, present) in entries {
@@ -96,7 +173,7 @@ fn publishes_only_entries_the_prepared_transport_uses() {
 #[test]
 fn failed_publication_does_not_commit_the_leg_or_replace_a_foreign_shim() {
     let t = Tree::new();
-    let image = pin(&t.generation).unwrap();
+    let image = t.pin_fixture();
     let shim = t.leg.join(files::BIN_DIR).join(files::SHIM);
     fs::write(&shim, b"old shim").unwrap();
     assert!(publish(&image, &t.leg, Kind::Et).is_err());
@@ -109,7 +186,7 @@ fn failed_publication_does_not_commit_the_leg_or_replace_a_foreign_shim() {
 #[test]
 fn refuses_a_leg_symlink_before_writing() {
     let t = Tree::new();
-    let image = pin(&t.generation).unwrap();
+    let image = t.pin_fixture();
     let redirected = t.leg.with_file_name("redirected");
     symlink(&t.leg, &redirected).unwrap();
     assert!(publish(&image, &redirected, Kind::Ssh).is_err());
@@ -603,14 +680,26 @@ i=0; while [ "$i" -lt 250 ]; do i=$((i+1)); sleep 0.02; done
     );
 }
 
+#[cfg(not(target_os = "android"))]
 #[test]
 fn refuses_an_alias_replaced_with_a_different_inode() {
     let t = Tree::new();
-    let image = pin(&t.generation).unwrap();
+    let image = t.pin_fixture();
     publish(&image, &t.leg, Kind::Et).unwrap();
     let alias = t.leg.join("et-gate");
     fs::remove_file(&alias).unwrap();
     fs::copy(&image, &alias).unwrap();
+    assert!(Entry::Et.runtime(&alias).is_err());
+}
+
+#[test]
+fn refuses_an_alias_replaced_with_a_different_program() {
+    let t = Tree::new();
+    let image = t.pin_fixture();
+    publish(&image, &t.leg, Kind::Et).unwrap();
+    let alias = t.leg.join("et-gate");
+    fs::remove_file(&alias).unwrap();
+    write_program(&alias, b"foreign program");
     assert!(Entry::Et.runtime(&alias).is_err());
 }
 

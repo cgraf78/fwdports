@@ -657,8 +657,8 @@ fn verify_refuses_a_leader_that_outlived_its_terminal() {
     test.ctl(&["send-keys", "-t", &pane.to_string(), "Enter"]);
 
     // tmux marks the pane dead (before 3.8) or clears its PID (3.8) once
-    // it sees the terminal close; where it never sees that (macOS keeps
-    // the controlling terminal open), the pane stays verifiably live.
+    // it sees the terminal close; where it never sees that (macOS and
+    // Android), the pane stays verifiably live.
     // The running leader must never read as down.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     let mut verdict;
@@ -675,10 +675,11 @@ fn verify_refuses_a_leader_that_outlived_its_terminal() {
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    // Only macOS keeps the terminal open, so only there may the pane
-    // still read live.
+    // On macOS and Android (Termux) tmux does not see the terminal close
+    // while the leader runs, so only there may the pane still read live.
+    let unseen = cfg!(any(target_os = "macos", target_os = "android"));
     let settled = matches!(verdict, Err(VerifyError::LeaderOutlivedTerminal))
-        || (cfg!(target_os = "macos") && matches!(verdict, Ok(Liveness::Live)));
+        || (unseen && matches!(verdict, Ok(Liveness::Live)));
     assert!(settled, "{verdict:?}");
 }
 

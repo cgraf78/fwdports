@@ -103,10 +103,12 @@ pub enum Interrupt {
 /// An interrupted session [`finish_ettun`] must wait on. Only
 /// [`interrupt_ettun`] makes one, from the session it just verified: an
 /// arbitrary session that happened to be empty would let the finish
-/// report success without any check.
+/// report success without any check. It names the evidence it was
+/// verified from, so it finishes only the same pane's stop.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Pending {
     sid: Id,
+    evidence: PathBuf,
 }
 
 impl Pending {
@@ -170,6 +172,8 @@ pub enum StopError {
     CannotListEvidence(io::Error),
     /// Pane evidence sits under a directory that is not a leg's.
     ForeignEvidence,
+    /// [`finish_ettun`] was handed another pane's interrupt.
+    MismatchedPending,
     /// The generation's evidence names more than one tmux session.
     EvidenceSpansSessions,
     /// tmux could not answer about the recorded session.
@@ -245,6 +249,7 @@ impl fmt::Display for StopError {
             }
             Self::CannotListEvidence(err) => write!(f, "cannot list pane evidence: {err}"),
             Self::ForeignEvidence => f.write_str("pane evidence found outside any leg"),
+            Self::MismatchedPending => f.write_str("interrupt belongs to another pane"),
             Self::EvidenceSpansSessions => {
                 f.write_str("generation evidence spans multiple tmux sessions")
             }
@@ -352,7 +357,8 @@ impl<T: ProcessTable, S: Signaller> Stop<'_, T, S> {
     /// user split in, never proven ours, or another ettun leg, for which
     /// a second Ctrl-C is a force request) and cancels copy mode (an
     /// attached user may have left the pane in it, where C-c is a mode
-    /// key rather than terminal input).
+    /// key rather than terminal input). A stop that then fails leaves
+    /// synchronization off on that pane; nothing relies on it.
     fn interrupt_pane(&self, pane: PaneId) -> Result<(), TmuxError> {
         let target = pane.to_string();
         self.server
@@ -470,7 +476,10 @@ pub fn interrupt_ettun<T: ProcessTable, S: Signaller>(
             Err(_) => Err(StopError::InterruptUndelivered),
         };
     }
-    Ok(Interrupt::Pending(Pending { sid: scope.sid }))
+    Ok(Interrupt::Pending(Pending {
+        sid: scope.sid,
+        evidence: stop.binding.path.to_path_buf(),
+    }))
 }
 
 /// Wait for the session [`interrupt_ettun`] interrupted to empty,
@@ -480,6 +489,9 @@ pub fn finish_ettun<T: ProcessTable, S: Signaller>(
     stop: &Stop<'_, T, S>,
     pending: Pending,
 ) -> Result<Outcome, StopError> {
+    if pending.evidence != stop.binding.path {
+        return Err(StopError::MismatchedPending);
+    }
     let sid = pending.sid;
     // An indeterminate final look is not proof of absence, but need not
     // veto escalation: the pane and the whole session are authenticated
@@ -536,12 +548,20 @@ pub fn terminate_ettun<T: ProcessTable, S: Signaller>(
     }
 }
 
-/// Whether anything (a symlink included) is at `path`; only its absence
-/// counts as absent.
+/// Whether anything (a symlink included) is at `path`. Only a missing
+/// path, or a parent that is no directory (a stray file in `legs/`, as
+/// Bash's glob skipped), counts as absent: nothing can be under it.
 fn exists(path: &Path) -> Result<bool, StopError> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(false)
+        }
         Err(err) => Err(StopError::CannotListEvidence(err)),
     }
 }

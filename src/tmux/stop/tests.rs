@@ -932,7 +932,29 @@ fn ettun_second_interrupt_that_cannot_be_typed_fails_closed() {
         matches!(err, StopError::SecondInterruptUndelivered),
         "{err:?}"
     );
-    assert_eq!(fs::read_to_string(&scene.child_marker).unwrap(), "1\n");
+    wait_for(&scene.child_marker, |text| text == "1\n");
+}
+
+#[test]
+fn ettun_finish_refuses_another_panes_interrupt() {
+    let scene = Scene::new("stop-ettun-mismatch", Mode::EttunInterruptForce);
+    let Interrupt::Pending(pending) = interrupt_ettun(&scene.system(20)).unwrap() else {
+        panic!("the interrupt finished the stop");
+    };
+    let other = scene
+        .generation
+        .join(evidence::LEGS_DIR)
+        .join("other")
+        .join(evidence::LEG_FILE);
+    let stop = Stop {
+        binding: Binding {
+            path: &other,
+            ..scene.binding()
+        },
+        ..scene.system(20)
+    };
+    let err = finish_ettun(&stop, pending).unwrap_err();
+    assert!(matches!(err, StopError::MismatchedPending), "{err:?}");
 }
 
 #[test]
@@ -1353,6 +1375,22 @@ fn remove_ignores_a_non_leg_directory_without_evidence() {
 }
 
 #[test]
+fn remove_ignores_a_stray_file_among_the_legs() {
+    let scene = Scene::new("stop-remove-stray-file", Mode::Term);
+    fs::write(
+        scene.generation.join(evidence::LEGS_DIR).join(".DS_Store"),
+        "",
+    )
+    .unwrap();
+    remove(&scene, &scene.test.server).unwrap();
+    assert!(
+        !scene
+            .test
+            .succeeds(&["has-session", "-t", &scene.session.to_string()])
+    );
+}
+
+#[test]
 fn remove_refuses_an_unreadable_nonce() {
     let scene = Scene::new("stop-remove-no-nonce", Mode::Term);
     let server = scene.wrapped(
@@ -1459,6 +1497,10 @@ fn errors_display_their_diagnostics() {
         (
             StopError::ForeignEvidence,
             "pane evidence found outside any leg",
+        ),
+        (
+            StopError::MismatchedPending,
+            "interrupt belongs to another pane",
         ),
         (
             StopError::NonceUnreadable,

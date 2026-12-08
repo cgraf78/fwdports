@@ -106,9 +106,9 @@ jobs:
       # gate instead of leaving it aspirational.
       msrv-toolchain: "1.85"
       # The tmux tests drive a real private server, the same pinned build
-      # the shell suites use; the tests read CI_TMUX_PINNED_BIN and fail
-      # rather than skip when tmux is missing.
-      profiles: tmux-pinned
+      # the shell suites use. The live migration fixture also starts the old
+      # Bash command, which needs procps for its pane identity checks.
+      profiles: tmux-pinned,procps
       test-command: |
         # Container jobs run as root but mount a checkout owned by the host
         # runner. The CLI correctly refuses scripts under those ancestors.

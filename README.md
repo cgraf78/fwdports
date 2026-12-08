@@ -21,6 +21,13 @@ each checked local port accepts connections.
 
 ## Install
 
+Native release archives contain a ready-to-run `bin/fwdports` and do not need
+the Bash modules below. See [native releases](docs/release.md) for archive
+verification and the transition from a checkout install.
+
+The checkout installer still installs the Bash command during the release
+transition:
+
 ```bash
 curl -fsSL https://raw.githubusercontent.com/cgraf78/fwdports/main/install.sh | bash
 ```

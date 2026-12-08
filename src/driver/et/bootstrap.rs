@@ -93,7 +93,7 @@ pub fn prepare(
     target: &str,
     commands: &Commands,
     ctx: &TrustContext,
-) -> Result<(), BootstrapError> {
+) -> Result<Option<Route>, BootstrapError> {
     let ssh = commands.openssh(ctx).map_err(BootstrapError::Ssh)?;
     let mut lines = SSH_ARGV.join("\n");
     lines.push('\n');
@@ -135,7 +135,8 @@ pub fn prepare(
                 Policy::Et,
             )
         }
-    }
+    }?;
+    Ok(route)
 }
 
 /// Bind `ssh ARGV TARGET`'s effective configuration under `policy` in the

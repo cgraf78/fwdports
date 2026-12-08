@@ -206,6 +206,66 @@ impl SealedTempFile {
         self.path = None;
         Ok(())
     }
+
+    /// Publish at a name that must be new, without an existence-check race.
+    /// Desktop Unix can hardlink the sealed inode and drop the temporary
+    /// name. Android uses an atomic rename under the directory's publish
+    /// lock, so cooperating writers cannot replace a name they did not own.
+    pub(crate) fn persist_new(self, dest: &Path) -> io::Result<()> {
+        #[cfg(target_os = "android")]
+        {
+            self.persist_new_locked(dest)
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            fs::hard_link(self.path.as_ref().expect("set until persisted"), dest)
+        }
+    }
+
+    /// Android's app policy denies hardlinks and older app seccomp filters
+    /// can terminate a caller of renameat2. Hold an exclusive flock on the
+    /// owning directory until plain rename publishes the complete file. The
+    /// directory is controlled by fwdports or its user, and every cooperating
+    /// no-replace writer uses this lock. It is not protection from a same-UID
+    /// process independently modifying that directory outside fwdports.
+    #[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+    fn persist_new_locked(self, dest: &Path) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+
+        let parent = dest
+            .parent()
+            .filter(|parent| self.path.as_deref().and_then(Path::parent) == Some(*parent))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "publication source is not a sibling",
+                )
+            })?;
+        let dir = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            })?;
+        loop {
+            // SAFETY: the open directory descriptor is live for this call
+            // and remains open until the rename returns.
+            if unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX) } == 0 {
+                break;
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+        match fs::symlink_metadata(dest) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => self.persist(dest),
+            Err(err) => Err(err),
+            Ok(_) => Err(io::Error::from(io::ErrorKind::AlreadyExists)),
+        }
+    }
 }
 
 /// Create the directory `PREFIX` followed by eight random characters,
@@ -596,6 +656,55 @@ mod tests {
             .seal(0o600)
             .unwrap();
         assert!(sealed.persist(&dir.join("out")).is_err());
+        assert_eq!(entries(&dir), ["out"]);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn locked_publication_preserves_an_existing_dangling_symlink() {
+        let dir = test_dir("tempfile-locked-noclobber-link");
+        let dest = dir.join("out");
+        std::os::unix::fs::symlink("missing", &dest).unwrap();
+        let temp = TempFile::create(&dir.join("x."))
+            .unwrap()
+            .seal(0o600)
+            .unwrap();
+        assert_eq!(
+            temp.persist_new_locked(&dest).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read_link(dest).unwrap(), Path::new("missing"));
+        assert_eq!(entries(&dir), ["out"]);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn locked_publication_admits_only_one_concurrent_writer() {
+        let dir = test_dir("tempfile-locked-noclobber-race");
+        let dest = dir.join("out");
+        let stage = |bytes: &[u8]| {
+            let mut temp = TempFile::create(&dir.join("x.")).unwrap();
+            temp.file().write_all(bytes).unwrap();
+            temp.seal(0o600).unwrap()
+        };
+        let (left, right) = (stage(b"left"), stage(b"right"));
+        let gate = std::sync::Barrier::new(2);
+        let [a, b] = std::thread::scope(|scope| {
+            let publish = |temp: SealedTempFile| {
+                gate.wait();
+                temp.persist_new_locked(&dest)
+            };
+            let first = scope.spawn(move || publish(left));
+            let second = publish(right);
+            [first.join().unwrap(), second]
+        });
+        let (saved, error) = match (a, b) {
+            (Ok(()), Err(err)) => (b"left".as_slice(), err),
+            (Err(err), Ok(())) => (b"right".as_slice(), err),
+            outcomes => panic!("expected exactly one new file: {outcomes:?}"),
+        };
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(dest).unwrap(), saved);
         assert_eq!(entries(&dir), ["out"]);
     }
 

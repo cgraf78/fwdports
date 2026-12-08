@@ -15,11 +15,11 @@
 
 use super::files;
 use super::route::{self, Route};
-use crate::digest::{self, Sha256};
+use crate::driver::launch::read_argv;
 use crate::driver::record;
 use crate::driver::ssh::gate::{self as ssh_gate, GateError};
 use crate::fileio;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
@@ -113,7 +113,8 @@ pub fn launch(runtime: &Path) -> Result<Command, LaunchError> {
         let _ = fileio::publish_private(&runtime.join(files::DRIFT), class.as_bytes());
         LaunchError::Drift(drift)
     };
-    let et = verified_et(&runtime).ok_or_else(|| drift(Drift::Binary))?;
+    let (et, _) =
+        record::verified(&runtime.join(files::SOURCE)).ok_or_else(|| drift(Drift::Binary))?;
     let (target, argv) = launch_files(&runtime).ok_or_else(|| drift(Drift::Generation))?;
     let route = route::read(&runtime.join(files::ROUTE), &target)
         .ok()
@@ -127,19 +128,30 @@ pub fn launch(runtime: &Path) -> Result<Command, LaunchError> {
     // plain view now; the shim repeats it after that parse.
     check_ambient(&runtime, &target, route.as_ref()).map_err(LaunchError::Ssh)?;
 
+    let mut command = transport_command(&runtime, et).ok_or_else(|| drift(Drift::Generation))?;
+    let _ = fs::remove_file(runtime.join(files::DRIFT));
+    if let Some(route) = &route {
+        command.args(["--jumphost", &route.jump_selector]);
+    }
+    command.args(&argv).arg(&target);
+    Ok(command)
+}
+
+/// The stock binary always sees the private tmux-compatible environment,
+/// including when it is the nested transport behind an ettun engine.
+pub(crate) fn transport_command(runtime: &Path, et: PathBuf) -> Option<Command> {
     let bin = runtime.join(files::BIN_DIR);
     let shim = bin.join(files::SHIM);
     let tmp = runtime.join(files::TMP_DIR);
     let ready = real_dir(&bin)
-        && fs::symlink_metadata(&shim).is_ok_and(|m| !m.file_type().is_symlink())
+        && fs::symlink_metadata(&shim).is_ok_and(|m| m.is_file())
         && crate::trust::is_executable(&shim)
         && real_dir(&tmp);
     if !ready {
-        return Err(drift(Drift::Generation));
+        return None;
     }
 
-    let path = shim_path(&bin, std::env::var_os("PATH")).ok_or_else(|| drift(Drift::Generation))?;
-    let _ = fs::remove_file(runtime.join(files::DRIFT));
+    let path = shim_path(&bin, std::env::var_os("PATH"))?;
     let mut command = Command::new(et);
     crate::driver::private_umask(&mut command)
         .env("TERM", TERM)
@@ -147,11 +159,7 @@ pub fn launch(runtime: &Path) -> Result<Command, LaunchError> {
         .env("TMP", &tmp)
         .env("TEMP", &tmp)
         .env("PATH", path);
-    if let Some(route) = &route {
-        command.args(["--jumphost", &route.jump_selector]);
-    }
-    command.args(&argv).arg(&target);
-    Ok(command)
+    Some(command)
 }
 
 /// ET's `PATH`: the shim directory `bin`, then the `ambient` `PATH`, or
@@ -185,38 +193,13 @@ pub(crate) fn path_entry(dir: &Path) -> bool {
     bytes.starts_with(b"/") && !bytes.contains(&b':')
 }
 
-/// The recorded ET path when its file still has the recorded identity
-/// and digest.
-fn verified_et(runtime: &Path) -> Option<PathBuf> {
-    let (path, identity, digest) = record::executable(&runtime.join(files::SOURCE))?;
-    let expected = Sha256::from_hex(&digest?)?;
-    if !record::unchanged(&path, &identity) {
-        return None;
-    }
-    (digest::sha256_file(&path).ok()? == expected).then_some(path)
-}
-
 /// The recorded target (without its trailing newlines, as `$(<file)`
 /// read it) and the argv lines, each non-empty and safe to pass to exec.
 fn launch_files(runtime: &Path) -> Option<(String, Vec<OsString>)> {
     let target = read_text(&runtime.join(files::TARGET))?;
     let target = target.trim_end_matches('\n').to_owned();
-    let argv = lines(&runtime.join(files::ARGV))?;
+    let argv = read_argv(&runtime.join(files::ARGV))?;
     (!target.is_empty()).then_some((target, argv))
-}
-
-/// The lines of the generation file at `path`, read as Bash's
-/// `while read || [[ -n $element ]]` loop read them: each must be
-/// non-empty and safe to pass to exec. Preserve raw bytes for path options.
-fn lines(path: &Path) -> Option<Vec<OsString>> {
-    let bytes = crate::runtime::read_regular(path).ok()?;
-    let body = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
-    body.split(|&b| b == b'\n')
-        .map(|line| {
-            (!line.is_empty() && !line.iter().any(|b| b"\t\r\0".contains(b)))
-                .then(|| OsStr::from_bytes(line).to_owned())
-        })
-        .collect()
 }
 
 /// The generation file at `path` as text, read without following a link.
@@ -235,7 +218,11 @@ fn real_dir(path: &Path) -> bool {
 
 /// Recheck the plain configuration of the destination and, for a
 /// ProxyJump route, of the jump alias.
-fn check_ambient(runtime: &Path, target: &str, route: Option<&Route>) -> Result<(), GateError> {
+pub(crate) fn check_ambient(
+    runtime: &Path,
+    target: &str,
+    route: Option<&Route>,
+) -> Result<(), GateError> {
     ssh_gate::check(&runtime.join(files::AMBIENT_GATE), &[target.into()])?;
     if let Some(route) = route {
         ssh_gate::check(
@@ -307,7 +294,7 @@ pub fn shim(runtime: &Path, args: &[OsString]) -> Result<Command, ShimError> {
     let target = target.trim_end_matches('\n');
     // The record must hold exactly the compiled-in options: an option that
     // `ssh -G` does not print would otherwise slip past the digest.
-    let hardened = lines(&runtime.join(files::SSH_ARGV))
+    let hardened = read_argv(&runtime.join(files::SSH_ARGV))
         .filter(|h| *h == super::bootstrap::SSH_ARGV)
         .ok_or(ShimError::Generation)?;
     let route =

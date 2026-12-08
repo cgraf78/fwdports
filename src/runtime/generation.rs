@@ -9,7 +9,7 @@ use crate::pathtext;
 use crate::trust::{self, FileIdentity, NodeRole, TrustContext};
 use std::fs::{self, DirBuilder, Permissions};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 /// The directory beneath the runtime root that holds every generation.
@@ -18,6 +18,8 @@ pub const GENERATIONS_DIR: &str = "generations";
 const GENERATION_NAME: &str = "generation";
 /// The manifest's file name inside its generation.
 pub const MANIFEST_FILE: &str = "manifest";
+/// The pinned program that distinguishes native state from Bash state.
+pub const NATIVE_IMAGE: &str = "fwdports-internal";
 /// The resolved profile's first line, the only schema version accepted.
 const SOURCE_VERSION_LINE: &[u8] = b"version\t1";
 /// The manifest's header keys, before the resolved records. The second
@@ -26,6 +28,16 @@ const MANIFEST_HEADER: [&[u8]; 3] = [b"version", b"generation", b"target"];
 /// The manifest's recorded target when the start named none. Explicit, so
 /// omission is distinguishable from a truncated record.
 const NO_TARGET: &str = "none";
+
+/// Whether the generation has the native runtime's private image. This
+/// distinguishes formats, not ownership: normal operations still need
+/// authenticated pointer, manifest, and process evidence.
+pub fn is_native(generation: &Path) -> bool {
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    fs::symlink_metadata(generation.join(NATIVE_IMAGE))
+        .is_ok_and(|m| m.is_file() && m.uid() == uid && m.mode() & 0o7777 == PRIVATE_DIR_MODE)
+}
 
 /// Create a generation beneath `root` whose manifest records the resolved
 /// profile `canonical` (resolver output, see

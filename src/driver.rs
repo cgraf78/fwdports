@@ -4,10 +4,12 @@
 
 pub mod autossh;
 pub mod et;
+pub mod ettun;
 pub mod external;
 pub mod launch;
 pub mod listeners;
 pub mod ports;
+pub mod runner;
 pub mod ssh;
 
 use crate::config::{Identifier, Record};
@@ -19,6 +21,7 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 /// The OpenSSH driver.
 pub const SSH: &str = "ssh";
@@ -167,6 +170,7 @@ fn vet(meta: &fs::Metadata, ctx: &TrustContext) -> Result<(), Vetting> {
 /// their reading: one owner for the keys and the line format that the
 /// resolvers write and the SSH gate reads back.
 mod record {
+    use crate::digest::{self, Sha256};
     use crate::trust::{self, FileIdentity};
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
@@ -238,6 +242,18 @@ mod record {
             && FileIdentity::lstat(path).is_ok_and(|now| now.record() == identity)
     }
 
+    /// The absolute executable and digest only if the published identity
+    /// and bytes still match on this launch attempt.
+    pub fn verified(file: &Path) -> Option<(PathBuf, Sha256)> {
+        let (path, identity, digest) = executable(file)?;
+        let expected = Sha256::from_hex(&digest?)?;
+        (path.is_absolute()
+            && unchanged(&path, &identity)
+            && digest::sha256_file(&path).ok()? == expected
+            && unchanged(&path, &identity))
+        .then_some((path, expected))
+    }
+
     fn trim_tabs(bytes: &[u8]) -> &[u8] {
         let start = bytes
             .iter()
@@ -297,6 +313,22 @@ where
     S: AsRef<OsStr>,
 {
     probe(path).args(args).output()
+}
+
+/// A concurrent fork can briefly inherit a snapshot's writable descriptor
+/// even though the descriptor is close-on-exec. Retry only ETXTBSY, which
+/// means no program was started. A persistent writer and every other launch
+/// failure are still errors.
+pub(crate) fn retry_exec_busy<T>(mut start: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let deadline = Instant::now() + Duration::from_millis(250);
+    loop {
+        match start() {
+            Err(err) if err.raw_os_error() == Some(libc::ETXTBSY) && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            result => return result,
+        }
+    }
 }
 
 #[cfg(test)]

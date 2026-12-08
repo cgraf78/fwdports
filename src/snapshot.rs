@@ -75,6 +75,8 @@ pub enum SnapshotError {
     ParentUnavailable,
     /// The destination's parent is not trusted.
     Parent(TrustError),
+    /// The destination already exists.
+    DestinationExists,
     /// The temporary copy could not be created.
     CannotCreate(PathBuf, io::Error),
     /// The source could not be read or the copy written and synced.
@@ -94,6 +96,7 @@ impl fmt::Display for SnapshotError {
             // Bash's wording, which named no cause; `source()` carries it.
             Self::CannotIdentifySource(_) => f.write_str("cannot identify source before copy"),
             Self::ParentUnavailable => f.write_str("snapshot parent is unavailable"),
+            Self::DestinationExists => f.write_str("snapshot destination already exists"),
             Self::CannotCreate(parent, err) => {
                 write!(f, "cannot create snapshot in {}: {err}", parent.display())
             }
@@ -118,7 +121,7 @@ impl std::error::Error for SnapshotError {
             | Self::CannotCopy(err)
             | Self::CannotProtect(_, err)
             | Self::CannotPublish(_, err) => Some(err),
-            Self::ParentUnavailable | Self::Changed => None,
+            Self::ParentUnavailable | Self::DestinationExists | Self::Changed => None,
         }
     }
 }
@@ -184,6 +187,70 @@ fn snapshot_with(
     tmp.persist(destination)
         .map_err(|err| SnapshotError::CannotPublish(destination.to_owned(), err))?;
     Ok(digest)
+}
+
+/// Copy the executable at `source`, which resolution recorded with
+/// `identity` and `digest`, to `destination` with mode 0700
+/// (`fwdports_ettun_snapshot_executable` in `lib/fwdports/drivers.sh`).
+///
+/// The source was trusted when it was resolved, and an unchanged
+/// identity (which covers owner and mode) carries that trust forward: the
+/// copy is refused unless the file still has that identity before and
+/// after the copy and the bytes copied hash to `digest`. The destination
+/// must not exist yet, and its parent must be a real, trusted directory.
+pub fn snapshot_pinned(
+    source: &Path,
+    identity: &FileIdentity,
+    digest: &Sha256,
+    destination: &Path,
+    ctx: &TrustContext,
+) -> Result<(), SnapshotError> {
+    snapshot_pinned_with(source, identity, digest, destination, ctx, || {})
+}
+
+/// [`snapshot_pinned`] with a hook that runs after the copy and before
+/// the source is checked again, which tests use to replace it.
+fn snapshot_pinned_with(
+    source: &Path,
+    identity: &FileIdentity,
+    digest: &Sha256,
+    destination: &Path,
+    ctx: &TrustContext,
+    after_copy: impl FnOnce(),
+) -> Result<(), SnapshotError> {
+    let unchanged = || FileIdentity::lstat(source).is_ok_and(|now| now == *identity);
+    if !unchanged() {
+        return Err(SnapshotError::Changed);
+    }
+    let parent_bytes = pathtext::dirname(pathtext::bytes(destination));
+    let parent = pathtext::path(parent_bytes);
+    if parent_bytes == pathtext::bytes(destination) || !trust::is_real_dir(&parent) {
+        return Err(SnapshotError::ParentUnavailable);
+    }
+    if fs::symlink_metadata(destination).is_ok() {
+        return Err(SnapshotError::DestinationExists);
+    }
+    trust::validate_node(&parent, NodeRole::SnapshotParent, ctx).map_err(SnapshotError::Parent)?;
+
+    let mut tmp = TempFile::create(&parent.join(".fwdports.snapshot."))
+        .map_err(|err| SnapshotError::CannotCreate(parent.clone(), err))?;
+    let copied = copy_from(source, identity, tmp.file())?;
+    let kind = SnapshotKind::Executable;
+    let tmp = tmp.seal(kind.mode()).map_err(|err| match err {
+        SealError::Sync(err) => SnapshotError::CannotCopy(err),
+        SealError::Protect(err) => SnapshotError::CannotProtect(destination.to_owned(), err),
+    })?;
+    after_copy();
+    if copied != *digest || !unchanged() {
+        return Err(SnapshotError::Changed);
+    }
+    tmp.persist_new(destination).map_err(|err| {
+        if err.kind() == io::ErrorKind::AlreadyExists {
+            SnapshotError::DestinationExists
+        } else {
+            SnapshotError::CannotPublish(destination.to_owned(), err)
+        }
+    })
 }
 
 /// Copy the regular file at `source` into `out`, returning the digest of

@@ -285,9 +285,13 @@ fn claim<'a>(
 /// and port. ET reports a tunnel it could not bind only in its log, so
 /// without a check a dead forward would look healthy.
 fn checked(records: &[Record], leg: &Identifier, spec: &str) -> bool {
-    let Some(forward) = forward(spec) else {
-        return false;
-    };
+    forward(spec).is_some_and(|forward| has_check(records, leg, &forward))
+}
+
+/// Whether `leg` has a check probing `forward`'s bound address and port.
+/// ET and ettun both learn of a forward they could not bind only from
+/// such a check.
+pub fn has_check(records: &[Record], leg: &Identifier, forward: &Forward<'_>) -> bool {
     records.iter().any(|record| match record {
         Record::Check(check) => {
             &check.leg == leg

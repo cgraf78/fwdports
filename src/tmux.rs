@@ -320,6 +320,6 @@ fn tab_fields<const N: usize>(line: &str) -> [&str; N] {
 }
 
 #[cfg(test)]
-mod test_server;
+pub(crate) mod test_server;
 #[cfg(test)]
 mod tests;

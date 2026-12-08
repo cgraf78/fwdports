@@ -1,0 +1,16 @@
+Usage:
+  fwdports [start] [TARGET] [--profile NAME] [--config FILE] [--force]
+  fwdports status
+  fwdports inspect
+  fwdports stop
+  fwdports attach
+  fwdports --version
+  fwdports --driver-api-version
+  fwdports --help
+
+Start or inspect one profile-driven set of port forwards in tmux.
+OpenSSH is the default driver. The built-in autossh, Eternal Terminal (et),
+and ettun drivers, and external drivers in
+${XDG_CONFIG_HOME:-$HOME/.config}/fwdports/drivers.d/, are used only when
+selected. Configuration defaults to
+${XDG_CONFIG_HOME:-$HOME/.config}/fwdports/tunnels.conf.

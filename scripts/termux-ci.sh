@@ -12,6 +12,11 @@ stage=.termux-ci/tests
 # TMPDIR is writable and, unlike Debian's /tmp, allows exec.
 FWDPORTS_TEST_TMPDIR=$(mktemp -d "${TMPDIR:?TMPDIR must be set}/fwdports-tests.XXXXXXXX")
 export FWDPORTS_TEST_TMPDIR
+trap 'rm -rf -- "$FWDPORTS_TEST_TMPDIR"' EXIT
+FWDPORTS_TEST_CLI=$(pwd -P)/.termux-ci/bin/fwdports
+export FWDPORTS_TEST_CLI
+[[ -x $FWDPORTS_TEST_CLI ]]
+"$FWDPORTS_TEST_CLI" --driver-api-version
 ran=0
 for executable in "$stage"/*; do
   [[ -f $executable && -x $executable ]] || continue

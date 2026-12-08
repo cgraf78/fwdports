@@ -5,6 +5,8 @@
 //! slice (see `docs/rust-port.md`). Each module owns the same responsibility
 //! as its Bash counterpart so the two can be compared directly during review.
 
+pub mod cli;
+pub mod command;
 pub mod config;
 pub mod controller;
 pub mod digest;

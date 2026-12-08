@@ -286,7 +286,7 @@ fn api_spawn_does_not_retry_an_unrelated_error() {
     let mut calls = 0;
     let err = spawn_query(|| {
         calls += 1;
-        Err(io::Error::from_raw_os_error(libc::ENOEXEC))
+        Err::<(), _>(io::Error::from_raw_os_error(libc::ENOEXEC))
     })
     .unwrap_err();
     assert_eq!(err.raw_os_error(), Some(libc::ENOEXEC));

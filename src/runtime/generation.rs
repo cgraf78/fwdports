@@ -241,7 +241,7 @@ fn ensure_generations_dir(path: &Path) -> Result<(), RuntimeError> {
 
 /// Whether a target override is `^[][A-Za-z0-9._:@%+,=-]+$` and does not
 /// start with `-`, so it can never be read as an option.
-fn is_safe_target(target: &str) -> bool {
+pub(crate) fn is_safe_target(target: &str) -> bool {
     !target.starts_with('-')
         && !target.is_empty()
         && target

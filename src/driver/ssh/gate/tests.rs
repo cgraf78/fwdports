@@ -277,7 +277,7 @@ fn failed_preparation_leaves_no_ready_marker() {
 }
 
 #[test]
-fn digest_publication_failure_leaves_no_ready_marker() {
+fn digest_removal_failure_stops_before_the_identity() {
     let bin = Bin::new("ssh-gate-digest-fails");
     let ssh = resolve(bin.ssh("OpenSSH_9.9p1").as_os_str(), &bin.ctx).unwrap();
     let dir = bin.root.join("generation");

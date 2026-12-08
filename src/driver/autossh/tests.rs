@@ -39,6 +39,16 @@ fn multi_line_version_keeps_the_autossh_line() {
 }
 
 #[test]
+fn the_first_autossh_line_is_recorded() {
+    let bin = Bin::new("autossh-resolve-first");
+    let tool = bin.script("autossh", "echo 'autossh 1.4g'; echo 'autossh helper 2'\n");
+    assert_eq!(
+        resolve(tool.as_os_str(), &bin.ctx).unwrap().version(),
+        "autossh 1.4g"
+    );
+}
+
+#[test]
 fn missing_autossh_is_unavailable() {
     let bin = Bin::new("autossh-resolve-missing");
     let err = resolve(bin.root.join("autossh").as_os_str(), &bin.ctx).unwrap_err();

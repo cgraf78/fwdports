@@ -16,9 +16,9 @@ pub const COMMAND_ENV: &str = "FWDPORTS_AUTOSSH_COMMAND";
 pub const DEFAULT_COMMAND: &str = "autossh";
 
 /// A resolved autossh executable.
-#[derive(Clone, Debug, PartialEq, Eq)]
 ///
 /// Only [`resolve`] makes one, so its path always fits its record.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Autossh {
     path: PathBuf,
     version: String,

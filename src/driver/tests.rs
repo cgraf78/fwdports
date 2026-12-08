@@ -89,6 +89,41 @@ fn location_needs_private_writes() {
 }
 
 #[test]
+fn a_stranger_owner_is_refused_before_the_mode() {
+    let bin = Bin::new("driver-vet-owner");
+    let tool = bin.script("tool", "exit 0\n");
+    chmod(&tool, 0o722);
+    let meta = fs::symlink_metadata(&tool).unwrap();
+    let stranger = TrustContext {
+        euid: meta.uid().wrapping_add(1).max(1),
+        ..bin.ctx.clone()
+    };
+    if meta.uid() == 0 {
+        // Root-owned files are trusted for everyone; covered below.
+        assert_eq!(vet(&meta, &stranger), Err(Vetting::Writable));
+    } else {
+        assert_eq!(vet(&meta, &stranger), Err(Vetting::UntrustedOwner));
+    }
+    assert_eq!(vet(&meta, &bin.ctx), Err(Vetting::Writable));
+}
+
+#[test]
+fn a_root_owned_executable_is_trusted_by_anyone() {
+    let root_file = ["/bin/sh", "/usr/bin/env"]
+        .into_iter()
+        .filter_map(|p| fs::metadata(p).ok())
+        .find(|m| m.uid() == 0 && m.mode() & 0o022 == 0);
+    let Some(meta) = root_file else {
+        return; // No root-owned file to test with (some Termux layouts).
+    };
+    let stranger = TrustContext {
+        euid: 4242,
+        ..TrustContext::current()
+    };
+    assert_eq!(vet(&meta, &stranger), Ok(()));
+}
+
+#[test]
 fn record_fields_follow_bash_read() {
     let parsed: Vec<(&[u8], &[u8])> =
         record::fields(b"path\t/a\tb\n\tkey\t\tvalue\t\nbare\n").collect();
@@ -127,10 +162,20 @@ fn version_text_needs_success() {
 #[cfg(target_os = "linux")]
 #[test]
 fn probes_read_no_input() {
-    let bin = Bin::new("driver-probe-stdin");
-    let tool = bin.script("tool", "readlink /proc/$$/fd/0\n");
-    let output = run_captured(&tool, ["-V"]).unwrap();
-    assert_eq!(output.stdout, b"/dev/null\n");
+    crate::isolated_test!(probes_read_no_input, {
+        // Give this process a pipe for input, so an inherited one shows.
+        let mut fds = [0; 2];
+        // SAFETY: pipe fills two descriptors; dup2 replaces this isolated
+        // child's own standard input, which nothing else reads.
+        unsafe {
+            assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
+            assert_eq!(libc::dup2(fds[0], 0), 0);
+        }
+        let bin = Bin::new("driver-probe-stdin");
+        let tool = bin.script("tool", "readlink /proc/$$/fd/0\n");
+        let output = run_captured(&tool, ["-V"]).unwrap();
+        assert_eq!(output.stdout, b"/dev/null\n");
+    });
 }
 
 #[test]

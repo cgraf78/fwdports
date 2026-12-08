@@ -204,7 +204,7 @@ macro_rules! versions {
             #[test]
             fn $name() {
                 let got = openssh_version($text).map(|(v, a, b)| (v, a, b));
-                let want: Option<(&str, u32, u32)> = $want;
+                let want: Option<(&str, u64, u64)> = $want;
                 assert_eq!(got, want.map(|(v, a, b)| (v.to_owned(), a, b)));
             }
         )*
@@ -218,7 +218,10 @@ versions! {
     version_without_minor: "OpenSSH_9" => None,
     version_without_digits: "OpenSSH_x.y OpenSSH_7.9" => Some(("OpenSSH_7.9", 7, 9)),
     version_absent: "Dropbear" => None,
-    version_minor_beyond_u32: "OpenSSH_7.99999999999" => Some(("OpenSSH_7.99999999999", 0, 0)),
+    version_minor_beyond_u32: "OpenSSH_7.99999999999" => Some(("OpenSSH_7.99999999999", 7, 99999999999)),
+    version_major_beyond_u32: "OpenSSH_4294967296.0" => Some(("OpenSSH_4294967296.0", 4294967296, 0)),
+    version_beyond_i64: "OpenSSH_9223372036854775808.0" => Some(("OpenSSH_9223372036854775808.0", 0, 0)),
+    version_at_i64_max: "OpenSSH_9223372036854775807.0" => Some(("OpenSSH_9223372036854775807.0", 9223372036854775807, 0)),
     version_with_empty_minor: "OpenSSH_9." => None,
     version_with_leading_zeros: "OpenSSH_08.01" => Some(("OpenSSH_08.01", 8, 1)),
 }

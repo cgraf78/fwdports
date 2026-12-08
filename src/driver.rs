@@ -62,13 +62,30 @@ fn locate(requested: &OsStr, ctx: &TrustContext) -> Result<(PathBuf, fs::Metadat
     let Ok(meta) = fs::symlink_metadata(&path) else {
         return Err(LocateError::Unidentified(path));
     };
+    match vet(&meta, ctx) {
+        Ok(()) => Ok((path, meta)),
+        Err(Vetting::UntrustedOwner) => Err(LocateError::UntrustedOwner(path)),
+        Err(Vetting::Writable) => Err(LocateError::Writable(path)),
+    }
+}
+
+/// Why [`vet`] refused an executable's metadata.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Vetting {
+    UntrustedOwner,
+    Writable,
+}
+
+/// Whether an executable is owned by root or the effective UID, then
+/// whether it is safe from group and other writes, in Bash's order.
+fn vet(meta: &fs::Metadata, ctx: &TrustContext) -> Result<(), Vetting> {
     if meta.uid() != 0 && meta.uid() != ctx.euid {
-        return Err(LocateError::UntrustedOwner(path));
+        return Err(Vetting::UntrustedOwner);
     }
     if meta.mode() & 0o022 != 0 {
-        return Err(LocateError::Writable(path));
+        return Err(Vetting::Writable);
     }
-    Ok((path, meta))
+    Ok(())
 }
 
 /// The tab-separated records a resolved dependency is written as, and

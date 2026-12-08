@@ -20,7 +20,7 @@ pub const COMMAND_ENV: &str = "FWDPORTS_SSH_COMMAND";
 
 /// The oldest OpenSSH release accepted, as (major, minor): the floor Bash
 /// enforced.
-const MINIMUM_VERSION: (u32, u32) = (7, 6);
+const MINIMUM_VERSION: (u64, u64) = (7, 6);
 
 /// No `ssh` was named and the platform has none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,9 +69,9 @@ pub fn command_from_env(ctx: &TrustContext) -> Result<OsString, NoStockSsh> {
 
 /// A resolved OpenSSH executable: the canonical path, the identity of the
 /// file there, and the version it reported.
-#[derive(Clone, Debug, PartialEq, Eq)]
 ///
 /// Only [`resolve`] makes one, so its path always fits its record.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Openssh {
     path: PathBuf,
     identity: FileIdentity,
@@ -165,10 +165,10 @@ pub fn resolve(requested: &OsStr, ctx: &TrustContext) -> Result<Openssh, Resolve
 }
 
 /// The first `OpenSSH_MAJOR.MINOR...` token in `text`, up to whitespace or
-/// a comma, with its major and minor numbers. A number too large to
-/// compare reads as 0.0, so it is refused as too old: Bash's arithmetic
-/// wrapped it, typically negative.
-fn openssh_version(text: &str) -> Option<(String, u32, u32)> {
+/// a comma, with its major and minor numbers. A number beyond signed
+/// 64 bits reads as 0.0, so it is refused as too old: Bash's arithmetic
+/// wrapped it, usually negative.
+fn openssh_version(text: &str) -> Option<(String, u64, u64)> {
     let mut rest = text;
     while let Some(at) = rest.find("OpenSSH_") {
         let token = &rest[at..];
@@ -182,7 +182,9 @@ fn openssh_version(text: &str) -> Option<(String, u32, u32)> {
             .map(split_digits)
             .filter(|(minor, _)| !minor.is_empty());
         if let (false, Some((minor, _))) = (major.is_empty(), minor) {
-            let numbers = major.parse().ok().zip(minor.parse().ok());
+            // Bash compared in signed 64-bit arithmetic.
+            let parse = |s: &str| s.parse::<i64>().ok().map(i64::unsigned_abs);
+            let numbers = parse(major).zip(parse(minor));
             let (major, minor) = numbers.unwrap_or((0, 0));
             return Some((token.to_owned(), major, minor));
         }

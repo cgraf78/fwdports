@@ -83,6 +83,13 @@ ettun gates, the ET SSH wrapper, the built-in runner, and the Darwin session
 enumerator) become internal modes of the one binary. They are not a public
 interface.
 
+The generation keeps one private copy of the binary that prepared it. Each
+leg's runner and its gate entry points are hardlinks to that image, published
+before the leg's `driver-kind` record. Replacing the installed command therefore
+cannot change a running generation's launch behavior. The runner is passed
+to tmux as direct argv, supervises one child for SSH, autossh, and ET, and
+replaces itself for ettun so the actual tunnel retains the pane's PID and tty.
+
 Slice 9 preserves executable driver API v1 and the `drivers/NAME` and
 `drivers/NAME.digest` generation records. The API module checks and snapshots
 each executable once and builds the fixed argv for each leg. The controller
@@ -198,3 +205,9 @@ contract was stricter in Bash than written, which the table says.
 | Port numbers in diagnostics | Listener diagnostics echoed the port as the forward wrote it (`local forward port 02020 already has a listener`) | Every listener and eviction diagnostic names the port in plain decimal (`2020`), the port the inspectors were asked about |
 | Listener diagnostic lines | Each line of an occupied-port diagnostic carried its own `fwdports:` prefix | The message is two lines and the report; a caller prefixes only the first |
 | Listener discovery output | Discovery lines that were not PIDs (`14x`, an overflowing number) counted as listeners still present, PIDs from `/proc` came in text order, inspectors read the caller's standard input, and their output was shown byte for byte | Lines that are not PIDs are ignored, `/proc` order is numeric, inspectors run with no input, and output that is not UTF-8 is shown lossily |
+| Built-in launcher provenance | The runner executed the named generation gate script, and the direct SSH gate used the argv supplied by its caller | Runner and gate aliases must refer to the generation's private program inode, and the direct SSH gate reads only the prepared argv and target, including when called by autossh |
+| ettun generation records | Shell commands normalized some malformed fields, and an argument of the right length could still hold an option where a forward port belonged | The outer gate validates the complete provider shape, numeric ports, and recorded capabilities again. Invalid records are generation drift |
+| ettun snapshots | A destination created after the existence check could be overwritten by the final rename | Publication does not replace an existing destination, even if it appeared during the copy |
+| SSH retry after a stable connection | After a 60-second connection exited, Bash reset its consecutive failures to zero and passed negative one to the delay helper. That helper refused it and the runner exited | Rust resets the failure count and retries after the first-step delay without treating a stable connection as a launch failure |
+| Runner image selection | The installed launcher and its shell modules were opened by path | A generation pins one image and binds all leg entrypoints to that inode. On Linux the pin copies the running inode via procfs. On macOS, where a running executable has no procfs handle, the pin opens its reported path and checks the opened image for changes while copying. Install before starting a generation, rather than replacing that path during startup |
+| Built-in runner backoff interruption | A synchronous shell `sleep` could delay responding to a stop until the backoff elapsed | A stop wakes the retry wait immediately, without launching another child |

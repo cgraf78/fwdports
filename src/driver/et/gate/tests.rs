@@ -327,6 +327,18 @@ fn a_linked_bootstrap_record_fails_with_status_70() {
 }
 
 #[test]
+fn an_executable_directory_cannot_stand_in_for_the_ssh_shim() {
+    let generation = Generation::direct("et-shim-directory");
+    let shim = generation.path(files::BIN_DIR).join(files::SHIM);
+    fs::remove_file(&shim).unwrap();
+    fs::create_dir(&shim).unwrap();
+    assert_eq!(
+        launch(&generation.runtime).unwrap_err(),
+        LaunchError::Drift(Drift::Generation)
+    );
+}
+
+#[test]
 fn a_missing_shim_or_temporary_directory_is_generation_drift() {
     let shim = |g: &Generation| g.path(files::BIN_DIR).join(files::SHIM);
     type Break = fn(&Generation, &Path);

@@ -144,7 +144,7 @@ pub(crate) fn transport_command(runtime: &Path, et: PathBuf) -> Option<Command> 
     let shim = bin.join(files::SHIM);
     let tmp = runtime.join(files::TMP_DIR);
     let ready = real_dir(&bin)
-        && fs::symlink_metadata(&shim).is_ok_and(|m| !m.file_type().is_symlink())
+        && fs::symlink_metadata(&shim).is_ok_and(|m| m.is_file())
         && crate::trust::is_executable(&shim)
         && real_dir(&tmp);
     if !ready {

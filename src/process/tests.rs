@@ -263,3 +263,24 @@ fn start_identity_with_a_carriage_return_is_refused() {
 fn start_identity_with_a_nul_is_refused() {
     assert_eq!(StartIdentity::parse("a\0b"), None);
 }
+
+#[test]
+fn signal_to_a_group_beyond_the_pid_range_fails() {
+    // Such a group cannot exist, and converting it must not wrap into a
+    // negative value that would address every process.
+    let err = System.signal_group(id(u32::MAX), Signal::Term).unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::ESRCH));
+}
+
+#[test]
+fn signal_reaches_a_whole_group() {
+    let mut child = Command::new(crate::test_support::sh())
+        .args(["-c", "sleep 30 & wait"])
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pgid = id(child.id());
+    System.signal_group(pgid, Signal::Kill).unwrap();
+    child.wait().unwrap();
+    scope::wait_group_empty(&System, pgid, 250, Duration::from_millis(20)).unwrap();
+}

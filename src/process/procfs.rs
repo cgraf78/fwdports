@@ -27,6 +27,7 @@ pub(super) fn scan() -> Result<Vec<Process>, ScanError> {
 /// being read.
 pub(super) fn inspect(pid: u32) -> Result<Option<Process>, ScanError> {
     match fs::read(format!("/proc/{pid}/stat")) {
+        Ok(line) if released(&line) => Ok(None),
         Ok(line) => parse_stat(pid, &line).map(Some),
         // ESRCH: the process exited between open and read. EACCES: a
         // process hidden from this user (hidepid, Android's per-app
@@ -34,6 +35,19 @@ pub(super) fn inspect(pid: u32) -> Result<Option<Process>, ScanError> {
         Err(err) if is_gone(&err) => Ok(None),
         Err(err) => Err(ScanError::Io(err)),
     }
+}
+
+/// Whether the line shows a process the kernel is releasing (state `X`,
+/// or `x` on Linux 2.6.33 to 3.13). Such a process has exited and been reaped;
+/// its group and session already read as -1, so it would otherwise fail
+/// the parse and with it the whole scan, whenever any process on the
+/// system happened to be mid-exit. A zombie (`Z`) has not been reaped and
+/// is still parsed: it stays a member of its group and session.
+fn released(line: &[u8]) -> bool {
+    let Some(split) = line.windows(2).rposition(|pair| pair == b") ") else {
+        return false;
+    };
+    matches!(line.get(split + 2..split + 4), Some([b'X' | b'x', b' ']))
 }
 
 fn is_gone(err: &io::Error) -> bool {

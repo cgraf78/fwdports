@@ -74,7 +74,7 @@ pub(crate) fn running_control() -> Control {
         phase: Phase::Running,
         desired: Desired::Running,
         controller_pid: Some(std::process::id()),
-        controller_start: Some("linux:12345".to_owned()),
+        controller_start: crate::process::StartIdentity::parse("linux:12345"),
         probe: Probe::Passing,
     }
 }

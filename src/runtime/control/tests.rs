@@ -1,5 +1,6 @@
 use super::*;
 use crate::digest;
+use crate::process::StartIdentity;
 use crate::runtime::test_fixture::{
     self, Fixture, chmod, initial_control, mode, nonce, running_control, temporaries,
 };
@@ -205,47 +206,13 @@ fn untrusted_existing_record_is_refused() {
     );
 }
 
-fn start_identity_error(name: &str, start: &str) -> RuntimeError {
-    let fixture = Fixture::new(name);
-    let (generation, digest) = fixture.generation();
-    let control = Control {
-        controller_start: Some(start.to_owned()),
-        ..running_control()
-    };
-    write(&generation, digest, &control, &fixture.ctx).unwrap_err()
-}
-
-#[test]
-fn start_identity_with_a_tab_is_refused() {
-    let err = start_identity_error("control-start-tab", "a\tb");
-    assert!(matches!(err, RuntimeError::InvalidStartIdentity), "{err:?}");
-}
-
-#[test]
-fn start_identity_with_a_newline_is_refused() {
-    let err = start_identity_error("control-start-newline", "a\nb");
-    assert!(matches!(err, RuntimeError::InvalidStartIdentity), "{err:?}");
-}
-
-#[test]
-fn start_identity_with_a_carriage_return_is_refused() {
-    let err = start_identity_error("control-start-cr", "a\r");
-    assert!(matches!(err, RuntimeError::InvalidStartIdentity), "{err:?}");
-}
-
-#[test]
-fn empty_start_identity_is_refused() {
-    let err = start_identity_error("control-start-empty", "");
-    assert!(matches!(err, RuntimeError::InvalidStartIdentity), "{err:?}");
-}
-
 #[test]
 fn start_identity_with_spaces_is_kept() {
     // The BSD form is `ps -o lstart` text.
     let fixture = Fixture::new("control-start-spaces");
     let (generation, digest) = fixture.generation();
     let control = Control {
-        controller_start: Some("bsd:Mon Dec  7 10:00:00 2026".to_owned()),
+        controller_start: StartIdentity::parse("bsd:Mon Dec  7 10:00:00 2026"),
         ..running_control()
     };
     write(&generation, digest, &control, &fixture.ctx).unwrap();
@@ -566,9 +533,15 @@ fn non_utf8_start_identity_is_an_invalid_value() {
 }
 
 #[test]
-fn start_identity_with_a_nul_is_refused() {
-    let err = start_identity_error("control-start-nul", "a\0b");
-    assert!(matches!(err, RuntimeError::InvalidStartIdentity), "{err:?}");
+fn carriage_return_in_start_identity_is_an_invalid_value() {
+    // The reader holds stored identities to the writer's rule. Bash read
+    // the CR into the value; only a tampered record carries one.
+    let err = value_error(
+        "control-read-start-cr",
+        "controller-start\tnone",
+        "controller-start\tlinux:5\r",
+    );
+    assert!(matches!(err, RuntimeError::ControlInvalidValue), "{err:?}");
 }
 
 #[test]

@@ -124,16 +124,44 @@ fn unreaped_child_is_an_inert_zombie() {
     let mut child = session_leader();
     let pid = child.id();
     child.kill().unwrap();
+    // Linux keeps a zombie's record readable; libproc may report it as
+    // gone instead. Either way it must stop counting as live.
+    eventually("the child is no longer live", || {
+        System.inspect(pid).unwrap().is_none_or(|p| p.is_inert())
+    });
+    if let Some(zombie) = System.inspect(pid).unwrap() {
+        assert_eq!(zombie.state, 'Z');
+    }
+    assert_eq!(scope::live_group(&System, id(pid)), Observation::Absent);
+    child.wait().unwrap();
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn zombie_keeps_its_group_membership() {
+    let mut child = session_leader();
+    let pid = child.id();
+    child.kill().unwrap();
     eventually("the child is a zombie", || {
         System.inspect(pid).unwrap().is_some_and(|p| p.is_inert())
     });
-    assert_eq!(System.inspect(pid).unwrap().unwrap().state, 'Z');
-    // The zombie still holds its group, but cleanup has nothing left.
     assert!(matches!(
         scope::group(&System, id(pid)),
         Observation::Members(_)
     ));
-    assert_eq!(scope::live_group(&System, id(pid)), Observation::Absent);
+    child.wait().unwrap();
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn zombie_session_leader_is_absent() {
+    // Its zombie record proves the anchor is the inert original leader.
+    let mut child = session_leader();
+    let pid = child.id();
+    child.kill().unwrap();
+    eventually("the child is a zombie", || {
+        System.inspect(pid).unwrap().is_some_and(|p| p.is_inert())
+    });
     assert_eq!(scope::live_session(&System, id(pid)), Observation::Absent);
     child.wait().unwrap();
 }

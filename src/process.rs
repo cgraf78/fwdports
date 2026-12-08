@@ -41,8 +41,11 @@ pub type Id = NonZeroU32;
 /// One process as the kernel describes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Process {
+    /// The process ID.
     pub pid: u32,
+    /// The parent's PID.
     pub ppid: u32,
+    /// The process group ID.
     pub pgid: u32,
     /// The session ID, or `None` where it cannot be read (on macOS, for a
     /// process another user runs).

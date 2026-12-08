@@ -67,7 +67,9 @@ pub(super) fn inspect(pid: u32) -> Result<Option<Process>, ScanError> {
     let mut info: libc::proc_bsdinfo = unsafe { mem::zeroed() };
     match pid_info(c_pid, libc::PROC_PIDTBSDINFO, &mut info) {
         Info::Read => {}
-        Info::Gone => return Ok(None),
+        // xnu may refuse a zombie's full record as missing while the
+        // process table still lists it; the short record says which.
+        Info::Gone => return short(c_pid, pid),
         // The full record is restricted to processes with the caller's
         // effective user, which leaves out a setuid program running in a
         // pane's session (its real user, and so `kill`, is still ours).

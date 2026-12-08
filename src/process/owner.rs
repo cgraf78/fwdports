@@ -20,11 +20,14 @@ use std::time::Duration;
 /// usually 0, so the recorded value could not be compared anyway.)
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Leader {
+    /// The leader's PID, which is also its session ID.
     pub pid: Id,
+    /// The leader's start identity when the pane was recorded.
     pub start: StartIdentity,
     /// The pane terminal's device number, resolved by the caller from the
     /// path tmux reported (see [`super::tty_device`]).
     pub tty: u64,
+    /// The leader's process group when the pane was recorded.
     pub pgid: Id,
 }
 
@@ -93,7 +96,9 @@ impl std::error::Error for OwnershipError {}
 /// PID) and the leader's group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SessionScope {
+    /// The session to signal, the leader's PID.
     pub sid: Id,
+    /// The leader's process group.
     pub pgid: Id,
 }
 

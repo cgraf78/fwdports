@@ -212,6 +212,21 @@ fn verify_live_pane_uses_one_client_launch() {
 }
 
 #[test]
+fn status_snapshot_checks_the_leader_lifetime_even_when_tmux_matches() {
+    let scene = Scene::recorded("pane-status-snapshot-lifetime");
+    let table = Doctored(|mut process: Process| {
+        process.start = None;
+        Some(process)
+    });
+    assert!(!all_live_for_status(
+        &scene.test.server,
+        &table,
+        &[scene.binding()],
+        &scene.fixture.ctx,
+    ));
+}
+
+#[test]
 fn verify_rechecks_individually_after_an_incomplete_batch() {
     let scene = Scene::recorded("pane-verify-incomplete-batch");
     let (server, log) = scene.test.counted_with(

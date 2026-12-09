@@ -3,6 +3,7 @@
 use super::*;
 use crate::config::Value;
 use crate::driver::tests::{Bin, reserved_port};
+use crate::runtime::test_fixture::private_dir;
 use std::ffi::OsString;
 use std::fs;
 use std::net::TcpListener;
@@ -94,7 +95,7 @@ impl Scene {
 fn stock_preflight_and_prepare_share_only_the_version_probe() {
     let bin = Bin::new("ssh-prepare-stock-version");
     let log = bin.root.join("ssh-queries");
-    fs::create_dir(bin.root.join("bin")).unwrap();
+    private_dir(&bin.root.join("bin"));
     bin.script(
         "bin/ssh",
         &format!(
@@ -122,8 +123,7 @@ fn stock_preflight_and_prepare_share_only_the_version_probe() {
         check_dependencies(leg, &id("web"), &commands, &bin.ctx).unwrap();
     }
     for (i, leg) in records.iter().enumerate() {
-        let runtime = bin.root.join(i.to_string());
-        fs::create_dir(&runtime).unwrap();
+        let runtime = private_dir(&bin.root.join(i.to_string()));
         prepare(
             leg,
             &id("web"),

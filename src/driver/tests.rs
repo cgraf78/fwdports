@@ -278,7 +278,7 @@ fn commands_come_from_the_environment() {
 /// system binary. Count only command-driven queries after setup.
 fn stock_version_fixture(name: &str) -> (Bin, Commands, PathBuf) {
     let bin = Bin::new(name);
-    fs::create_dir(bin.root.join("bin")).unwrap();
+    crate::runtime::test_fixture::private_dir(&bin.root.join("bin"));
     let log = bin.root.join("version-queries");
     bin.script(
         "bin/ssh",

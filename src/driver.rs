@@ -86,7 +86,7 @@ pub(crate) fn driver<'a>(records: &'a [Record], leg: &Identifier) -> Option<&'a 
 /// The dependency executables a leg asks for, as the environment selects
 /// them. One owner for the selection keeps every driver's preparation and
 /// dependency check reading the same variables.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct Commands {
     /// The requested `ssh`, or `None` for the platform's own.
     pub ssh: Option<OsString>,
@@ -94,22 +94,33 @@ pub struct Commands {
     pub autossh: OsString,
     /// The requested Eternal Terminal client.
     pub et: OsString,
+    /// Shares successful stock SSH probes across preflight and preparation.
+    stock_ssh: ssh::StockVersion,
 }
 
 impl Commands {
+    /// Select dependencies for one invocation with no version memo yet.
+    pub fn new(ssh: Option<OsString>, autossh: OsString, et: OsString) -> Self {
+        Self {
+            ssh,
+            autossh,
+            et,
+            stock_ssh: ssh::StockVersion::default(),
+        }
+    }
+
     /// The commands this process's environment selects.
     pub fn from_env() -> Self {
-        Self {
-            ssh: std::env::var_os(ssh::COMMAND_ENV),
-            autossh: autossh::command_from_env(),
-            et: et::command_from_env(),
-        }
+        Self::new(
+            std::env::var_os(ssh::COMMAND_ENV),
+            autossh::command_from_env(),
+            et::command_from_env(),
+        )
     }
 
     /// The trusted OpenSSH [`Self::ssh`] selects.
     pub fn openssh(&self, ctx: &TrustContext) -> Result<ssh::Openssh, ssh::Unresolved> {
-        let requested = ssh::command(self.ssh.clone(), ctx).map_err(ssh::Unresolved::NoSsh)?;
-        ssh::resolve(&requested, ctx).map_err(ssh::Unresolved::Ssh)
+        self.stock_ssh.select(self.ssh.as_deref(), ctx)
     }
 }
 

@@ -55,11 +55,11 @@ impl Scene {
         Self {
             port,
             _reserved: reserved,
-            commands: Commands {
-                ssh: Some(ssh.into_os_string()),
-                autossh: autossh.into_os_string(),
-                et: "et".into(),
-            },
+            commands: Commands::new(
+                Some(ssh.into_os_string()),
+                autossh.into_os_string(),
+                "et".into(),
+            ),
             tools: Tools {
                 ss: Some(ss),
                 lsof: None,
@@ -88,6 +88,57 @@ impl Scene {
     fn read(&self, name: &str) -> String {
         fs::read_to_string(self.runtime.join(name)).unwrap()
     }
+}
+
+#[test]
+fn stock_preflight_and_prepare_share_only_the_version_probe() {
+    let bin = Bin::new("ssh-prepare-stock-version");
+    let log = bin.root.join("ssh-queries");
+    fs::create_dir(bin.root.join("bin")).unwrap();
+    bin.script(
+        "bin/ssh",
+        &format!(
+            "case $1 in\n\
+             -V) echo version >>'{log}'; echo OpenSSH_9.9p1 >&2 ;;\n\
+             -G) for target do :; done; echo \"$target\" >>'{log}';\n\
+                 printf 'hostname %s\\nuser example\\n' \"$target\" ;;\n\
+             *) exit 64 ;; esac\n",
+            log = log.display(),
+        ),
+    );
+    fs::write(&log, "").unwrap();
+    let commands = Commands::new(None, "autossh".into(), "et".into());
+    let records = ["first.example.test", "second.example.test"].map(|host| {
+        [
+            Record::Leg {
+                leg: id("web"),
+                driver: id("ssh"),
+            },
+            set("host", host),
+            set("remote-forward", "127.0.0.1:32000:127.0.0.1:80"),
+        ]
+    });
+    for leg in &records {
+        check_dependencies(leg, &id("web"), &commands, &bin.ctx).unwrap();
+    }
+    for (i, leg) in records.iter().enumerate() {
+        let runtime = bin.root.join(i.to_string());
+        fs::create_dir(&runtime).unwrap();
+        prepare(
+            leg,
+            &id("web"),
+            &runtime,
+            None,
+            &commands,
+            &bin.ctx,
+            &Tools::default(),
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        fs::read_to_string(log).unwrap(),
+        "version\nfirst.example.test\nfirst.example.test\nsecond.example.test\nsecond.example.test\n",
+    );
 }
 
 #[test]

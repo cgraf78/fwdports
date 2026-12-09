@@ -175,11 +175,11 @@ impl Fakes {
     }
 
     pub fn commands(&self) -> crate::driver::Commands {
-        crate::driver::Commands {
-            ssh: Some(self.ssh.clone().into_os_string()),
-            autossh: "autossh".into(),
-            et: self.et.clone().into_os_string(),
-        }
+        crate::driver::Commands::new(
+            Some(self.ssh.clone().into_os_string()),
+            "autossh".into(),
+            self.et.clone().into_os_string(),
+        )
     }
 
     pub fn resolve(&self) -> Result<Et, ResolveError> {

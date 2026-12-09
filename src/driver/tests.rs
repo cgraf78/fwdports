@@ -273,3 +273,110 @@ fn commands_come_from_the_environment() {
         assert_eq!(commands.et, "/opt/et");
     });
 }
+
+/// Stand in for the Termux stock location without touching the real
+/// system binary. Count only command-driven queries after setup.
+fn stock_version_fixture(name: &str) -> (Bin, Commands, PathBuf) {
+    let bin = Bin::new(name);
+    fs::create_dir(bin.root.join("bin")).unwrap();
+    let log = bin.root.join("version-queries");
+    bin.script(
+        "bin/ssh",
+        &format!(
+            "[ \"$1\" = -V ] || exit 64\n\
+             printf '%s\\n' queried >>'{}'\n\
+             echo OpenSSH_9.9p1 >&2\n",
+            log.display(),
+        ),
+    );
+    fs::write(&log, "").unwrap();
+    let commands = Commands::new(None, "autossh".into(), "et".into());
+    (bin, commands, log)
+}
+
+#[test]
+fn stock_openssh_probes_once_for_sixteen_resolutions() {
+    let (bin, commands, log) = stock_version_fixture("stock-ssh-probes-once");
+    for _ in 0..16 {
+        let resolved = commands.openssh(&bin.ctx).unwrap();
+        assert_eq!(resolved.version(), "OpenSSH_9.9p1");
+    }
+    assert_eq!(fs::read_to_string(log).unwrap(), "queried\n");
+}
+
+#[test]
+fn explicit_openssh_path_does_not_use_a_stock_result() {
+    let (bin, mut commands, log) = stock_version_fixture("stock-ssh-override-probes");
+    commands.openssh(&bin.ctx).unwrap();
+    commands.ssh = Some(bin.root.join("bin/ssh").into());
+    commands.openssh(&bin.ctx).unwrap();
+    commands.openssh(&bin.ctx).unwrap();
+    assert_eq!(
+        fs::read_to_string(log).unwrap(),
+        "queried\nqueried\nqueried\n"
+    );
+}
+
+#[test]
+fn stock_openssh_revalidates_ancestors_on_every_resolution() {
+    let (bin, commands, log) = stock_version_fixture("stock-ssh-ancestor-changes");
+    commands.openssh(&bin.ctx).unwrap();
+    chmod(&bin.root.join("bin"), 0o777);
+    let err = commands.openssh(&bin.ctx).unwrap_err();
+    assert!(matches!(
+        err,
+        ssh::Unresolved::Ssh(ssh::ResolveError::Unavailable(..))
+    ));
+    assert_eq!(fs::read_to_string(log).unwrap(), "queried\n");
+}
+
+#[test]
+fn stock_openssh_replacement_must_pass_its_own_probe() {
+    let (bin, commands, _) = stock_version_fixture("stock-ssh-replacement");
+    commands.openssh(&bin.ctx).unwrap();
+    let replacement = bin.script("replacement", "echo OpenSSH_7.5p1 >&2\n");
+    fs::rename(replacement, bin.root.join("bin/ssh")).unwrap();
+    let err = commands.openssh(&bin.ctx).unwrap_err();
+    assert!(matches!(
+        err,
+        ssh::Unresolved::Ssh(ssh::ResolveError::TooOld(_))
+    ));
+}
+
+#[test]
+fn stock_openssh_probe_is_not_shared_between_invocations() {
+    let (bin, commands, log) = stock_version_fixture("stock-ssh-fresh-commands");
+    commands.openssh(&bin.ctx).unwrap();
+    let next = Commands::new(Some("".into()), "autossh".into(), "et".into());
+    next.openssh(&bin.ctx).unwrap();
+    next.openssh(&bin.ctx).unwrap();
+    assert_eq!(fs::read_to_string(log).unwrap(), "queried\nqueried\n");
+}
+
+#[test]
+fn stock_openssh_does_not_accept_a_version_from_an_executable_replaced_mid_probe() {
+    let (bin, commands, _) = stock_version_fixture("stock-ssh-probe-race");
+    let setup = bin.root.join("armed");
+    let replacement = bin.script("replacement", "echo OpenSSH_7.5p1 >&2\n");
+    bin.script(
+        "bin/ssh",
+        &format!(
+            "if [ -e '{}' ]; then mv -f '{}' '{}' || exit 70; fi\n\
+             echo OpenSSH_9.9p1 >&2\n",
+            setup.display(),
+            replacement.display(),
+            bin.root.join("bin/ssh").display(),
+        ),
+    );
+    fs::write(setup, "").unwrap();
+    let changed = commands.openssh(&bin.ctx).unwrap_err();
+    assert!(matches!(
+        changed,
+        ssh::Unresolved::Ssh(ssh::ResolveError::ChangedDuringProbe(_))
+    ));
+    let err = commands.openssh(&bin.ctx).unwrap_err();
+    assert!(matches!(
+        err,
+        ssh::Unresolved::Ssh(ssh::ResolveError::TooOld(_))
+    ));
+}

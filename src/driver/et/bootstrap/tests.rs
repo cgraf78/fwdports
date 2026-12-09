@@ -17,8 +17,20 @@ fn hardened_then(rest: &[&str]) -> Vec<OsString> {
     all
 }
 
+/// Each `-G` marker is an actual subprocess invocation, followed by its argv.
+fn assert_probes(fakes: &Fakes, probes: &[Vec<OsString>]) {
+    let log = fs::read_to_string(fakes.bin.root.join("ssh-log")).unwrap();
+    let want: Vec<_> = probes
+        .iter()
+        .flat_map(|probe| {
+            std::iter::once("-G").chain(probe.iter().map(|arg| arg.to_str().unwrap()))
+        })
+        .collect();
+    assert_eq!(log.lines().collect::<Vec<_>>(), want);
+}
+
 #[test]
-fn a_direct_route_binds_the_destination_twice() {
+fn a_direct_route_queries_the_destination_once_per_argument_shape() {
     let fakes = Fakes::new("et-bootstrap-direct");
     let runtime = fakes.runtime("runtime");
     prepare(
@@ -28,6 +40,13 @@ fn a_direct_route_binds_the_destination_twice() {
         &fakes.bin.ctx,
     )
     .unwrap();
+    assert_probes(
+        &fakes,
+        &[
+            args(&["shell.example.com"]),
+            hardened_then(&["shell.example.com"]),
+        ],
+    );
     let mut want = SSH_ARGV.join("\n");
     want.push('\n');
     assert_eq!(
@@ -64,10 +83,19 @@ fn the_hardened_options_refuse_sharing_forwards_and_commands() {
 }
 
 #[test]
-fn a_jump_route_binds_each_endpoint() {
+fn a_jump_route_queries_each_endpoint_once_per_argument_shape() {
     let fakes = Fakes::routed("et-bootstrap-jump");
     let runtime = fakes.runtime("runtime");
     prepare(&runtime, "edge-alias", &fakes.commands(), &fakes.bin.ctx).unwrap();
+    assert_probes(
+        &fakes,
+        &[
+            args(&["edge-alias"]),
+            args(&["jump"]),
+            hardened_then(&["-J", "jumper@jump.example.net", "example@edge-alias"]),
+            hardened_then(&["jumper@jump.example.net"]),
+        ],
+    );
     assert!(
         fs::read_to_string(runtime.join(files::ROUTE))
             .unwrap()
@@ -86,6 +114,50 @@ fn a_jump_route_binds_each_endpoint() {
     check(
         files::JUMP_BOOTSTRAP_GATE,
         hardened_then(&["jumper@jump.example.net"]),
+    );
+}
+
+#[test]
+fn the_gate_refuses_drift_from_the_expansion_that_planned_the_route() {
+    let fakes = Fakes::new("et-bootstrap-changing-config");
+    let root = fakes.bin.root.display();
+    // The first plain expansion is stable for the duration of that call,
+    // but later plain reads see a different authentication setting. It
+    // must not replace the expansion actually used for planning.
+    fakes.bin.script(
+        "ssh",
+        &format!(
+            "case $1 in\n\
+               -V) echo 'OpenSSH_9.9p1 test' >&2 ;;\n\
+               -G) printf '%s\\n' 'hostname shell.example.com' 'user example' 'port 22'\n\
+                   if [ \"$#\" -eq 2 ]; then\n\
+                     if [ -e '{root}/seen' ]; then echo 'hostkeyalias changed';\n\
+                     else : >'{root}/seen'; echo 'hostkeyalias original'; fi\n\
+                   else echo 'hostkeyalias hardened'; fi ;;\n\
+             esac\n"
+        ),
+    );
+    let runtime = fakes.runtime("runtime");
+    prepare(
+        &runtime,
+        "shell.example.com",
+        &fakes.commands(),
+        &fakes.bin.ctx,
+    )
+    .unwrap();
+    assert_eq!(
+        gate::check(
+            &runtime.join(files::AMBIENT_GATE),
+            &args(&["shell.example.com"]),
+        ),
+        Err(gate::GateError::Drift(gate::Drift::Config))
+    );
+    assert!(
+        gate::check(
+            &runtime.join(files::BOOTSTRAP_GATE),
+            &hardened_then(&["shell.example.com"]),
+        )
+        .is_ok()
     );
 }
 

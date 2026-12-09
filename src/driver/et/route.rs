@@ -7,7 +7,7 @@
 //! tell the two shapes apart and refuse anything else.
 
 use crate::driver::record;
-use crate::driver::ssh::config::{expand, setting};
+use crate::driver::ssh::config::{AmbientExpansion, setting};
 use crate::fileio::{self, PublishError};
 use std::fmt;
 use std::path::Path;
@@ -68,27 +68,42 @@ impl fmt::Display for RouteError {
 
 impl std::error::Error for RouteError {}
 
-/// The ProxyJump route `ssh` resolves for `target`, or `None` for a
-/// direct route.
-pub fn plan(ssh: &Path, target: &str) -> Result<Option<Route>, RouteError> {
-    const NO_ARGS: [&str; 0] = [];
-    let expansion = expand(ssh, &NO_ARGS, target).ok_or(RouteError::Config)?;
-    let [user, proxyjump, proxycommand] = values(&expansion, ["user", "proxyjump", "proxycommand"]);
+/// The plain destination observation and any jump it resolves to.
+pub(super) struct Resolved {
+    pub(super) target: AmbientExpansion,
+    pub(super) jump: Option<ResolvedJump>,
+}
+
+/// Keep the route paired with the jump alias observation it came from.
+pub(super) struct ResolvedJump {
+    pub(super) route: Route,
+    pub(super) alias: AmbientExpansion,
+}
+
+/// Resolve `target`'s route and retain the exact plain expansions for
+/// the ambient gates being prepared alongside it.
+pub(super) fn resolve(ssh: &Path, target: &str) -> Result<Resolved, RouteError> {
+    let expansion = AmbientExpansion::read(ssh, target).map_err(|_| RouteError::Config)?;
+    let [user, proxyjump, proxycommand] =
+        values(expansion.as_bytes(), ["user", "proxyjump", "proxycommand"]);
     if !set(&proxyjump) {
-        return Ok(None);
+        return Ok(Resolved {
+            target: expansion,
+            jump: None,
+        });
     }
     if set(&proxycommand) {
         return Err(RouteError::WithProxyCommand);
     }
-    if !word(&proxyjump, b"_.-") {
+    if !word(&proxyjump, b"_.-") || proxyjump.starts_with('-') {
         return Err(RouteError::NotOneAlias);
     }
     if !word(&user, b"._-") {
         return Err(RouteError::DestinationUser);
     }
-    let jump = expand(ssh, &NO_ARGS, &proxyjump).ok_or(RouteError::JumpConfig)?;
+    let jump = AmbientExpansion::read(ssh, &proxyjump).map_err(|_| RouteError::JumpConfig)?;
     let [jump_user, hostname, port, nested_jump, nested_command] = values(
-        &jump,
+        jump.as_bytes(),
         ["user", "hostname", "port", "proxyjump", "proxycommand"],
     );
     if set(&nested_jump) || set(&nested_command) {
@@ -104,12 +119,16 @@ pub fn plan(ssh: &Path, target: &str) -> Result<Option<Route>, RouteError> {
     } else {
         format!("{user}@{target}")
     };
-    Ok(Some(Route {
+    let route = Route {
         target: target.to_owned(),
         destination,
         jump_selector: proxyjump,
         jump_endpoint: format!("{jump_user}@{hostname}"),
-    }))
+    };
+    Ok(Resolved {
+        target: expansion,
+        jump: Some(ResolvedJump { route, alias: jump }),
+    })
 }
 
 /// The last value of each of `keys` in an `ssh -G` expansion, empty when

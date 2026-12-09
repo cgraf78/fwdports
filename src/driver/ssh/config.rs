@@ -108,13 +108,7 @@ pub fn effective_digest(
     argv: &[String],
     policy: Policy,
 ) -> Result<Sha256, ConfigError> {
-    let usable = ssh.is_file() && crate::trust::is_executable(ssh);
-    if !usable {
-        return Err(ConfigError::Unavailable);
-    }
-    if !safe_target(target) {
-        return Err(ConfigError::UnsafeTarget);
-    }
+    check_target(ssh, target)?;
     if argv
         .iter()
         .any(|a| a.is_empty() || a.contains(['\t', '\r', '\n']))
@@ -132,7 +126,47 @@ pub fn effective_digest(
     } else {
         expand(ssh, argv, target).ok_or(ConfigError::EffectiveFailed)?
     };
-    Ok(digest::sha256(&normalize(&full)))
+    Ok(config_digest(&full))
+}
+
+/// A plain `ssh -G TARGET` observation that ET can use for both route
+/// planning and ambient policy. It is held only during one preparation.
+pub(crate) struct AmbientExpansion(Vec<u8>);
+
+impl AmbientExpansion {
+    /// Query the target with no options, so none of its ambient settings
+    /// can be hidden by the hardened bootstrap's options.
+    pub(crate) fn read(ssh: &Path, target: &str) -> Result<Self, ConfigError> {
+        check_target(ssh, target)?;
+        expand(ssh, &[] as &[&str], target)
+            .map(Self)
+            .ok_or(ConfigError::BaselineFailed)
+    }
+
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// Bind only the digest of these bytes, and only after applying the
+    /// endpoint's policy. The gate still observes the configuration anew.
+    pub(crate) fn digest(&self, policy: Policy) -> Result<Sha256, ConfigError> {
+        refuse_ambient(&self.0, policy)?;
+        Ok(config_digest(&self.0))
+    }
+}
+
+fn check_target(ssh: &Path, target: &str) -> Result<(), ConfigError> {
+    if !ssh.is_file() || !crate::trust::is_executable(ssh) {
+        return Err(ConfigError::Unavailable);
+    }
+    if !safe_target(target) {
+        return Err(ConfigError::UnsafeTarget);
+    }
+    Ok(())
+}
+
+fn config_digest(expansion: &[u8]) -> Sha256 {
+    digest::sha256(&normalize(expansion))
 }
 
 /// `argv` without its `-L`, `-R`, and `-D` options and their values.

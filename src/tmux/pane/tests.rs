@@ -164,6 +164,70 @@ impl Scene {
 }
 
 #[test]
+fn record_observes_both_sides_of_process_inspection_in_two_client_launches() {
+    let scene = Scene::new("pane-record-client-budget");
+    let (server, log) = scene.test.counted();
+    let table = Doctored(|process| {
+        // The process is observed after the initial nonce and pane reads.
+        let launches = fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            launches.lines().count(),
+            1,
+            "initial tmux launches:\n{launches}"
+        );
+        Some(process)
+    });
+    record(
+        &server,
+        &table,
+        scene.session,
+        scene.pane,
+        &scene.binding(),
+        &scene.fixture.ctx,
+    )
+    .unwrap();
+    let launches = fs::read_to_string(log).unwrap();
+    assert_eq!(
+        launches.lines().count(),
+        2,
+        "both tmux observations:\n{launches}"
+    );
+    assert_eq!(scene.evidence().leader.get(), scene.leader);
+}
+
+#[test]
+fn verify_live_pane_uses_one_client_launch() {
+    let scene = Scene::recorded("pane-verify-client-budget");
+    let (server, log) = scene.test.counted();
+    assert!(matches!(
+        verify(&server, &System, &scene.binding(), &scene.fixture.ctx),
+        Ok(Liveness::Live)
+    ));
+    let launches = fs::read_to_string(log).unwrap();
+    assert_eq!(
+        launches.lines().count(),
+        1,
+        "extra tmux launches:\n{launches}"
+    );
+}
+
+#[test]
+fn verify_rechecks_individually_after_an_incomplete_batch() {
+    let scene = Scene::recorded("pane-verify-incomplete-batch");
+    let (server, log) = scene.test.counted_with(
+        "case \" $* \" in *' show-environment '*'; display-message '*) printf 'partial\\n'; exit 0;; esac\n",
+    );
+    assert!(matches!(
+        verify(&server, &System, &scene.binding(), &scene.fixture.ctx),
+        Ok(Liveness::Live)
+    ));
+    assert_eq!(
+        fs::read_to_string(log).unwrap(),
+        "has-session\nhas-session\nshow-environment\ndisplay-message\n",
+    );
+}
+
+#[test]
 fn record_binds_the_pane_to_its_leader() {
     let scene = Scene::recorded("pane-record");
     let evidence = scene.evidence();
@@ -400,8 +464,15 @@ fn verify_refuses_a_session_holding_another_nonce() {
         "FWDPORTS_GENERATION",
         "generation.other",
     ]);
-    let err = scene.verify_with(&System).unwrap_err();
+    let (server, log) = scene.test.counted();
+    let err = verify(&server, &System, &scene.binding(), &scene.fixture.ctx).unwrap_err();
     assert!(matches!(err, VerifyError::NonceChanged), "{err:?}");
+    let launches = fs::read_to_string(log).unwrap();
+    assert_eq!(
+        launches.lines().count(),
+        1,
+        "retried a wrong nonce:\n{launches}"
+    );
 }
 
 #[test]

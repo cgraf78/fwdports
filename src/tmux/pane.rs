@@ -3,7 +3,7 @@
 //! ours.
 
 use super::evidence::{self, Binding, Evidence, EvidenceError};
-use super::{GENERATION_VAR, PaneId, Server, SessionId, TmuxError, nonce_line, tab_fields};
+use super::{GENERATION_VAR, PaneId, Server, SessionId, Stderr, TmuxError, nonce_line, tab_fields};
 use crate::process::{self, Id, ProcessTable};
 use crate::runtime::{RuntimeError, generation};
 use crate::trust::{FileIdentity, TrustContext};
@@ -111,11 +111,7 @@ pub fn record(
         return Err(RecordError::GenerationChangedBefore);
     }
     let nonce = generation::nonce(generation).ok_or(EvidenceError::PathEscapes)?;
-    if !server.nonce_is(session, nonce)? {
-        return Err(TmuxError::NonceMismatch.into());
-    }
-
-    let before = snapshot(server, pane)?;
+    let before = snapshot_with_nonce(server, session, pane, nonce, Observation::Record)?;
     let [recorded_session, recorded_pane, pid, tty, dead] = tab_fields::<5>(&before);
     let leader = Id::new(number(pid).unwrap_or(0));
     let (Some(leader), true, true, true, "0") = (
@@ -144,7 +140,7 @@ pub fn record(
         return Err(RecordError::TerminalMismatch);
     }
 
-    if snapshot(server, pane)? != before {
+    if server.run(&snapshot_args(&pane.to_string()))? != before {
         return Err(RecordError::PaneChanged);
     }
     let digest = generation::manifest_digest(generation, ctx)?;
@@ -170,15 +166,47 @@ pub fn record(
     Ok(())
 }
 
-/// One reading of the pane's identifying fields.
-fn snapshot(server: &Server, pane: PaneId) -> Result<String, TmuxError> {
-    server.run(&[
-        "display-message",
-        "-p",
-        "-t",
-        &pane.to_string(),
-        SNAPSHOT_FORMAT,
-    ])
+/// Recording shows tmux errors; verification may use separate queries to
+/// distinguish missing from unfamiliar state without printing diagnostics.
+enum Observation {
+    Record,
+    Verify,
+}
+
+/// Query the nonce and pane together. The two records must be distinct:
+/// a partial or multiline reply cannot bind a pane to the generation.
+fn snapshot_with_nonce(
+    server: &Server,
+    session: SessionId,
+    pane: PaneId,
+    nonce: &str,
+    observation: Observation,
+) -> Result<String, TmuxError> {
+    let (session, pane) = (session.to_string(), pane.to_string());
+    let mut args = Vec::new();
+    let stderr = match observation {
+        Observation::Record => Stderr::Shown,
+        Observation::Verify => {
+            args.extend(["has-session", "-t", session.as_str(), ";"]);
+            Stderr::Quiet
+        }
+    };
+    args.extend(["show-environment", "-t", &session, GENERATION_VAR, ";"]);
+    args.extend(snapshot_args(&pane));
+    let reply = server.call(&args, stderr)?;
+    let (recorded_nonce, snapshot) = reply
+        .split_once('\n')
+        .filter(|(_, snapshot)| !snapshot.contains('\n'))
+        .ok_or(TmuxError::UnexpectedReply)?;
+    if recorded_nonce != nonce_line(nonce) {
+        return Err(TmuxError::NonceMismatch);
+    }
+    Ok(snapshot.to_owned())
+}
+
+/// Request the same identity fields before and after kernel inspection.
+fn snapshot_args(pane: &str) -> [&str; 5] {
+    ["display-message", "-p", "-t", pane, SNAPSHOT_FORMAT]
 }
 
 /// A terminal path tmux may report: under `/dev/`, without the control
@@ -307,47 +335,44 @@ fn observe(server: &Server, binding: &Binding, evidence: &Evidence) -> Result<Sh
     // The read bound the evidence to this nonce, so it exists.
     let nonce = generation::nonce(binding.generation)
         .ok_or(VerifyError::Evidence(EvidenceError::BindingInvalid))?;
-    let session = evidence.session.to_string();
-
-    // A missing server, session, or pane is gone; existing but mismatched
-    // evidence is ambiguity, reported so status never turns it into a
-    // right to signal. The session check and nonce query share one client
-    // normally; if it fails, they run apart to tell a missing session
-    // (gone) from an unreadable nonce (ambiguous).
-    let recorded = match server.quiet(&[
-        "has-session",
-        "-t",
-        &session,
-        ";",
-        "show-environment",
-        "-t",
-        &session,
-        GENERATION_VAR,
-    ]) {
-        Ok(recorded) => recorded,
-        Err(_) => {
-            if let Err(err) = server.quiet(&["has-session", "-t", &session]) {
-                return absent(err);
-            }
-            server
-                .quiet(&["show-environment", "-t", &session, GENERATION_VAR])
-                .map_err(|_| VerifyError::NonceUnreadable)?
+    match snapshot_with_nonce(
+        server,
+        evidence.session,
+        evidence.pane,
+        nonce,
+        Observation::Verify,
+    ) {
+        Ok(snapshot) => classify(&snapshot, evidence),
+        Err(TmuxError::NonceMismatch) => Err(VerifyError::NonceChanged),
+        // A failed queue does not say which command failed. Query each
+        // boundary to distinguish missing state from unreadable evidence.
+        Err(TmuxError::Failed | TmuxError::UnexpectedReply) => {
+            observe_separately(server, evidence, nonce)
         }
-    };
+        Err(err) => Err(VerifyError::Tmux(err)),
+    }
+}
+
+/// Diagnose the individual lookups after tmux could not give a full reply.
+fn observe_separately(
+    server: &Server,
+    evidence: &Evidence,
+    nonce: &str,
+) -> Result<Shape, VerifyError> {
+    let session = evidence.session.to_string();
+    if let Err(err) = server.quiet(&["has-session", "-t", &session]) {
+        return absent(err);
+    }
+    let recorded = server
+        .quiet(&["show-environment", "-t", &session, GENERATION_VAR])
+        .map_err(|_| VerifyError::NonceUnreadable)?;
     if recorded != nonce_line(nonce) {
         return Err(VerifyError::NonceChanged);
     }
-    let observed = match server.quiet(&[
-        "display-message",
-        "-p",
-        "-t",
-        &evidence.pane.to_string(),
-        SNAPSHOT_FORMAT,
-    ]) {
-        Ok(observed) => observed,
-        Err(err) => return absent(err),
-    };
-    classify(&observed, evidence)
+    match server.quiet(&snapshot_args(&evidence.pane.to_string())) {
+        Ok(snapshot) => classify(&snapshot, evidence),
+        Err(err) => absent(err),
+    }
 }
 
 /// Classify one pane snapshot against the evidence.

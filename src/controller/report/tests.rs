@@ -46,6 +46,153 @@ fn status_includes_current_probe_results_even_when_overall_is_published() {
     );
 }
 
+fn live_builtin_pair(fixture: &Fixture, tmux: &TestServer, name: &Identifier) -> SessionId {
+    let published = pending_of(
+        fixture,
+        "version\t1\nprofile\tdemo\nleg\tweb\tssh\nleg\tmail\tssh\n",
+    );
+    pin_fixture(&published);
+    let (session, _, _) = create_pane(fixture, tmux, &published, name, None, "web");
+    create_pane(fixture, tmux, &published, name, Some(session), "mail");
+    activate_for(&published, fixture, Probe::Unknown);
+    session
+}
+
+#[test]
+fn builtin_status_checks_live_panes_in_one_client_launch() {
+    let fixture = Fixture::new("report-batched-live");
+    let tmux = TestServer::new("report-batched-live");
+    let name = Identifier::parse("fwdports").unwrap();
+    live_builtin_pair(&fixture, &tmux, &name);
+    let (server, log) = tmux.counted();
+    let controller = scene(&fixture, &server, &name);
+    assert_eq!(controller.status().unwrap(), Status::LiveUnverified);
+    assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 1);
+    fs::write(&log, b"").unwrap();
+
+    let mut output = Vec::new();
+    assert_eq!(
+        status(&controller, &mut output).unwrap(),
+        Status::LiveUnverified
+    );
+    assert_eq!(
+        output,
+        b"live/unverified\n  web [ssh]: live/unverified\n  mail [ssh]: live/unverified\n"
+    );
+    assert_eq!(fs::read_to_string(log).unwrap().lines().count(), 1);
+}
+
+#[test]
+fn incomplete_session_reply_rechecks_the_panes_individually() {
+    let fixture = Fixture::new("report-batched-incomplete");
+    let tmux = TestServer::new("report-batched-incomplete");
+    let name = Identifier::parse("fwdports").unwrap();
+    live_builtin_pair(&fixture, &tmux, &name);
+    let (server, log) = tmux.counted_with(
+        "case \" $* \" in *' ; has-session '*) printf 'incomplete\\n'; exit 0;; esac\n",
+    );
+    assert_eq!(
+        scene(&fixture, &server, &name).status().unwrap(),
+        Status::LiveUnverified
+    );
+    assert_eq!(fs::read_to_string(log).unwrap().lines().count(), 3);
+}
+
+#[test]
+fn builtin_batch_does_not_accept_a_changed_nonce() {
+    let fixture = Fixture::new("report-batched-nonce");
+    let tmux = TestServer::new("report-batched-nonce");
+    let name = Identifier::parse("fwdports").unwrap();
+    let session = live_builtin_pair(&fixture, &tmux, &name);
+    tmux.ctl(&[
+        "set-environment",
+        "-t",
+        &session.to_string(),
+        "FWDPORTS_GENERATION",
+        "another",
+    ]);
+    let (server, log) = tmux.counted();
+    assert!(matches!(
+        scene(&fixture, &server, &name).status(),
+        Err(Error::Pane(pane::VerifyError::NonceChanged))
+    ));
+    assert_eq!(fs::read_to_string(log).unwrap().lines().count(), 2);
+}
+
+#[test]
+fn status_rejects_a_nonce_changed_between_pane_reads() {
+    let fixture = Fixture::new("report-batched-display-hook");
+    let tmux = TestServer::new("report-batched-display-hook");
+    let name = Identifier::parse("fwdports").unwrap();
+    let session = live_builtin_pair(&fixture, &tmux, &name);
+    tmux.ctl(&[
+        "set-hook",
+        "-t",
+        &session.to_string(),
+        "after-display-message",
+        "set-environment -t fwdports FWDPORTS_GENERATION changed",
+    ]);
+    assert!(matches!(
+        scene(&fixture, &tmux.server, &name).status(),
+        Err(Error::Pane(pane::VerifyError::NonceChanged))
+    ));
+}
+
+#[test]
+fn status_does_not_trigger_a_list_panes_hook() {
+    let fixture = Fixture::new("report-batched-no-list-hook");
+    let tmux = TestServer::new("report-batched-no-list-hook");
+    let name = Identifier::parse("fwdports").unwrap();
+    let session = live_builtin_pair(&fixture, &tmux, &name);
+    tmux.ctl(&[
+        "set-hook",
+        "-t",
+        &session.to_string(),
+        "after-list-panes",
+        "set-environment -t fwdports FWDPORTS_GENERATION changed",
+    ]);
+    assert_eq!(
+        scene(&fixture, &tmux.server, &name).status().unwrap(),
+        Status::LiveUnverified
+    );
+    assert!(
+        !tmux
+            .ctl(&[
+                "show-environment",
+                "-t",
+                &session.to_string(),
+                "FWDPORTS_GENERATION"
+            ])
+            .ends_with("=changed")
+    );
+}
+
+#[test]
+fn status_preserves_exact_pane_lookup_for_a_linked_window() {
+    let fixture = Fixture::new("report-batched-linked-window");
+    let tmux = TestServer::new("report-batched-linked-window");
+    let name = Identifier::parse("fwdports").unwrap();
+    let session = live_builtin_pair(&fixture, &tmux, &name);
+    tmux.ctl(&["new-session", "-d", "-s", "other"]);
+    tmux.ctl(&["link-window", "-s", &session.to_string(), "-t", "other:"]);
+    // The exact pane lookup chooses its own session context, which need
+    // not be the session that returned this linked window in a listing.
+    let (individual, log) =
+        tmux.counted_with("case \" $* \" in *' ; has-session '*) exit 1;; esac\n");
+    let original = scene(&fixture, &individual, &name)
+        .status()
+        .map_err(|error| error.to_string());
+    fs::write(&log, b"").unwrap();
+    let (server, log) = tmux.counted();
+    let batched = scene(&fixture, &server, &name)
+        .status()
+        .map_err(|error| error.to_string());
+    assert_eq!(batched, original);
+    if original.is_err() {
+        assert!(fs::read_to_string(log).unwrap().lines().count() > 1);
+    }
+}
+
 #[test]
 fn inspect_keeps_pane_identity_distinct_from_transport_and_check() {
     let fixture = Fixture::new("report-inspection");

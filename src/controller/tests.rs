@@ -1,3 +1,4 @@
+use super::schedule::{Schedule, Step};
 use super::*;
 use crate::runtime::generation::{NATIVE_IMAGE, is_native};
 use crate::runtime::test_fixture::Fixture;
@@ -243,6 +244,20 @@ fn unpublished_controller_only_writes_ready_and_times_out() {
 }
 
 #[test]
+fn activation_polls_quickly_then_backs_off_to_the_tick() {
+    let ms = Duration::from_millis;
+    let second = ActivationTiming::parse("1", "0").unwrap();
+    assert_eq!(second.poll(Duration::ZERO), ms(25));
+    assert_eq!(second.poll(ms(4999)), ms(25));
+    assert_eq!(second.poll(ms(5000)), ms(1000));
+    let short = ActivationTiming::parse("0.01", "0").unwrap();
+    assert_eq!(short.poll(Duration::ZERO), ms(10));
+    let zero = ActivationTiming::parse("0", "0").unwrap();
+    assert_eq!(zero.poll(Duration::ZERO), Duration::ZERO);
+    assert_eq!(zero.poll(ms(6000)), Duration::ZERO);
+}
+
+#[test]
 fn controller_cannot_boot_on_a_legacy_pending_pointer() {
     let fixture = Fixture::new("controller-old-boot");
     let published = pending(&fixture);
@@ -324,39 +339,58 @@ fn health_drops_telemetry_while_lifecycle_lock_is_held_and_publishes_after_relea
         start: process::start_identity(pid).unwrap(),
     };
     activate_for(&published, &fixture, Probe::Unknown);
-    let publish = || {
-        startup::publish_probe(
-            &fixture.root,
-            &published,
-            &fixture.ctx,
-            &ready,
-            Probe::Undeclared,
-        )
-        .unwrap()
+    let publish = |probe| {
+        startup::publish_probe(&fixture.root, &published, &fixture.ctx, &ready, probe).unwrap()
     };
+    let observed = || read_control(&published, &fixture.ctx).unwrap().probe;
+    // Drive the real schedule to the end of a five-tick grace with a
+    // failing probe, so the publication it asks for is the one that turns
+    // the status `degraded`.
+    let mut schedule = Schedule::new(HealthTiming {
+        activation: ActivationTiming::parse("1", "0").unwrap(),
+        interval_ticks: std::num::NonZeroU64::new(30).unwrap(),
+        grace_ticks: 5,
+    });
+    let expiry = Duration::from_secs(5);
+    assert_eq!(schedule.step(expiry, Probe::Unknown), Step::Probe);
+    let failing = schedule.record(expiry, Probe::Failing, Probe::Unknown);
+    assert_eq!(failing, Some(Probe::Failing));
+
     let held = lock::acquire(&fixture.root, &fixture.ctx).unwrap();
-    publish();
+    publish(Probe::Failing);
+    assert_eq!(observed(), Probe::Unknown);
+    // The dropped publication is retried on the next fast wake, well
+    // before the 30-tick interval, without probing again.
+    let retry = expiry + Duration::from_millis(250);
+    assert_eq!(schedule.sleep(expiry), Duration::from_millis(250));
     assert_eq!(
-        read_control(&published, &fixture.ctx).unwrap().probe,
-        Probe::Unknown
+        schedule.step(retry, Probe::Unknown),
+        Step::Publish(Probe::Failing)
     );
+    publish(Probe::Failing);
+    assert_eq!(observed(), Probe::Unknown);
     held.release().unwrap();
+
     // Another test's forked child can still hold the close-on-exec lock
-    // descriptor until its exec. Let subsequent controller ticks attempt
-    // real nonblocking acquisition until the probe is actually published.
+    // descriptor until its exec. Let subsequent controller wakes attempt
+    // real nonblocking acquisition until the probe is actually published
+    // and the schedule reads it back.
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        publish();
-        let observed = read_control(&published, &fixture.ctx).unwrap().probe;
-        if observed == Probe::Undeclared {
-            break;
+        match schedule.step(retry, observed()) {
+            Step::Publish(probe) => publish(probe),
+            Step::Wait => break,
+            Step::Probe => panic!("a retry must not wait for the next probe"),
         }
         assert!(
             Instant::now() < deadline,
-            "controller never published its probe after releasing the lock: {observed:?}"
+            "controller never published its probe after releasing the lock: {:?}",
+            observed()
         );
         thread::sleep(Duration::from_millis(10));
     }
+    assert_eq!(observed(), Probe::Failing);
+    assert_eq!(schedule.sleep(retry), Duration::from_secs(1));
 }
 
 #[test]

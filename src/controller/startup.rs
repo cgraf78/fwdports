@@ -2,6 +2,7 @@
 //! identity and wait for the matching control and active pointer before
 //! running checks or mutating a published generation.
 
+use super::schedule::{Schedule, Step};
 use super::*;
 use crate::health;
 use crate::process::StartIdentity;
@@ -26,10 +27,16 @@ const HEALTH_GRACE: &str = "FWDPORTS_HEALTH_STARTUP_GRACE_TICKS";
 /// The message logged when the generation activates its controller.
 pub const ACTIVATED: &str = "activated";
 
+/// Activation is checked at most this often at first.
+const ACTIVATE_FAST: Duration = Duration::from_millis(25);
+
+/// After this long, activation is checked once per tick.
+const ACTIVATE_BACKOFF: Duration = Duration::from_secs(5);
+
 /// The controller's boot polling settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ActivationTiming {
-    /// Pause between predicate checks.
+    /// The controller's base period. Activation is polled faster at first.
     pub tick: Duration,
     /// How many unsuccessful checks are allowed, zero for no deadline.
     pub max_ticks: u64,
@@ -52,6 +59,19 @@ impl ActivationTiming {
             &setting(ACTIVATE_LIMIT, "0")?,
         )
     }
+
+    /// The pause after an unsuccessful check `elapsed` after the first.
+    /// The foreground start activates within milliseconds of the ready
+    /// record, so polling at the full tick would idle most of it away;
+    /// a start that stalls falls back to the tick so a waiting controller
+    /// does not spin.
+    pub(super) fn poll(self, elapsed: Duration) -> Duration {
+        if elapsed < ACTIVATE_BACKOFF {
+            self.tick.min(ACTIVATE_FAST)
+        } else {
+            self.tick
+        }
+    }
 }
 
 /// The controller boot and health-loop cadence.
@@ -59,9 +79,10 @@ impl ActivationTiming {
 pub struct HealthTiming {
     /// How often to poll for activation and tick while running.
     pub activation: ActivationTiming,
-    /// The period between health probes.
+    /// The steady-state period between health probes, in ticks.
     pub interval_ticks: NonZeroU64,
-    /// Ticks before the first scheduled probe.
+    /// The startup grace in ticks of wall time from activation, during
+    /// which a failing probe is not published.
     pub grace_ticks: u64,
 }
 
@@ -81,10 +102,6 @@ impl HealthTiming {
             interval_ticks,
             grace_ticks,
         })
-    }
-
-    fn due(self, ticks: u64) -> bool {
-        ticks >= self.grace_ticks && (ticks - self.grace_ticks) % self.interval_ticks == 0
     }
 }
 
@@ -204,16 +221,19 @@ fn activate(
         _ => Error::Boot(BootError::State(Box::new(err))),
     };
     publish_ready(root, published, trust, current).map_err(boot)?;
-    let mut ticks = 0u64;
+    let started = Instant::now();
+    // The limit counts checks, not wall time, so it needs no division by
+    // a tick that may be zero.
+    let mut checks = 0u64;
     loop {
         if activated(root, published, trust, current).map_err(boot)? {
             return Ok(());
         }
-        ticks = ticks.saturating_add(1);
-        if timing.max_ticks != 0 && ticks >= timing.max_ticks {
+        checks = checks.saturating_add(1);
+        if timing.max_ticks != 0 && checks >= timing.max_ticks {
             return Err(Error::ActivationTimeout);
         }
-        thread::sleep(timing.tick);
+        thread::sleep(timing.poll(started.elapsed()));
     }
 }
 
@@ -333,9 +353,11 @@ pub fn run(
 ) -> Result<(), Error> {
     let current = Ready::current()?;
     activate(root, published, trust, timing.activation, &current)?;
+    // Grace and every probe deadline are monotonic time from this moment.
+    let activation = Instant::now();
     println!("{ACTIVATED}");
     let manifest = manifest(published)?;
-    let mut ticks = 0u64;
+    let mut schedule = Schedule::new(timing);
     loop {
         let Ok(active) = pointer::read(root, PointerKind::Active, trust) else {
             return Ok(());
@@ -353,16 +375,20 @@ pub fn run(
             return Err(Error::ControllerChanged);
         }
 
-        ticks = ticks.saturating_add(1);
-        if timing.due(ticks) {
-            let probe = health::probe_manifest(&manifest);
-            // Do not acquire the lock for unchanged telemetry. Slow
-            // probes happen before acquiring it and do not block stop.
-            if probe != state.probe {
-                publish_probe(root, published, trust, &current, probe)?;
+        // Slow probes run before the lock is acquired and do not block
+        // stop. The schedule skips the lock for unchanged telemetry.
+        let publish = match schedule.step(activation.elapsed(), state.probe) {
+            Step::Probe => {
+                let probe = health::probe_manifest(&manifest);
+                schedule.record(activation.elapsed(), probe, state.probe)
             }
+            Step::Publish(probe) => Some(probe),
+            Step::Wait => None,
+        };
+        if let Some(probe) = publish {
+            publish_probe(root, published, trust, &current, probe)?;
         }
-        thread::sleep(timing.activation.tick);
+        thread::sleep(schedule.sleep(activation.elapsed()));
     }
 }
 
@@ -375,8 +401,9 @@ pub(super) fn publish_probe(
 ) -> Result<(), Error> {
     let held = match lock::acquire(root, trust) {
         Ok(held) => held,
-        // Foreground lifecycle work owns this tick; the next check can
-        // retry. It is never appropriate to wait for the publication lock.
+        // Foreground lifecycle work owns the lock; the schedule retries an
+        // unpublished result on a later wake. It is never appropriate for
+        // the controller to wait for the publication lock.
         Err(LockError::AlreadyLocked | LockError::Changed) => return Ok(()),
         Err(err) => return Err(Error::Lock(err)),
     };

@@ -1,0 +1,248 @@
+use super::*;
+use crate::controller::startup::ActivationTiming;
+use std::num::NonZeroU64;
+
+const MS: Duration = Duration::from_millis(1);
+
+fn timing(tick: Duration, grace_ticks: u64, interval_ticks: u64) -> HealthTiming {
+    HealthTiming {
+        activation: ActivationTiming { tick, max_ticks: 0 },
+        interval_ticks: NonZeroU64::new(interval_ticks).unwrap(),
+        grace_ticks,
+    }
+}
+
+fn secs(seconds: u64) -> Duration {
+    Duration::from_secs(seconds)
+}
+
+/// What a simulated health loop did, in elapsed time since activation.
+#[derive(Debug, Default)]
+struct Trace {
+    probes: Vec<Duration>,
+    /// Successful publications, as control state would read them back.
+    published: Vec<(Duration, Probe)>,
+    /// Publication attempts the held lifecycle lock refused.
+    refused: Vec<Duration>,
+    /// The longest single sleep the schedule asked for.
+    longest_sleep: Duration,
+}
+
+/// Drive `schedule` the way `startup::run` does, with zero-time probes
+/// whose result `probe` decides, until `end`. Publication fails while
+/// `locked` holds, exactly as a busy nonblocking lock drops it.
+fn simulate(
+    timing: HealthTiming,
+    end: Duration,
+    probe: impl Fn(Duration) -> Probe,
+    locked: impl Fn(Duration) -> bool,
+) -> Trace {
+    let mut schedule = Schedule::new(timing);
+    let mut trace = Trace::default();
+    let mut state = Probe::Unknown;
+    let mut now = Duration::ZERO;
+    while now <= end {
+        let publish = match schedule.step(now, state) {
+            Step::Probe => {
+                trace.probes.push(now);
+                schedule.record(now, probe(now), state)
+            }
+            Step::Publish(result) => Some(result),
+            Step::Wait => None,
+        };
+        if let Some(result) = publish {
+            if locked(now) {
+                trace.refused.push(now);
+            } else if result != state {
+                state = result;
+                trace.published.push((now, result));
+            }
+        }
+        let sleep = schedule.sleep(now);
+        assert!(
+            !sleep.is_zero(),
+            "a nonzero tick never busy-waits at {now:?}"
+        );
+        trace.longest_sleep = trace.longest_sleep.max(sleep);
+        now += sleep;
+    }
+    trace
+}
+
+fn never(_: Duration) -> bool {
+    false
+}
+
+fn failing(_: Duration) -> Probe {
+    Probe::Failing
+}
+
+#[test]
+fn grace_zero_probes_at_activation_then_every_interval() {
+    let trace = simulate(timing(secs(1), 0, 30), secs(70), failing, never);
+    assert_eq!(trace.probes, [secs(0), secs(30), secs(60)]);
+    assert_eq!(trace.published, [(secs(0), Probe::Failing)]);
+}
+
+#[test]
+fn grace_withholds_failures_and_publishes_a_fresh_probe_at_expiry() {
+    let trace = simulate(timing(secs(1), 5, 30), secs(40), failing, never);
+    // 250 ms cadence from activation, then exactly at the 5 s expiry.
+    let fast: Vec<_> = (0..=20).map(|n| 250 * MS * n).collect();
+    assert_eq!(trace.probes[..21], fast[..]);
+    assert_eq!(trace.published, [(secs(5), Probe::Failing)]);
+    // The interval runs from expiry.
+    assert_eq!(trace.probes[21..], [secs(35)]);
+}
+
+#[test]
+fn a_pass_during_grace_is_published_at_once_and_ends_the_fast_phase() {
+    let up = 1100 * MS;
+    let probe = |now| {
+        if now >= up {
+            Probe::Passing
+        } else {
+            Probe::Failing
+        }
+    };
+    let trace = simulate(timing(secs(1), 5, 30), secs(40), probe, never);
+    assert_eq!(trace.published, [(1250 * MS, Probe::Passing)]);
+    // The next wake reads the pass back; the interval runs from there.
+    assert_eq!(trace.probes.last(), Some(&(1500 * MS + secs(30))));
+    assert_eq!(trace.probes.len(), 7);
+}
+
+#[test]
+fn steady_probes_follow_the_interval_and_wakes_stay_within_a_tick() {
+    let probe = |_| Probe::Passing;
+    let trace = simulate(timing(secs(1), 0, 3), secs(10), probe, never);
+    assert_eq!(trace.probes, [secs(0), secs(3), secs(6), secs(9)]);
+    assert_eq!(trace.published, [(secs(0), Probe::Passing)]);
+    // The loop still checks stop intent and the binding every tick.
+    assert_eq!(trace.longest_sleep, secs(1));
+}
+
+#[test]
+fn a_pass_while_locked_keeps_the_fast_cadence_until_it_is_read_back() {
+    let probe = |now| {
+        if now >= secs(1) {
+            Probe::Passing
+        } else {
+            Probe::Failing
+        }
+    };
+    let locked = |now| now < secs(3);
+    let trace = simulate(timing(secs(1), 10, 30), secs(40), probe, locked);
+    assert_eq!(trace.published, [(secs(3), Probe::Passing)]);
+    assert!(
+        trace
+            .refused
+            .iter()
+            .all(|at| *at >= secs(1) && *at < secs(3))
+    );
+    assert!(trace.probes.contains(&(2750 * MS)), "{:?}", trace.probes);
+    assert_eq!(trace.probes.last(), Some(&(3250 * MS + secs(30))));
+}
+
+#[test]
+fn a_failure_at_grace_expiry_retries_publication_at_the_fast_cadence() {
+    let locked = |now| now < secs(7);
+    let trace = simulate(timing(secs(1), 5, 30), secs(40), failing, locked);
+    // The held lock delays `degraded` by its own duration, not until the
+    // next interval, and retrying publication does not probe again.
+    assert_eq!(trace.published, [(secs(7), Probe::Failing)]);
+    let retries: Vec<_> = (0..8).map(|n| secs(5) + 250 * MS * n).collect();
+    assert_eq!(trace.refused, retries);
+    assert_eq!(trace.probes[21..], [secs(35)]);
+}
+
+#[test]
+fn undeclared_checks_publish_once_then_follow_the_interval() {
+    let probe = |_| Probe::Undeclared;
+    let trace = simulate(timing(secs(1), 5, 30), secs(40), probe, never);
+    assert_eq!(trace.published, [(secs(0), Probe::Undeclared)]);
+    assert_eq!(trace.probes, [secs(0), 250 * MS + secs(30)]);
+}
+
+#[test]
+fn grace_beyond_the_fast_ceiling_probes_each_tick_until_a_fresh_expiry_probe() {
+    let trace = simulate(timing(secs(1), 40, 30), secs(80), failing, never);
+    let fast = (0..80).map(|n| 250 * MS * n);
+    let slow = (20..=40).map(secs);
+    let expected: Vec<_> = fast.chain(slow).chain([secs(70)]).collect();
+    assert_eq!(trace.probes, expected);
+    assert_eq!(trace.published, [(secs(40), Probe::Failing)]);
+}
+
+#[test]
+fn a_failure_after_a_published_pass_is_not_withheld_during_grace() {
+    let probe = |now| {
+        if now < secs(1) {
+            Probe::Passing
+        } else {
+            Probe::Failing
+        }
+    };
+    let trace = simulate(timing(secs(1), 10, 2), secs(5), probe, never);
+    assert_eq!(
+        trace.published,
+        [(secs(0), Probe::Passing), (2250 * MS, Probe::Failing)]
+    );
+}
+
+#[test]
+fn a_withheld_failure_drops_an_unpublished_pass() {
+    let probe = |now| {
+        if now < 500 * MS {
+            Probe::Passing
+        } else {
+            Probe::Failing
+        }
+    };
+    let locked = |now| now < 500 * MS;
+    let trace = simulate(timing(secs(1), 5, 30), secs(4), probe, locked);
+    assert!(trace.published.is_empty(), "{:?}", trace.published);
+}
+
+#[test]
+fn a_probe_finishing_after_expiry_is_published_without_another_probe() {
+    let mut schedule = Schedule::new(timing(secs(1), 5, 30));
+    assert_eq!(schedule.step(4900 * MS, Probe::Unknown), Step::Probe);
+    // A slow check started inside grace and finished after it.
+    let publish = schedule.record(5100 * MS, Probe::Failing, Probe::Unknown);
+    assert_eq!(publish, Some(Probe::Failing));
+    assert_eq!(schedule.step(5100 * MS, Probe::Failing), Step::Wait);
+    assert_eq!(schedule.sleep(5100 * MS), secs(1));
+}
+
+#[test]
+fn unchanged_results_need_no_publication() {
+    let mut schedule = Schedule::new(timing(secs(1), 0, 30));
+    assert_eq!(schedule.step(Duration::ZERO, Probe::Failing), Step::Probe);
+    assert_eq!(
+        schedule.record(Duration::ZERO, Probe::Failing, Probe::Failing),
+        None
+    );
+    assert_eq!(schedule.step(secs(1), Probe::Failing), Step::Wait);
+}
+
+#[test]
+fn a_zero_tick_probes_on_every_wake_without_sleeping() {
+    let mut schedule = Schedule::new(timing(Duration::ZERO, 5, 30));
+    for _ in 0..3 {
+        assert_eq!(schedule.step(Duration::ZERO, Probe::Unknown), Step::Probe);
+        schedule.record(Duration::ZERO, Probe::Failing, Probe::Unknown);
+        assert_eq!(schedule.sleep(Duration::ZERO), Duration::ZERO);
+    }
+}
+
+#[test]
+fn huge_tick_counts_saturate() {
+    let mut schedule = Schedule::new(timing(secs(1), u64::MAX, u64::MAX));
+    assert_eq!(schedule.step(Duration::ZERO, Probe::Unknown), Step::Probe);
+    assert_eq!(
+        schedule.record(Duration::ZERO, Probe::Failing, Probe::Unknown),
+        None
+    );
+    assert_eq!(schedule.sleep(Duration::ZERO), 250 * MS);
+}

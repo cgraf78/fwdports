@@ -21,6 +21,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 pub mod report;
+mod schedule;
 mod startup;
 mod teardown;
 
@@ -371,11 +372,12 @@ pub struct Locked<'ctl, 'a, D: ?Sized> {
 }
 
 impl<'a, D: ExternalDrivers + ?Sized> Controller<'a, D> {
-    /// Acquire this controller's root lock before any state mutation.
+    /// Acquire this controller's root lock before any state mutation,
+    /// briefly retrying a controller's in-flight probe publication.
     pub fn lock(&self) -> Result<Locked<'_, 'a, D>, Error> {
         Ok(Locked {
             controller: self,
-            lock: lock::acquire(self.root, self.trust).map_err(Error::Lock)?,
+            lock: lock::acquire_briefly(self.root, self.trust).map_err(Error::Lock)?,
         })
     }
 

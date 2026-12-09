@@ -78,9 +78,11 @@ fn failing(_: Duration) -> Probe {
 }
 
 #[test]
-fn grace_zero_probes_at_activation_then_every_interval() {
+fn grace_zero_probes_at_activation_then_a_failure_every_tick() {
     let trace = simulate(timing(secs(1), 0, 30), secs(70), failing, never);
-    assert_eq!(trace.probes, [secs(0), secs(30), secs(60)]);
+    let every_tick: Vec<_> = (0..=70).map(secs).collect();
+    assert_eq!(trace.probes, every_tick);
+    // An unchanged failure is published once.
     assert_eq!(trace.published, [(secs(0), Probe::Failing)]);
 }
 
@@ -91,8 +93,9 @@ fn grace_withholds_failures_and_publishes_a_fresh_probe_at_expiry() {
     let fast: Vec<_> = (0..=20).map(|n| 250 * MS * n).collect();
     assert_eq!(trace.probes[..21], fast[..]);
     assert_eq!(trace.published, [(secs(5), Probe::Failing)]);
-    // The interval runs from expiry.
-    assert_eq!(trace.probes[21..], [secs(35)]);
+    // A published failure is probed again every tick from expiry.
+    let every_tick: Vec<_> = (6..=40).map(secs).collect();
+    assert_eq!(trace.probes[21..], every_tick[..]);
 }
 
 #[test]
@@ -149,11 +152,12 @@ fn a_failure_at_grace_expiry_retries_publication_at_the_fast_cadence() {
     let locked = |now| now < secs(7);
     let trace = simulate(timing(secs(1), 5, 30), secs(40), failing, locked);
     // The held lock delays `degraded` by its own duration, not until the
-    // next interval, and retrying publication does not probe again.
+    // next interval; retries between the per-tick probes do not probe.
     assert_eq!(trace.published, [(secs(7), Probe::Failing)]);
     let retries: Vec<_> = (0..8).map(|n| secs(5) + 250 * MS * n).collect();
     assert_eq!(trace.refused, retries);
-    assert_eq!(trace.probes[21..], [secs(35)]);
+    let every_tick: Vec<_> = (6..=40).map(secs).collect();
+    assert_eq!(trace.probes[21..], every_tick[..]);
 }
 
 #[test]
@@ -169,7 +173,8 @@ fn grace_beyond_the_fast_ceiling_probes_each_tick_until_a_fresh_expiry_probe() {
     let trace = simulate(timing(secs(1), 40, 30), secs(80), failing, never);
     let fast = (0..80).map(|n| 250 * MS * n);
     let slow = (20..=40).map(secs);
-    let expected: Vec<_> = fast.chain(slow).chain([secs(70)]).collect();
+    let failing_steady = (41..=80).map(secs);
+    let expected: Vec<_> = fast.chain(slow).chain(failing_steady).collect();
     assert_eq!(trace.probes, expected);
     assert_eq!(trace.published, [(secs(40), Probe::Failing)]);
 }
@@ -218,12 +223,62 @@ fn a_probe_finishing_after_expiry_is_published_without_another_probe() {
 #[test]
 fn unchanged_results_need_no_publication() {
     let mut schedule = Schedule::new(timing(secs(1), 0, 30));
-    assert_eq!(schedule.step(Duration::ZERO, Probe::Failing), Step::Probe);
+    assert_eq!(schedule.step(Duration::ZERO, Probe::Passing), Step::Probe);
     assert_eq!(
-        schedule.record(Duration::ZERO, Probe::Failing, Probe::Failing),
+        schedule.record(Duration::ZERO, Probe::Passing, Probe::Passing),
         None
     );
-    assert_eq!(schedule.step(secs(1), Probe::Failing), Step::Wait);
+    assert_eq!(schedule.step(secs(1), Probe::Passing), Step::Wait);
+    // An unchanged failure is probed again next tick, still without
+    // publishing.
+    assert_eq!(schedule.step(secs(30), Probe::Passing), Step::Probe);
+    assert_eq!(
+        schedule.record(secs(30), Probe::Failing, Probe::Failing),
+        None
+    );
+    assert_eq!(schedule.step(secs(31), Probe::Failing), Step::Probe);
+}
+
+#[test]
+fn a_tunnel_up_after_grace_is_published_healthy_within_a_tick() {
+    let up = 17300 * MS;
+    let probe = |now| {
+        if now >= up {
+            Probe::Passing
+        } else {
+            Probe::Failing
+        }
+    };
+    let trace = simulate(timing(secs(1), 5, 30), secs(50), probe, never);
+    assert_eq!(
+        trace.published,
+        [(secs(5), Probe::Failing), (secs(18), Probe::Passing)]
+    );
+    // A pass restores the interval.
+    let after: Vec<_> = trace.probes.iter().filter(|at| **at > secs(18)).collect();
+    assert_eq!(after, [&secs(48)]);
+}
+
+#[test]
+fn a_steady_failure_is_probed_every_tick_until_it_recovers() {
+    let probe = |now| {
+        if now >= secs(30) && now < 33500 * MS {
+            Probe::Failing
+        } else {
+            Probe::Passing
+        }
+    };
+    let trace = simulate(timing(secs(1), 0, 30), secs(70), probe, never);
+    let expected: Vec<_> = [0, 30, 31, 32, 33, 34, 64].map(secs).into();
+    assert_eq!(trace.probes, expected);
+    assert_eq!(
+        trace.published,
+        [
+            (secs(0), Probe::Passing),
+            (secs(30), Probe::Failing),
+            (secs(34), Probe::Passing)
+        ]
+    );
 }
 
 #[test]

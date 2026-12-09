@@ -390,7 +390,8 @@ fn health_drops_telemetry_while_lifecycle_lock_is_held_and_publishes_after_relea
         thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(observed(), Probe::Failing);
-    assert_eq!(schedule.sleep(retry), Duration::from_secs(1));
+    // The published failure is probed again a tick after expiry.
+    assert_eq!(schedule.sleep(retry), Duration::from_millis(750));
 }
 
 #[test]

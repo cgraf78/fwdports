@@ -8,7 +8,9 @@
 //! Startup probes quickly so a tunnel that comes up is reported `healthy`
 //! promptly, while withholding failures for the startup grace period so a
 //! tunnel that is still connecting stays `live/unverified` rather than
-//! flapping through `degraded`.
+//! flapping through `degraded`. While the latest result is failing, it
+//! probes every tick rather than every interval, so a tunnel that comes up
+//! after grace, or recovers later, is reported `healthy` within a tick.
 
 use super::startup::HealthTiming;
 use crate::runtime::control::Probe;
@@ -51,6 +53,9 @@ pub(super) struct Schedule {
     next: Duration,
     /// The latest publishable result not yet read back from control state.
     held: Option<Probe>,
+    /// Whether the latest probe failed, which shortens the steady period
+    /// to the tick until a probe passes.
+    failing: bool,
 }
 
 impl Schedule {
@@ -69,6 +74,7 @@ impl Schedule {
             steady: grace.is_zero(),
             next: Duration::ZERO,
             held: None,
+            failing: false,
         }
     }
 
@@ -101,7 +107,8 @@ impl Schedule {
     ) -> Option<Probe> {
         // A failure that finishes inside grace is withheld. One finishing
         // at or after expiry is the latest result and is published at once.
-        let withheld = !self.steady && result == Probe::Failing && now < self.grace;
+        self.failing = result == Probe::Failing;
+        let withheld = !self.steady && self.failing && now < self.grace;
         if !self.steady && (now >= self.grace || (result == published && conclusive(result))) {
             self.settle(now);
         } else {
@@ -133,7 +140,7 @@ impl Schedule {
     /// The probe period at `now` before the next probe is scheduled.
     fn cadence(&self, now: Duration) -> Duration {
         if self.steady {
-            self.interval
+            self.steady_period()
         } else if now < self.ceiling {
             self.fast
         } else {
@@ -141,10 +148,21 @@ impl Schedule {
         }
     }
 
-    /// End startup; the interval runs from this moment.
+    /// The steady period: the interval, or the tick while the latest probe
+    /// failed, so recovery is noticed within a tick. A failing local check
+    /// is cheap, and an unchanged result takes no lock.
+    fn steady_period(&self) -> Duration {
+        if self.failing {
+            self.tick.min(self.interval)
+        } else {
+            self.interval
+        }
+    }
+
+    /// End startup; the steady period runs from this moment.
     fn settle(&mut self, now: Duration) {
         self.steady = true;
-        self.next = now.saturating_add(self.interval);
+        self.next = now.saturating_add(self.steady_period());
     }
 }
 

@@ -65,6 +65,14 @@ impl Tools {
             lsof: find(LSOF),
         }
     }
+
+    /// Only the stock macOS lsof's batch query is known to work. Keep an
+    /// available ss and a PATH replacement on the per-port path.
+    fn batch_lsof(&self) -> Option<&Path> {
+        self.lsof.as_deref().filter(|path| {
+            cfg!(target_os = "macos") && self.ss.is_none() && *path == Path::new(MACOS_LSOF)
+        })
+    }
 }
 
 /// What showed a listener on a port.
@@ -156,12 +164,7 @@ impl std::error::Error for PortError {}
 /// The transport stays the final bind authority: this only turns the
 /// common conflict into a clear diagnostic before anything starts.
 pub fn preflight_argv(argv: &[String], tools: &Tools) -> Result<(), PortError> {
-    // Do not bypass an available ss or assume a PATH replacement supports
-    // the stock macOS lsof query (a silent failure can look like no match).
-    let batch_lsof = tools.lsof.as_deref().filter(|path| {
-        cfg!(target_os = "macos") && tools.ss.is_none() && *path == Path::new(MACOS_LSOF)
-    });
-    preflight_argv_with_batch(argv, tools, batch_lsof)
+    preflight_argv_with_batch(argv, tools, tools.batch_lsof())
 }
 
 /// Check a single SSH or autossh leg, keeping its first failure in argv order.
@@ -171,8 +174,12 @@ fn preflight_argv_with_batch(
     batch_lsof: Option<&Path>,
 ) -> Result<(), PortError> {
     let mut ports = argv_ports(argv);
-    if let Some(clear) = batch_lsof.and_then(|lsof| clear_lsof_batch(lsof, ports.clone())) {
-        return clear.into_iter().try_for_each(preflight_loopback);
+    if let Some(lsof) = batch_lsof {
+        if let Some(batch) = batch_ports(ports.clone().map(Result::ok)) {
+            if lsof_batch_empty(lsof, &batch) {
+                return batch.into_iter().try_for_each(preflight_loopback);
+            }
+        }
     }
     ports.try_for_each(|port| preflight_port(port?, tools))
 }
@@ -190,23 +197,22 @@ fn argv_ports(argv: &[String]) -> impl Iterator<Item = Result<u16, PortError>> +
     })
 }
 
-/// A single scan can replace the per-port `lsof` calls only on unambiguous
-/// no-match. Anything else needs those calls for the original diagnostics.
-fn clear_lsof_batch(
-    lsof: &Path,
-    ports: impl Iterator<Item = Result<u16, PortError>>,
-) -> Option<Vec<u16>> {
-    let ports = ports.collect::<Result<Vec<_>, _>>().ok()?;
+/// Leave single, invalid, or repeated ports to the in-order per-port caller.
+fn batch_ports(ports: impl Iterator<Item = Option<u16>>) -> Option<Vec<u16>> {
+    let ports = ports.collect::<Option<Vec<_>>>()?;
     let mut seen = HashSet::new();
-    if ports.len() < 2 || !ports.iter().all(|port| seen.insert(*port)) {
-        return None;
-    }
+    (ports.len() >= 2 && ports.iter().all(|port| seen.insert(*port))).then_some(ports)
+}
+
+/// Batch output is only useful as an unambiguous no-match. Anything
+/// else requires the original per-port diagnostic and owner checks.
+fn lsof_batch_empty(lsof: &Path, ports: &[u16]) -> bool {
     let list = ports
         .iter()
         .map(u16::to_string)
         .collect::<Vec<_>>()
         .join(",");
-    let output = inspector(lsof, LSOF)
+    inspector(lsof, LSOF)
         .args([
             "-nP",
             "-a",
@@ -215,9 +221,9 @@ fn clear_lsof_batch(
             "-Fpn",
         ])
         .output()
-        .ok()?;
-    (output.status.code() == Some(1) && output.stdout.is_empty() && output.stderr.is_empty())
-        .then_some(ports)
+        .is_ok_and(|output| {
+            output.status.code() == Some(1) && output.stdout.is_empty() && output.stderr.is_empty()
+        })
 }
 
 /// Refuse the local-forward specification `spec` if something listens
@@ -487,6 +493,26 @@ impl fmt::Display for EvictError {
 }
 
 impl std::error::Error for EvictError {}
+
+/// Read-only fast path for a forced rebuild whose desired ports are all
+/// clear. On any ambiguity callers must evict in order with fresh,
+/// per-port ownership evidence.
+pub fn clear_evict_batch<'a>(specs: impl Iterator<Item = &'a str>, tools: &Tools) -> bool {
+    tools
+        .batch_lsof()
+        .is_some_and(|lsof| clear_evict_batch_with_lsof(specs, lsof))
+}
+
+/// Keep both observations of an empty port from `reap`, then the
+/// loopback check from `reclaim`. Batch output can never authorize a signal.
+fn clear_evict_batch_with_lsof<'a>(specs: impl Iterator<Item = &'a str>, lsof: &Path) -> bool {
+    let Some(ports) = batch_ports(specs.map(local_forward_port)) else {
+        return false;
+    };
+    lsof_batch_empty(lsof, &ports)
+        && lsof_batch_empty(lsof, &ports)
+        && ports.iter().all(|&port| !accepts(port, EVICTION_PROBE))
+}
 
 /// Evict every listener on a local forward's port, so a forced rebuild
 /// can bind it. Succeeds once nothing accepts on the port.

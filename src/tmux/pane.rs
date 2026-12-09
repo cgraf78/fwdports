@@ -183,17 +183,12 @@ fn snapshot_with_nonce(
     observation: Observation,
 ) -> Result<String, TmuxError> {
     let (session, pane) = (session.to_string(), pane.to_string());
-    let mut args = Vec::new();
-    let stderr = match observation {
-        Observation::Record => Stderr::Shown,
-        Observation::Verify => {
-            args.extend(["has-session", "-t", session.as_str(), ";"]);
-            Stderr::Quiet
-        }
+    let args = verification_args(&session, &pane);
+    let (args, stderr) = match observation {
+        Observation::Record => (&args[4..], Stderr::Shown),
+        Observation::Verify => (args.as_slice(), Stderr::Quiet),
     };
-    args.extend(["show-environment", "-t", &session, GENERATION_VAR, ";"]);
-    args.extend(snapshot_args(&pane));
-    let reply = server.call(&args, stderr)?;
+    let reply = server.call(args, stderr)?;
     let (recorded_nonce, snapshot) = reply
         .split_once('\n')
         .filter(|(_, snapshot)| !snapshot.contains('\n'))
@@ -202,6 +197,27 @@ fn snapshot_with_nonce(
         return Err(TmuxError::NonceMismatch);
     }
     Ok(snapshot.to_owned())
+}
+
+/// The exact read commands, shared by single- and multi-pane verification.
+fn verification_args<'a>(session: &'a str, pane: &'a str) -> [&'a str; 14] {
+    let [display, print, target, pane, format] = snapshot_args(pane);
+    [
+        "has-session",
+        "-t",
+        session,
+        ";",
+        "show-environment",
+        "-t",
+        session,
+        GENERATION_VAR,
+        ";",
+        display,
+        print,
+        target,
+        pane,
+        format,
+    ]
 }
 
 /// Request the same identity fields before and after kernel inspection.
@@ -328,6 +344,64 @@ pub fn verify(
         Shape::Live => check_leader(table, &evidence).map(|()| Liveness::Live),
         Shape::Gone | Shape::Closed => check_exited(table, &evidence).map(|()| Liveness::Down),
     }
+}
+
+/// A read-only fast path for the healthy status of one built-in generation.
+/// A negative result means the caller must use `verify` for each pane. The
+/// batch is not evidence of absence and is never used to authorize signals.
+pub(crate) fn all_live_for_status(
+    server: &Server,
+    table: &impl ProcessTable,
+    bindings: &[Binding<'_>],
+    ctx: &TrustContext,
+) -> bool {
+    status_snapshot(server, table, bindings, ctx).is_some()
+}
+
+/// Match a single complete tmux reply to every recorded pane, then check
+/// each leader independently against the kernel just as `verify` does.
+fn status_snapshot(
+    server: &Server,
+    table: &impl ProcessTable,
+    bindings: &[Binding<'_>],
+    ctx: &TrustContext,
+) -> Option<()> {
+    let first = bindings.first()?;
+    let nonce = generation::nonce(first.generation)?;
+    let recorded = bindings
+        .iter()
+        .map(|binding| {
+            if binding.generation != first.generation || binding.digest != first.digest {
+                return None;
+            }
+            evidence::read(binding, ctx).ok()
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let session = recorded.first()?.session;
+    if recorded.iter().any(|pane| pane.session != session) {
+        return None;
+    }
+    let target = session.to_string();
+    // Keep exact pane lookups and their session context. A list-panes
+    // hook can change pane placement, and linked windows can appear
+    // under a different session in a listing than in a `%pane` lookup.
+    let targets: Vec<String> = recorded.iter().map(|pane| pane.pane.to_string()).collect();
+    let mut queue = Vec::new();
+    for pane in &targets {
+        queue.extend(verification_args(&target, pane));
+        queue.push(";");
+    }
+    queue.pop(); // Separate only the existing observations; no extra hooks.
+    let reply = server.quiet(&queue).ok()?;
+    let mut rows = reply.split('\n');
+    let expected = nonce_line(nonce);
+    for pane in &recorded {
+        if rows.next()? != expected || classify(rows.next()?, pane).ok()? != Shape::Live {
+            return None;
+        }
+        check_leader(table, pane).ok()?;
+    }
+    rows.next().is_none().then_some(())
 }
 
 /// What tmux shows of the evidence's pane.

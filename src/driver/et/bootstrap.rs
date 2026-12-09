@@ -8,10 +8,11 @@
 //! because those have different argv and lifecycle contracts.
 
 use super::files;
-use super::route::{self, Route, RouteError};
+use super::route::{self, ResolvedJump, Route, RouteError};
+use crate::digest::Sha256;
 use crate::driver::Commands;
 use crate::driver::ssh::config::{self, ConfigError, Policy};
-use crate::driver::ssh::{Openssh, Unresolved, gate};
+use crate::driver::ssh::{Unresolved, gate};
 use crate::fileio::{self, PublishError};
 use crate::trust::TrustContext;
 use std::fmt;
@@ -99,59 +100,54 @@ pub fn prepare(
     lines.push('\n');
     fileio::publish_private(&runtime.join(files::SSH_ARGV), lines.as_bytes())
         .map_err(BootstrapError::Argv)?;
-    let route = route::plan(ssh.path(), target).map_err(BootstrapError::Route)?;
-    route::publish(route.as_ref(), &runtime.join(files::ROUTE))
-        .map_err(BootstrapError::RoutePublish)?;
+    let resolved = route::resolve(ssh.path(), target).map_err(BootstrapError::Route)?;
+    route::publish(
+        resolved.jump.as_ref().map(|jump| &jump.route),
+        &runtime.join(files::ROUTE),
+    )
+    .map_err(BootstrapError::RoutePublish)?;
 
-    let hardened: Vec<String> = SSH_ARGV.map(str::to_owned).into();
-    let bind = |gate_name: &str, target: &str, argv: &[String], policy: Policy| {
-        bind(runtime, gate_name, &ssh, target, argv, policy)
+    let bind = |name: &str, digest: Result<Sha256, ConfigError>| {
+        let digest = digest.map_err(BootstrapError::Config)?;
+        gate::prepare(&runtime.join(name), &ssh, digest).map_err(BootstrapError::Gate)
     };
-    match &route {
-        None => {
-            bind(files::AMBIENT_GATE, target, &[], Policy::Et)?;
-            bind(files::BOOTSTRAP_GATE, target, &hardened, Policy::Ssh)
-        }
-        Some(Route {
-            destination,
-            jump_selector,
-            jump_endpoint,
-            ..
-        }) => {
-            bind(files::AMBIENT_GATE, target, &[], Policy::EtProxy)?;
-            bind(files::JUMP_AMBIENT_GATE, jump_selector, &[], Policy::Et)?;
+    // Record the exact plain observations used to plan the route, not a
+    // later view that might disagree with it. The hardened argv differs,
+    // so each of those gates still gets a separate expansion.
+    let target_policy = if resolved.jump.is_some() {
+        Policy::EtProxy
+    } else {
+        Policy::Et
+    };
+    bind(files::AMBIENT_GATE, resolved.target.digest(target_policy))?;
+    let hardened: Vec<String> = SSH_ARGV.map(str::to_owned).into();
+    let bind_hardened = |name: &str, target: &str, argv: &[String], policy: Policy| {
+        bind(
+            name,
+            config::effective_digest(ssh.path(), target, argv, policy),
+        )
+    };
+    match &resolved.jump {
+        None => bind_hardened(files::BOOTSTRAP_GATE, target, &hardened, Policy::Ssh),
+        Some(ResolvedJump { route, alias }) => {
+            bind(files::JUMP_AMBIENT_GATE, alias.digest(Policy::Et))?;
             let mut through_jump = hardened.clone();
-            through_jump.extend(["-J".to_owned(), jump_endpoint.clone()]);
-            bind(
+            through_jump.extend(["-J".to_owned(), route.jump_endpoint.clone()]);
+            bind_hardened(
                 files::BOOTSTRAP_GATE,
-                destination,
+                &route.destination,
                 &through_jump,
                 Policy::EtProxy,
             )?;
-            bind(
+            bind_hardened(
                 files::JUMP_BOOTSTRAP_GATE,
-                jump_endpoint,
+                &route.jump_endpoint,
                 &hardened,
                 Policy::Et,
             )
         }
     }?;
-    Ok(route)
-}
-
-/// Bind `ssh ARGV TARGET`'s effective configuration under `policy` in the
-/// gate directory `gate_name`.
-fn bind(
-    runtime: &Path,
-    gate_name: &str,
-    ssh: &Openssh,
-    target: &str,
-    argv: &[String],
-    policy: Policy,
-) -> Result<(), BootstrapError> {
-    let digest = config::effective_digest(ssh.path(), target, argv, policy)
-        .map_err(BootstrapError::Config)?;
-    gate::prepare(&runtime.join(gate_name), ssh, digest).map_err(BootstrapError::Gate)
+    Ok(resolved.jump.map(|jump| jump.route))
 }
 
 #[cfg(test)]

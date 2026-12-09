@@ -279,7 +279,10 @@ pub fn configure_transport_pane(
     // stock configurations too. tmux runs the sequence in order and stops
     // at the first failing command.
     let label = format!("{leg} [{driver}]");
-    server.run(&[
+    let height_prefix = format!("fwdports-layout:{nonce}\t");
+    let height_field = "#{pane_height}";
+    let framed_height = format!("{height_prefix}{height_field}");
+    let heights = server.run(&[
         "set-option",
         "-p",
         "-t",
@@ -330,8 +333,25 @@ pub fn configure_transport_pane(
         "-t",
         &window_text,
         "even-vertical",
+        ";",
+        "list-panes",
+        "-t",
+        &window_text,
+        "-F",
+        &framed_height,
     ])?;
-    if layout_spread(server, &window_text)? > 1 {
+    // The user's layout hooks can print to the same client. Only the
+    // height reply belongs at the end; if its framing is incomplete,
+    // use the original separate read to keep the two outputs apart.
+    let frames = heights
+        .split('\n')
+        .skip_while(|line| !line.starts_with(&height_prefix))
+        .map(|line| line.strip_prefix(&height_prefix).unwrap_or_default());
+    let spread = layout_spread(frames).or_else(|_| {
+        let reply = server.run(&["list-panes", "-t", &window_text, "-F", height_field])?;
+        layout_spread(reply.split('\n'))
+    })?;
+    if spread > 1 {
         // tmux 3.2a gives the title rows to the last pane in
         // even-vertical; newer releases balance with titles present. Fall
         // back only when the observed geometry proves the layout uneven.
@@ -342,9 +362,12 @@ pub fn configure_transport_pane(
             &window_text,
             "pane-border-status",
             "off",
-        ])?;
-        server.run(&["select-layout", "-t", &window_text, "even-vertical"])?;
-        server.run(&[
+            ";",
+            "select-layout",
+            "-t",
+            &window_text,
+            "even-vertical",
+            ";",
             "set-option",
             "-w",
             "-t",
@@ -356,11 +379,10 @@ pub fn configure_transport_pane(
     Ok(())
 }
 
-/// The difference between the tallest and shortest pane in `window`.
-fn layout_spread(server: &Server, window: &str) -> Result<u32, TmuxError> {
-    let reply = server.run(&["list-panes", "-t", window, "-F", "#{pane_height}"])?;
+/// The difference between the tallest and shortest pane in the reply.
+fn layout_spread<'a>(values: impl Iterator<Item = &'a str>) -> Result<u32, TmuxError> {
     let mut heights = Vec::new();
-    for line in reply.split('\n') {
+    for line in values {
         if line.is_empty() || !line.bytes().all(|b| b.is_ascii_digit()) {
             return Err(TmuxError::UnexpectedReply);
         }

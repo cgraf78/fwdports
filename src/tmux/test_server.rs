@@ -90,6 +90,33 @@ impl TestServer {
         self.server.tmux()
     }
 
+    /// Interpose only a log of client launches; every command still runs
+    /// against the real private server and receives its real answer.
+    pub fn counted(&self) -> (Server, PathBuf) {
+        self.counted_with("")
+    }
+
+    /// Like `counted`, with a test-specific hook before calling real tmux.
+    pub fn counted_with(&self, body: &str) -> (Server, PathBuf) {
+        let wrapper = self.dir.join("tmux-counted");
+        let log = self.dir.join("tmux-launches");
+        write_script(
+            &wrapper,
+            &format!(
+                "REAL='{}'\n\
+                 [ \"$#\" != 1 ] || [ \"$1\" != -V ] || exec \"$REAL\" -V\n\
+                 [ \"$1\" = -S ] && [ \"$2\" = '{}' ] || exit 70\n\
+                 case \"$3\" in ''|-*) exit 70;; esac\n\
+                 printf '%s\\n' \"$3\" >>'{}'\n\
+                 {body}exec \"$REAL\" \"$@\"\n",
+                self.wrapper().display(),
+                self.server.socket().display(),
+                log.display(),
+            ),
+        );
+        (Server::new(wrapper, self.server.socket()), log)
+    }
+
     /// Run a tmux client against the server for the test's own checks,
     /// panicking if it fails.
     pub fn ctl(&self, args: &[&str]) -> String {

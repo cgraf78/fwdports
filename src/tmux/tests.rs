@@ -597,6 +597,38 @@ fn split_refuses_a_session_holding_another_nonce() {
 }
 
 #[test]
+fn transport_layout_does_not_parse_mutation_hook_output_as_height() {
+    let (test, session, pane) = started("tmux-layout-hook-output");
+    test.ctl(&[
+        "set-hook",
+        "-g",
+        "after-select-layout",
+        "display-message -p 'user layout diagnostic'",
+    ]);
+    let (server, log) = test.counted();
+    session::configure_transport_pane(&server, session, NONCE, pane, &ident("web"), &ident("ssh"))
+        .unwrap();
+    let launches = fs::read_to_string(log).unwrap();
+    assert!(
+        launches.lines().count() <= 2,
+        "extra tmux launches:\n{launches}"
+    );
+}
+
+#[test]
+fn transport_layout_uses_two_client_launches() {
+    let (test, session, pane) = started("tmux-layout-client-budget");
+    let (server, log) = test.counted();
+    session::configure_transport_pane(&server, session, NONCE, pane, &ident("web"), &ident("ssh"))
+        .unwrap();
+    let launches = fs::read_to_string(log).unwrap();
+    assert!(
+        launches.lines().count() <= 2,
+        "extra tmux launches:\n{launches}"
+    );
+}
+
+#[test]
 fn configure_transport_pane_labels_the_pane_and_names_the_window() {
     let (test, session, pane) = started("tmux-label");
     session::configure_transport_pane(
@@ -1113,19 +1145,22 @@ fn transport_layout_falls_back_when_titles_unbalance_it() {
     // once and check the window ends balanced with its titles shown.
     let (test, session, pane) = started("tmux-layout-fallback");
     let faked = test.dir.join("faked");
-    let server = wrapped(
-        &test,
-        "tmux-uneven",
-        &format!(
-            "case \" $* \" in *\" #{{pane_height}}\"*)\n\
-               [ -e '{0}' ] || {{ : >'{0}'; printf '10\\n13\\n'; exit 0; }};;\n\
-             esac\n",
-            faked.display()
-        ),
-    );
+    let (server, log) = test.counted_with(&format!(
+        "for field do :; done\n\
+         case \"$field\" in *'#{{pane_height}}')\n\
+           [ -e '{0}' ] || {{ \"$REAL\" \"$@\" >/dev/null || exit $?; : >'{0}';\n\
+             prefix=${{field%'#{{pane_height}}'}}; printf '%s10\\n%s13\\n' \"$prefix\" \"$prefix\"; exit 0; }};;\n\
+         esac\n",
+        faked.display(),
+    ));
     session::configure_transport_pane(&server, session, NONCE, pane, &ident("web"), &ident("ssh"))
         .unwrap();
     assert!(faked.exists(), "the uneven geometry was reported");
+    let launches = fs::read_to_string(log).unwrap();
+    assert!(
+        launches.lines().count() <= 3,
+        "extra tmux launches:\n{launches}"
+    );
     assert_eq!(
         test.ctl(&[
             "show-options",
@@ -1141,10 +1176,12 @@ fn transport_layout_falls_back_when_titles_unbalance_it() {
 #[test]
 fn transport_layout_refuses_a_malformed_height() {
     let (test, session, pane) = started("tmux-layout-malformed");
-    let server = wrapped(
-        &test,
-        "tmux-bad-height",
-        "case \" $* \" in *\" #{pane_height}\"*) echo tall; exit 0;; esac\n",
+    let (server, _) = test.counted_with(
+        "for field do :; done\n\
+         case \"$field\" in *'#{pane_height}')\n\
+           \"$REAL\" \"$@\" >/dev/null || exit $?;\n\
+           printf '%stall\\n' \"${field%'#{pane_height}'}\"; exit 0;;\n\
+         esac\n",
     );
     let err = session::configure_transport_pane(
         &server,

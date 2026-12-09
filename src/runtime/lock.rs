@@ -22,6 +22,7 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// The lock file's name beneath the runtime root.
 pub const LOCK_FILE: &str = "lifecycle.flock";
@@ -99,9 +100,45 @@ impl std::error::Error for LockError {
     }
 }
 
+/// How long [`acquire_briefly`] keeps retrying a held lock.
+pub const BRIEF_WAIT: Duration = Duration::from_millis(250);
+
+/// The pause between [`acquire_briefly`] attempts.
+const BRIEF_STEP: Duration = Duration::from_millis(10);
+
 /// Take the lifecycle lock beneath `root` without waiting.
 pub fn acquire(root: &Path, ctx: &TrustContext) -> Result<LifecycleLock, LockError> {
     acquire_with(root, ctx, |_| {})
+}
+
+/// [`acquire`] for a foreground command, retrying contention for up to
+/// [`BRIEF_WAIT`]. A running controller holds the lock for a moment each
+/// time it publishes a probe result; without this a `stop` or `start`
+/// that races a publication would report busy. Another lifecycle command
+/// holds it far longer and still fails. The controller itself must call
+/// [`acquire`]: it never waits for the lock.
+pub fn acquire_briefly(root: &Path, ctx: &TrustContext) -> Result<LifecycleLock, LockError> {
+    retry_contended(BRIEF_WAIT, BRIEF_STEP, || acquire(root, ctx))
+}
+
+/// Call `attempt` until it stops reporting [`LockError::AlreadyLocked`] or
+/// `window` has elapsed, pausing `step` between calls. Only contention is
+/// retried: [`LockError::Changed`] means the lock file was replaced, and
+/// ownership or I/O failures will not resolve by waiting.
+fn retry_contended<T>(
+    window: Duration,
+    step: Duration,
+    mut attempt: impl FnMut() -> Result<T, LockError>,
+) -> Result<T, LockError> {
+    let deadline = Instant::now() + window;
+    loop {
+        match attempt() {
+            Err(LockError::AlreadyLocked) if Instant::now() < deadline => {
+                std::thread::sleep(step);
+            }
+            result => return result,
+        }
+    }
 }
 
 /// [`acquire`], calling `after_lock` once the lock is held but before the

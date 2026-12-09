@@ -44,6 +44,66 @@ fn held_lock_refuses_another_operation() {
 }
 
 #[test]
+fn brief_acquisition_still_fails_on_a_lock_held_past_its_window() {
+    let fixture = Fixture::new("lock-brief-held");
+    let _lock = acquire(&fixture.root, &fixture.ctx).unwrap();
+    let started = Instant::now();
+    let err = acquire_briefly(&fixture.root, &fixture.ctx).unwrap_err();
+    assert!(matches!(err, LockError::AlreadyLocked), "{err:?}");
+    assert_eq!(err.status(), STATUS_BUSY);
+    assert!(started.elapsed() >= BRIEF_WAIT, "{:?}", started.elapsed());
+}
+
+// A real short hold is not timed here: a child another test thread forks
+// can keep a released lock held for an unbounded moment (see
+// `reacquire`), so success after contention is pinned on the retry loop.
+#[test]
+fn contention_is_retried_in_steps_until_the_window_closes() {
+    let mut calls = 0;
+    let result: Result<(), _> =
+        retry_contended(Duration::from_millis(50), Duration::from_millis(10), || {
+            calls += 1;
+            Err(LockError::AlreadyLocked)
+        });
+    assert!(matches!(result, Err(LockError::AlreadyLocked)));
+    // About five steps; the bound only guards against spinning.
+    assert!((2..=10).contains(&calls), "{calls}");
+
+    let mut calls = 0;
+    let result = retry_contended(BRIEF_WAIT, Duration::from_millis(1), || {
+        calls += 1;
+        if calls < 3 {
+            Err(LockError::AlreadyLocked)
+        } else {
+            Ok(calls)
+        }
+    });
+    assert_eq!(result.unwrap(), 3);
+}
+
+#[test]
+fn only_contention_is_retried() {
+    for err in [
+        LockError::Changed,
+        LockError::InvalidOwnership,
+        LockError::OwnershipLost,
+        LockError::RootUnavailable,
+    ] {
+        let mut first = Some(err);
+        let mut calls = 0;
+        let result: Result<(), _> = retry_contended(BRIEF_WAIT, Duration::from_millis(1), || {
+            calls += 1;
+            Err(first.take().unwrap_or(LockError::AlreadyLocked))
+        });
+        assert!(
+            !matches!(result, Err(LockError::AlreadyLocked)),
+            "{result:?}"
+        );
+        assert_eq!(calls, 1);
+    }
+}
+
+#[test]
 fn dropping_the_lock_releases_it() {
     // What a crashed holder leaves: the kernel drops the lock with the
     // descriptor, so no stale state needs recovery.

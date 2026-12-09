@@ -213,7 +213,8 @@ retry loop.
 - `starting`: a verified pending generation has not become active, or the
   active generation is still preparing.
 - `healthy`: the driver is live and every configured service check passes.
-- `live/unverified`: the driver is live and has no configured service check.
+- `live/unverified`: the driver is live and has no configured service check,
+  or its checks have not passed yet during the startup grace period.
 - `degraded`: the driver is live but a configured service check fails.
 - `down`: the driver is not live.
 - `controller-down`: active legs may remain, but observation needs an explicit
@@ -266,16 +267,30 @@ live; ET and ettun own reconnects inside their single foreground processes; an
 external driver owns retry policy inside its foreground `run` process.
 
 The controller observes configured service checks and publishes status; it does
-not mutate transport panes in the background. An explicit matching `start`
-retains a live healthy or unchecked generation. It also retains a still-live
-degraded generation only when every declared leg uses `preserve`. Otherwise,
-or when a pane/controller is dead, core authenticates and removes the complete
-generation before starting its replacement. This whole-generation transaction
-is intentionally simpler and safer than partially rewriting a running graph.
+not mutate transport panes in the background. Published probe results still
+decide what an explicit matching `start` keeps or rebuilds: it retains a live
+healthy or unchecked (`live/unverified`) generation, including one still in
+its startup grace. It also retains a still-live degraded generation only when
+every declared leg uses `preserve`. Otherwise, or when a pane/controller is
+dead, core authenticates and removes the complete generation before starting
+its replacement. This whole-generation transaction is intentionally simpler
+and safer than partially rewriting a running graph.
 
-Health probes use elapsed condition-loop ticks rather than wall-clock
-arithmetic so clock changes cannot skip or extend observations. Generation
-invalidation cancels every pending wait.
+Health probes are scheduled by monotonic elapsed time since the controller
+activated, never by wall-clock arithmetic, so clock changes cannot skip or
+extend observations. The controller probes at activation and then every 250 ms
+(or every tick, if shorter) until control state reads back a passing result
+(or the profile declares no checks), the startup grace (5 ticks by default)
+ends, or 20 s pass; a longer grace probes once per tick until it ends. A
+failing result is not published during grace, so a generation whose
+connections are still coming up reports `live/unverified` rather than
+`degraded`. A fresh probe at grace expiry publishes the failure at once. After
+that, probes run every interval (30 ticks by default) from that moment. A
+result the controller could not publish because a lifecycle command held the
+lock is retried at the fast cadence until it reads back. The controller never
+waits for the lock; foreground commands retry a busy lock for about 250 ms, so
+they outlast a probe publication but still fail against another lifecycle
+command. Generation invalidation cancels every pending wait.
 
 ## State model
 

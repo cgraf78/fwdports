@@ -270,7 +270,7 @@ fn commands_come_from_the_environment() {
         let commands = Commands::from_env();
         assert_eq!(commands.ssh.as_deref(), Some(OsStr::new("/opt/ssh")));
         assert_eq!(commands.autossh, "/opt/autossh");
-        assert_eq!(commands.et, "/opt/et");
+        assert_eq!(commands.et, et::Selection::Explicit("/opt/et".into()));
     });
 }
 
@@ -290,7 +290,7 @@ fn stock_version_fixture(name: &str) -> (Bin, Commands, PathBuf) {
         ),
     );
     fs::write(&log, "").unwrap();
-    let commands = Commands::new(None, "autossh".into(), "et".into());
+    let commands = Commands::new(None, "autossh".into(), et::Selection::Automatic);
     (bin, commands, log)
 }
 
@@ -347,7 +347,7 @@ fn stock_openssh_replacement_must_pass_its_own_probe() {
 fn stock_openssh_probe_is_not_shared_between_invocations() {
     let (bin, commands, log) = stock_version_fixture("stock-ssh-fresh-commands");
     commands.openssh(&bin.ctx).unwrap();
-    let next = Commands::new(Some("".into()), "autossh".into(), "et".into());
+    let next = Commands::new(Some("".into()), "autossh".into(), et::Selection::Automatic);
     next.openssh(&bin.ctx).unwrap();
     next.openssh(&bin.ctx).unwrap();
     assert_eq!(fs::read_to_string(log).unwrap(), "queried\nqueried\n");

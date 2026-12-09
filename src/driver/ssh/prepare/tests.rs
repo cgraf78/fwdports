@@ -59,7 +59,7 @@ impl Scene {
             commands: Commands::new(
                 Some(ssh.into_os_string()),
                 autossh.into_os_string(),
-                "et".into(),
+                crate::driver::et::Selection::Automatic,
             ),
             tools: Tools {
                 ss: Some(ss),
@@ -108,7 +108,11 @@ fn stock_preflight_and_prepare_share_only_the_version_probe() {
         ),
     );
     fs::write(&log, "").unwrap();
-    let commands = Commands::new(None, "autossh".into(), "et".into());
+    let commands = Commands::new(
+        None,
+        "autossh".into(),
+        crate::driver::et::Selection::Automatic,
+    );
     let records = ["first.example.test", "second.example.test"].map(|host| {
         [
             Record::Leg {

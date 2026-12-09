@@ -14,9 +14,10 @@ use crate::digest::{self, Sha256};
 use crate::executable::ExecutableError;
 use crate::fileio::{self, PublishError};
 use crate::trust::{FileIdentity, TrustContext};
+use std::cell::RefCell;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 /// The environment variable that names the ET client to run.
@@ -24,6 +25,24 @@ pub const COMMAND_ENV: &str = "FWDPORTS_ET_COMMAND";
 
 /// The ET client searched for on `PATH` when [`COMMAND_ENV`] is unset.
 pub const DEFAULT_COMMAND: &str = "et";
+
+/// Preserve separate defaults and overrides for the ET and ettun drivers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Selection {
+    /// Look up the default ET name on PATH.
+    Automatic,
+    /// A user-selected command that can implement stateful probe behavior.
+    Explicit(OsString),
+}
+
+impl Selection {
+    /// An empty override uses the established PATH default.
+    pub(crate) fn from_env(variable: &str) -> Self {
+        std::env::var_os(variable)
+            .filter(|value| !value.is_empty())
+            .map_or(Self::Automatic, Self::Explicit)
+    }
+}
 
 /// The options fwdports passes to ET, each of which `et --help` must
 /// list. ET 7.0.0 established them, along with the `PATH`-based SSH
@@ -86,6 +105,41 @@ pub struct Et {
     version: String,
 }
 
+/// Successful automatically selected native client probes, shared within
+/// one start invocation. Explicit commands and PATH-selected scripts
+/// still run every probe.
+#[derive(Debug, Default)]
+pub(super) struct ProbeMemo(RefCell<Option<Et>>);
+
+impl ProbeMemo {
+    pub(super) fn select(
+        &self,
+        selection: &Selection,
+        ctx: &TrustContext,
+    ) -> Result<Et, ResolveError> {
+        match selection {
+            Selection::Automatic => {
+                resolve_with(OsStr::new(DEFAULT_COMMAND), ctx, Some(self), merged_output)
+            }
+            Selection::Explicit(path) => resolve(path, ctx),
+        }
+    }
+
+    /// Reuse only a byte-identical image under the same trusted path and
+    /// metadata. The read costs no subprocess and avoids assuming a
+    /// filesystem records every change in its timestamps.
+    fn previous(&self, path: &Path, identity: FileIdentity) -> Option<Et> {
+        let entry = self.0.borrow();
+        let et = entry.as_ref()?;
+        if et.path != path || et.identity != identity {
+            return None;
+        }
+        (digest::sha256_file(path).ok()? == et.digest
+            && FileIdentity::lstat(path).ok()? == identity)
+            .then(|| et.clone())
+    }
+}
+
 /// Why the ET client could not be resolved.
 #[derive(Debug)]
 pub enum ResolveError {
@@ -111,6 +165,8 @@ pub enum ResolveError {
     MissingCapability(&'static str),
     /// The executable could not be hashed.
     Hash(io::Error),
+    /// The automatically selected native file changed during its probes.
+    ChangedDuringProbe,
 }
 
 impl fmt::Display for ResolveError {
@@ -141,24 +197,30 @@ impl fmt::Display for ResolveError {
                 write!(f, "Eternal Terminal lacks required option {option}")
             }
             Self::Hash(err) => write!(f, "cannot hash Eternal Terminal executable: {err}"),
+            Self::ChangedDuringProbe => {
+                f.write_str("Eternal Terminal executable changed during its probes")
+            }
         }
     }
 }
 
 impl std::error::Error for ResolveError {}
 
-/// The requested ET client: [`COMMAND_ENV`] when set and non-empty, else
-/// [`DEFAULT_COMMAND`].
-pub fn command_from_env() -> OsString {
-    std::env::var_os(COMMAND_ENV)
-        .filter(|c| !c.is_empty())
-        .unwrap_or_else(|| DEFAULT_COMMAND.into())
-}
-
 /// Resolve `requested` to a trusted ET 7.0.0 or newer that lists every
 /// option in [`CAPABILITIES`]. Only an explicitly selected executable is
 /// used: nothing falls back to another name.
 pub fn resolve(requested: &OsStr, ctx: &TrustContext) -> Result<Et, ResolveError> {
+    resolve_with(requested, ctx, None, merged_output)
+}
+
+/// Resolve trust before consulting the memo. Only a stable native image
+/// can populate it, never a failed probe or the SSH configuration.
+fn resolve_with(
+    requested: &OsStr,
+    ctx: &TrustContext,
+    memo: Option<&ProbeMemo>,
+    mut output: impl FnMut(&Path, &str) -> Option<String>,
+) -> Result<Et, ResolveError> {
     let (path, meta) = locate(requested, ctx).map_err(|err| match err {
         LocateError::Unavailable(err) => ResolveError::Unavailable(requested.to_owned(), err),
         LocateError::Unrecordable(_) => ResolveError::UnrecordablePath,
@@ -166,24 +228,78 @@ pub fn resolve(requested: &OsStr, ctx: &TrustContext) -> Result<Et, ResolveError
         LocateError::UntrustedOwner(_) => ResolveError::UntrustedOwner,
         LocateError::Writable(_) => ResolveError::Writable,
     })?;
-    let text = merged_output(&path, "--version").ok_or(ResolveError::VersionQuery)?;
+    let identity = FileIdentity::from(&meta);
+    if let Some(et) = memo.and_then(|saved| saved.previous(&path, identity)) {
+        return Ok(et);
+    }
+    // PATH may find a script even when the user did not set an override.
+    let memo = memo.filter(|_| is_native_image(&path, identity));
+    // Bind native probe results to the bytes seen before the probes, not
+    // a replacement read afterwards. Reuse and launch independently
+    // rehash the image, even if a filesystem missed the metadata change.
+    let before = if memo.is_some() {
+        Some(digest::sha256_file(&path).map_err(ResolveError::Hash)?)
+    } else {
+        None
+    };
+    let text = output(&path, "--version").ok_or(ResolveError::VersionQuery)?;
     let (version, major) = release_version(&text).ok_or(ResolveError::UnrecognizedVersion)?;
     // The major number is compared as text because Bash's `case` did: any
     // longer number, however large, is a newer release.
     if matches!(major, "0" | "1" | "2" | "3" | "4" | "5" | "6") {
         return Err(ResolveError::TooOld(version));
     }
-    let help = merged_output(&path, "--help").ok_or(ResolveError::CapabilityQuery)?;
+    let help = output(&path, "--help").ok_or(ResolveError::CapabilityQuery)?;
     if let Some(missing) = CAPABILITIES.iter().find(|c| !help.contains(*c)) {
         return Err(ResolveError::MissingCapability(missing));
     }
-    let digest = digest::sha256_file(&path).map_err(ResolveError::Hash)?;
-    Ok(Et {
-        identity: FileIdentity::from(&meta),
+    let digest = match before {
+        Some(digest) => digest,
+        None => digest::sha256_file(&path).map_err(ResolveError::Hash)?,
+    };
+    let et = Et {
+        identity,
         path,
         digest,
         version,
-    })
+    };
+    if let Some(memo) = memo {
+        if FileIdentity::lstat(&et.path).ok() != Some(identity) {
+            return Err(ResolveError::ChangedDuringProbe);
+        }
+        memo.0.replace(Some(et.clone()));
+    }
+    Ok(et)
+}
+
+/// Native Linux and Android clients are ELF. macOS can resolve either a
+/// thin or universal Mach-O client, including Homebrew's linked installs.
+fn is_native_image(path: &Path, identity: FileIdentity) -> bool {
+    let Ok(mut file) = fileio::open_regular(path) else {
+        return false;
+    };
+    if file.metadata().ok().as_ref().map(FileIdentity::from) != Some(identity) {
+        return false;
+    }
+    let mut magic = [0; 4];
+    if file.read_exact(&mut magic).is_err() {
+        return false;
+    }
+    if cfg!(target_os = "macos") {
+        matches!(
+            u32::from_be_bytes(magic),
+            0xfeedface
+                | 0xcefaedfe
+                | 0xfeedfacf
+                | 0xcffaedfe
+                | 0xcafebabe
+                | 0xbebafeca
+                | 0xcafebabf
+                | 0xbfbafeca
+        )
+    } else {
+        magic == *b"\x7fELF"
+    }
 }
 
 /// What `PATH OPTION` printed, stdout then stderr, without trailing

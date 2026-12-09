@@ -143,7 +143,8 @@ fn a_runtime_with_a_colon_is_refused_before_anything_is_written() {
 #[test]
 fn an_unresolvable_client_stops_before_anything_is_written() {
     let mut scene = Scene::new("et-prepare-no-et");
-    scene.commands.et = scene.fakes.bin.root.join("missing").into_os_string();
+    scene.commands.et =
+        crate::driver::et::Selection::Explicit(scene.fakes.bin.root.join("missing").into());
     let err = scene.prepare(&records(scene.port)).unwrap_err();
     assert!(matches!(err, PrepareError::Et(_)), "{err:?}");
     assert_eq!(fs::read_dir(&scene.runtime).unwrap().count(), 0);
@@ -264,7 +265,8 @@ fn dependencies_are_the_client_and_ssh() {
     scene.commands.ssh = Some(scene.fakes.bin.root.join("missing").into_os_string());
     assert!(matches!(check(&scene).unwrap_err(), PrepareError::Ssh(_)));
     // The client is resolved first.
-    scene.commands.et = scene.fakes.bin.root.join("missing").into_os_string();
+    scene.commands.et =
+        crate::driver::et::Selection::Explicit(scene.fakes.bin.root.join("missing").into());
     assert!(matches!(check(&scene).unwrap_err(), PrepareError::Et(_)));
 }
 

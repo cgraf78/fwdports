@@ -93,19 +93,22 @@ pub struct Commands {
     /// The requested `autossh`.
     pub autossh: OsString,
     /// The requested Eternal Terminal client.
-    pub et: OsString,
+    pub et: et::Selection,
     /// Shares successful stock SSH probes across preflight and preparation.
     stock_ssh: ssh::StockVersion,
+    /// Shares stock ET probes across both ET-backed drivers in this invocation.
+    et_probe: et::ProbeMemo,
 }
 
 impl Commands {
     /// Select dependencies for one invocation with no version memo yet.
-    pub fn new(ssh: Option<OsString>, autossh: OsString, et: OsString) -> Self {
+    pub fn new(ssh: Option<OsString>, autossh: OsString, et: et::Selection) -> Self {
         Self {
             ssh,
             autossh,
             et,
             stock_ssh: ssh::StockVersion::default(),
+            et_probe: et::ProbeMemo::default(),
         }
     }
 
@@ -114,13 +117,22 @@ impl Commands {
         Self::new(
             std::env::var_os(ssh::COMMAND_ENV),
             autossh::command_from_env(),
-            et::command_from_env(),
+            et::Selection::from_env(et::COMMAND_ENV),
         )
     }
 
     /// The trusted OpenSSH [`Self::ssh`] selects.
     pub fn openssh(&self, ctx: &TrustContext) -> Result<ssh::Openssh, ssh::Unresolved> {
         self.stock_ssh.select(self.ssh.as_deref(), ctx)
+    }
+
+    /// Resolve the ET client selected for either the ET or ettun driver.
+    pub(crate) fn eternal_terminal(
+        &self,
+        selection: &et::Selection,
+        ctx: &TrustContext,
+    ) -> Result<et::Et, et::ResolveError> {
+        self.et_probe.select(selection, ctx)
     }
 }
 

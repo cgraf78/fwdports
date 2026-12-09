@@ -126,7 +126,9 @@ pub fn check_dependencies(
 }
 
 fn resolve(commands: &Commands, ctx: &TrustContext) -> Result<Et, PrepareError> {
-    super::resolve(&commands.et, ctx).map_err(PrepareError::Et)
+    commands
+        .eternal_terminal(&commands.et, ctx)
+        .map_err(PrepareError::Et)
 }
 
 /// `leg`'s `local-forward` values, in order.

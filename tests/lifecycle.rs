@@ -68,7 +68,7 @@ impl Fixture {
         // Reject any invocation that could reach the default server, even
         // if the command under test stops passing its private socket.
         fs::write(&shim, format!(
-            "#!{shell}\nif [ \"$#\" -eq 1 ] && [ \"$1\" = -V ]; then\n  exec \"$FWDPORTS_TEST_REAL_TMUX\" -V\nfi\n[ \"$#\" -ge 3 ] && [ \"$1\" = -S ] && [ \"$2\" = \"$FWDPORTS_TMUX_SOCKET\" ] || exit 65\nshift 2\nexec \"$FWDPORTS_TEST_REAL_TMUX\" -S \"$FWDPORTS_TMUX_SOCKET\" -f /dev/null \"$@\"\n"
+            "#!{shell}\nif [ \"$#\" -eq 1 ] && [ \"$1\" = -V ]; then\n  exec \"$FWDPORTS_TEST_REAL_TMUX\" -V\nfi\n[ \"$#\" -ge 3 ] && [ \"$1\" = -S ] && [ \"$2\" = \"$FWDPORTS_TMUX_SOCKET\" ] || exit 65\nshift 2\nprintf '%s\\n' \"$1\" >>\"$HOME/tmux-launches\"\nexec \"$FWDPORTS_TEST_REAL_TMUX\" -S \"$FWDPORTS_TMUX_SOCKET\" -f /dev/null \"$@\"\n"
         )).unwrap();
         fs::set_permissions(&shim, fs::Permissions::from_mode(0o700)).unwrap();
         let ssh = root.join("ssh-fixture");
@@ -158,6 +158,24 @@ fn ssh_start_status_reuse_and_stop_follow_the_public_contract() {
     assert_eq!(fs::read(f.active()).unwrap(), active);
     assert_eq!(success(f.cli(&["stop"])), "stopped\n");
     assert!(!f.active().exists());
+}
+
+#[test]
+fn cold_start_reads_transport_placement_in_the_retention_client() {
+    let f = Fixture::new();
+    fs::write(
+        f.root.join("config/fwdports/tunnels.conf"),
+        "profile default\n\
+         leg sample ssh\nset sample host edge\nset sample remote-forward 22022:localhost:22\n\
+         leg second ssh\nset second host edge\nset second remote-forward 22023:localhost:22\n",
+    )
+    .unwrap();
+    success(f.cli(&["start"]));
+    let launches = fs::read_to_string(f.root.join("tmux-launches")).unwrap();
+    assert!(
+        launches.lines().count() <= 20,
+        "each transport pane should fold its placement read into retention: {launches:?}"
+    );
 }
 
 #[test]

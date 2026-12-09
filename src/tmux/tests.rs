@@ -597,6 +597,126 @@ fn split_refuses_a_session_holding_another_nonce() {
 }
 
 #[test]
+fn create_refuses_a_nonce_changed_by_the_retention_hook() {
+    let test = TestServer::new("tmux-create-retention-hook");
+    // Install the real hook after the session has started, so it changes
+    // the nonce during pane retention rather than the server setup.
+    let server = wrapped(
+        &test,
+        "tmux-create-hook",
+        "if [ \"$3\" = start-server ]; then\n\
+           \"$REAL\" \"$@\" || exit $?\n\
+           exec \"$REAL\" -S \"$2\" set-hook -g after-set-option \
+             'set-environment -t fwdports FWDPORTS_GENERATION generation.other'\n\
+         fi\n",
+    );
+    let err = session::create_transport(
+        &server,
+        &ident("fwdports"),
+        NONCE,
+        &test.dir,
+        &test.waiter(&test.dir.join("leader")),
+    )
+    .err()
+    .expect("post-retention ownership must be checked");
+    assert!(matches!(err, TmuxError::NonceMismatch), "{err:?}");
+    assert_eq!(
+        test.ctl(&["show-environment", "-t", "fwdports", GENERATION_VAR]),
+        "FWDPORTS_GENERATION=generation.other",
+        "rollback must leave a session whose nonce changed alone"
+    );
+}
+
+#[test]
+fn split_refuses_a_nonce_changed_by_the_retention_hook() {
+    let (test, session, _) = started("tmux-split-retention-hook");
+    test.ctl(&[
+        "set-hook",
+        "-g",
+        "after-set-option",
+        "set-environment -t fwdports FWDPORTS_GENERATION generation.other",
+    ]);
+    let err = session::split_transport(
+        &test.server,
+        session,
+        NONCE,
+        &test.dir,
+        &test.waiter(&test.dir.join("second")),
+    )
+    .err()
+    .expect("post-retention ownership must be checked");
+    assert!(matches!(err, TmuxError::NonceMismatch), "{err:?}");
+}
+
+#[test]
+fn split_refuses_a_pane_moved_by_the_retention_hook() {
+    let (test, session, _) = started("tmux-retention-hook-move");
+    other_session(&test);
+    test.ctl(&[
+        "set-hook",
+        "-g",
+        "after-set-option",
+        "join-pane -s 'fwdports:forwards.{bottom}' -t other:",
+    ]);
+    let err = session::split_transport(
+        &test.server,
+        session,
+        NONCE,
+        &test.dir,
+        &test.waiter(&test.dir.join("second")),
+    )
+    .err()
+    .expect("post-retention pane placement must be checked");
+    assert!(matches!(err, TmuxError::UnexpectedReply), "{err:?}");
+    assert_eq!(test.ctl(&["list-panes", "-t", "other:"]).lines().count(), 2);
+}
+
+#[test]
+fn retention_rechecks_ambiguous_hook_output_without_repeating_the_mutation() {
+    let (test, session, _) = started("tmux-retention-hook-output");
+    test.ctl(&[
+        "set-hook",
+        "-g",
+        "after-set-option",
+        &format!("display-message -p 'fwdports-retain:{NONCE}\tretention diagnostic'"),
+    ]);
+    let mutations = test.dir.join("retention-mutations");
+    let (server, log) = test.counted_with(&format!(
+        "for a; do [ \"$a\" != remain-on-exit ] || printf 'retain\\n' >>'{}'; done\n",
+        mutations.display(),
+    ));
+    let transport = session::split_transport(
+        &server,
+        session,
+        NONCE,
+        &test.dir,
+        &test.waiter(&test.dir.join("second")),
+    )
+    .unwrap();
+    let pane = transport.configure(&ident("web"), &ident("ssh")).unwrap();
+    let launches = fs::read_to_string(log).unwrap();
+    assert_eq!(
+        launches
+            .lines()
+            .filter(|cmd| *cmd == "show-environment")
+            .count(),
+        3,
+        "expected the pre-split nonce check, retention client and read-only fallback: {launches}"
+    );
+    assert_eq!(fs::read_to_string(mutations).unwrap(), "retain\n");
+    assert_eq!(
+        test.ctl(&[
+            "show-options",
+            "-pqv",
+            "-t",
+            &pane.to_string(),
+            "@fwdports_label"
+        ]),
+        "web [ssh]"
+    );
+}
+
+#[test]
 fn transport_layout_does_not_parse_mutation_hook_output_as_height() {
     let (test, session, pane) = started("tmux-layout-hook-output");
     test.ctl(&[

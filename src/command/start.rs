@@ -371,27 +371,23 @@ impl Start<'_> {
         let mut owned = None;
         let result = (|| {
             for (view, runtime, argv) in &prepared {
-                let (session, pane_id) = match owned {
+                let (session, transport) = match owned {
                     Some(id) => (
                         id,
-                        session::split(server, id, nonce, runtime, argv).map_err(Error::failure)?,
+                        session::split_transport(server, id, nonce, runtime, argv)
+                            .map_err(Error::failure)?,
                     ),
                     None => {
-                        let pair = session::create(server, session_name, nonce, runtime, argv)
-                            .map_err(Error::failure)?;
+                        let pair =
+                            session::create_transport(server, session_name, nonce, runtime, argv)
+                                .map_err(Error::failure)?;
                         owned = Some(pair.0);
                         pair
                     }
                 };
-                session::configure_transport_pane(
-                    server,
-                    session,
-                    nonce,
-                    pane_id,
-                    view.leg,
-                    view.driver,
-                )
-                .map_err(Error::failure)?;
+                let pane_id = transport
+                    .configure(view.leg, view.driver)
+                    .map_err(Error::failure)?;
                 pane::record(
                     server,
                     &System,

@@ -134,13 +134,13 @@ enum Transport {
 pub fn check_dependencies(
     request: Request<'_>,
     commands: &dependencies::Commands,
-    ssh: &Commands,
+    builtins: &Commands,
     ctx: &TrustContext,
 ) -> Result<(), Error> {
     dependencies::engine(&commands.engine, ctx).map_err(Error::Resolve)?;
     let route = route(request)?;
-    if let Transport::Stock(_) = transport(&route, commands, ctx)? {
-        ssh.openssh(ctx).map_err(Error::Ssh)?;
+    if let Transport::Stock(_) = transport(&route, commands, builtins, ctx)? {
+        builtins.openssh(ctx).map_err(Error::Ssh)?;
     }
     Ok(())
 }
@@ -153,7 +153,7 @@ pub fn prepare(
     manifest_digest: &Sha256,
     runtime: &Path,
     commands: &dependencies::Commands,
-    ssh: &Commands,
+    builtins: &Commands,
     ctx: &TrustContext,
     tools: &Tools,
 ) -> Result<Prepared, Error> {
@@ -176,7 +176,7 @@ pub fn prepare(
     let remote_slot = slot::assign(request.records, manifest_digest, request.leg.as_str())
         .map_err(Error::Slot)?;
     publish(runtime, files::SLOT, line(&remote_slot.to_string()))?;
-    let transport = transport(&route, commands, ctx)?;
+    let transport = transport(&route, commands, builtins, ctx)?;
     let mut jump = None;
     match &transport {
         Transport::Stock(et) => {
@@ -188,7 +188,7 @@ pub fn prepare(
                 .map_err(|e| Error::Publish(files::ET_SOURCE, e))?;
             publish(runtime, et::files::TARGET, line(route.via))?;
             if let Some(plan) =
-                bootstrap::prepare(runtime, route.via, ssh, ctx).map_err(Error::Bootstrap)?
+                bootstrap::prepare(runtime, route.via, builtins, ctx).map_err(Error::Bootstrap)?
             {
                 // SSH accepted the selector. Reject it here if the outer
                 // provider will refuse it; tmux must never start a leg with
@@ -291,6 +291,7 @@ fn route(request: Request<'_>) -> Result<Route<'_>, Error> {
 fn transport(
     route: &Route<'_>,
     commands: &dependencies::Commands,
+    builtins: &Commands,
     ctx: &TrustContext,
 ) -> Result<Transport, Error> {
     if let Some(adapter) = route.transport {
@@ -302,7 +303,8 @@ fn transport(
     if !et::argv::safe_target(route.via) {
         return Err(Error::StockTarget);
     }
-    et::resolve(&commands.et, ctx)
+    builtins
+        .eternal_terminal(&commands.et, ctx)
         .map(Transport::Stock)
         .map_err(Error::Et)
 }

@@ -158,6 +158,13 @@ The built-in drivers use the platform OpenSSH executable directly by default
 instead of an `ssh` wrapper found through PATH; `FWDPORTS_SSH_COMMAND` remains
 the explicit override.
 
+Within one start, the ET and stock-ET-backed ettun drivers share successful
+version and capability probes for an unchanged native client found by default
+on PATH. Scripts are probed each time. Set `FWDPORTS_ET_COMMAND` (or
+`FWDPORTS_ETTUN_ET_COMMAND` for ettun) to explicitly select a wrapper or client
+whose probes should always run. SSH configuration and launch guards still
+check their inputs at the same points.
+
 ET uses an explicit four-part network form. It accepts a direct host or one
 single-hop `ProxyJump` SSH alias; the destination and jump-host configurations
 and ET's two SSH call shapes are bound separately. `ProxyCommand`, multi-hop

@@ -2,6 +2,7 @@
 //! A resolved executable is pinned by both file identity and contents.
 
 use crate::digest::{self, Sha256};
+use crate::driver::et;
 use crate::driver::{LocateError, locate, record, run_captured};
 use crate::executable::{self, SearchEnv};
 use crate::fileio::{self, PublishError};
@@ -46,7 +47,7 @@ pub struct Commands {
     /// The engine implementing ettun's provider contract.
     pub engine: OsString,
     /// The ET executable used if the manifest does not select an adapter.
-    pub et: OsString,
+    pub et: et::Selection,
 }
 
 impl Commands {
@@ -59,7 +60,7 @@ impl Commands {
         };
         Self {
             engine: get(ENGINE_COMMAND_ENV, "ettun"),
-            et: get(ET_COMMAND_ENV, "et"),
+            et: et::Selection::from_env(ET_COMMAND_ENV),
         }
     }
 }

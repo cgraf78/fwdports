@@ -143,8 +143,8 @@ impl Fakes {
             "et",
             &format!(
                 "case $1 in\n\
-                 --version) printf '%s\\n' '{version}' ;;\n\
-                 --help) printf '%s' '{help}' ;;\n\
+                 --version) printf '%s\\n' --version >>'{root}/et-probes'; printf '%s\\n' '{version}' ;;\n\
+                 --help) printf '%s\\n' --help >>'{root}/et-probes'; printf '%s' '{help}' ;;\n\
                  --no-terminal) : >'{root}/et-ran' ;;\n\
                  esac\n"
             ),
@@ -178,7 +178,7 @@ impl Fakes {
         crate::driver::Commands::new(
             Some(self.ssh.clone().into_os_string()),
             "autossh".into(),
-            self.et.clone().into_os_string(),
+            Selection::Explicit(self.et.clone().into_os_string()),
         )
     }
 
@@ -193,6 +193,156 @@ impl Fakes {
         chmod(&runtime, 0o700);
         runtime
     }
+}
+
+/// Real trusted paths with a native header, but controlled probe answers
+/// so these unit cases can exercise race handling without a compiler.
+fn native_file(bin: &Bin, name: &str, contents: &[u8]) -> PathBuf {
+    let path = bin.root.join(name);
+    let mut bytes = if cfg!(target_os = "macos") {
+        b"\xcf\xfa\xed\xfe".to_vec()
+    } else {
+        b"\x7fELF".to_vec()
+    };
+    bytes.extend(contents);
+    fs::write(&path, bytes).unwrap();
+    chmod(&path, 0o700);
+    path
+}
+
+fn answer(_: &Path, option: &str) -> Option<String> {
+    match option {
+        "--version" => Some("et version 7.0.0".into()),
+        "--help" => Some(CAPABILITIES.join("\n")),
+        _ => None,
+    }
+}
+
+#[test]
+fn eight_native_resolutions_use_one_version_and_capability_probe() {
+    let bin = Bin::new("et-native-probe-memo");
+    let path = native_file(&bin, "et", b"first release");
+    let memo = ProbeMemo::default();
+    let mut seen = Vec::new();
+    for _ in 0..8 {
+        let selected = resolve_with(path.as_os_str(), &bin.ctx, Some(&memo), |path, option| {
+            seen.push(option.to_owned());
+            answer(path, option)
+        })
+        .unwrap();
+        assert_eq!(selected.version(), "7.0.0");
+        assert_eq!(selected.digest, digest::sha256_file(&path).unwrap());
+    }
+    assert_eq!(seen, ["--version", "--help"]);
+}
+
+#[test]
+fn a_replaced_native_image_runs_its_own_probes() {
+    let bin = Bin::new("et-native-probe-replacement");
+    let path = native_file(&bin, "et", b"original");
+    let memo = ProbeMemo::default();
+    let first = resolve_with(path.as_os_str(), &bin.ctx, Some(&memo), answer).unwrap();
+    fs::rename(native_file(&bin, "replacement", b"upgraded"), &path).unwrap();
+    let second = resolve_with(path.as_os_str(), &bin.ctx, Some(&memo), |path, option| {
+        if option == "--version" {
+            return Some("et version 7.1.1".into());
+        }
+        answer(path, option)
+    })
+    .unwrap();
+    assert_eq!(second.version(), "7.1.1");
+    assert_ne!(first.digest, second.digest);
+}
+
+#[test]
+fn stale_cached_bytes_cannot_pass_on_identity_alone() {
+    let bin = Bin::new("et-native-probe-stale-bytes");
+    let path = native_file(&bin, "et", b"first");
+    let memo = ProbeMemo::default();
+    let first = resolve_with(path.as_os_str(), &bin.ctx, Some(&memo), answer).unwrap();
+    native_file(&bin, "et", b"later");
+    // Model a filesystem whose metadata cannot distinguish these writes.
+    memo.0.borrow_mut().as_mut().unwrap().identity = FileIdentity::lstat(&path).unwrap();
+    let mut seen = Vec::new();
+    let second = resolve_with(path.as_os_str(), &bin.ctx, Some(&memo), |path, option| {
+        seen.push(option.to_owned());
+        answer(path, option)
+    })
+    .unwrap();
+    assert_eq!(seen, ["--version", "--help"]);
+    assert_ne!(first.digest, second.digest);
+}
+
+#[test]
+fn an_untrusted_ancestor_is_refused_even_after_a_successful_probe() {
+    let bin = Bin::new("et-native-probe-trust");
+    let dir = bin.root.join("programs");
+    fs::create_dir(&dir).unwrap();
+    chmod(&dir, 0o700);
+    let path = native_file(&bin, "programs/et", b"trusted");
+    let memo = ProbeMemo::default();
+    resolve_with(path.as_os_str(), &bin.ctx, Some(&memo), answer).unwrap();
+    chmod(&dir, 0o777);
+    assert!(matches!(
+        resolve_with(path.as_os_str(), &bin.ctx, Some(&memo), answer),
+        Err(ResolveError::Unavailable(..))
+    ));
+}
+
+#[test]
+fn a_failed_capability_probe_does_not_fill_the_memo() {
+    let bin = Bin::new("et-native-probe-failure");
+    let path = native_file(&bin, "et", b"retry");
+    let memo = ProbeMemo::default();
+    let result = resolve_with(path.as_os_str(), &bin.ctx, Some(&memo), |path, option| {
+        if option == "--help" {
+            None
+        } else {
+            answer(path, option)
+        }
+    });
+    assert!(matches!(result, Err(ResolveError::CapabilityQuery)));
+    let result = resolve_with(path.as_os_str(), &bin.ctx, Some(&memo), |_, _| None);
+    assert!(matches!(result, Err(ResolveError::VersionQuery)));
+    assert!(resolve_with(path.as_os_str(), &bin.ctx, Some(&memo), answer).is_ok());
+}
+
+#[test]
+fn a_native_image_replaced_during_its_probe_cannot_be_cached() {
+    let bin = Bin::new("et-native-probe-race");
+    let path = native_file(&bin, "et", b"old");
+    let replacement = native_file(&bin, "replacement", b"new");
+    let memo = ProbeMemo::default();
+    let result = resolve_with(path.as_os_str(), &bin.ctx, Some(&memo), |path, option| {
+        if option == "--help" {
+            fs::rename(&replacement, path).unwrap();
+        }
+        answer(path, option)
+    });
+    assert!(matches!(result, Err(ResolveError::ChangedDuringProbe)));
+    let result = resolve_with(path.as_os_str(), &bin.ctx, Some(&memo), |_, _| None);
+    assert!(matches!(result, Err(ResolveError::VersionQuery)));
+}
+
+#[test]
+fn a_path_wrapper_is_probed_every_time_even_without_an_override() {
+    crate::isolated_test!(
+        a_path_wrapper_is_probed_every_time_even_without_an_override,
+        {
+            let fixture = Fakes::new("et-probe-path-wrapper");
+            // SAFETY: the fixture runs in an isolated test process.
+            unsafe { std::env::set_var("PATH", &fixture.bin.root) };
+            let memo = ProbeMemo::default();
+            for _ in 0..2 {
+                memo.select(&Selection::Automatic, &fixture.bin.ctx)
+                    .unwrap();
+            }
+            assert_eq!(
+                fs::read_to_string(fixture.bin.root.join("et-probes")).unwrap(),
+                "--version\n--help\n--version\n--help\n"
+            );
+        }
+    );
 }
 
 #[test]
@@ -392,10 +542,13 @@ fn the_command_comes_from_the_environment() {
     crate::isolated_test!(the_command_comes_from_the_environment, {
         // SAFETY: the isolated child runs this one test on one thread.
         unsafe { std::env::set_var(COMMAND_ENV, "/opt/et") };
-        assert_eq!(command_from_env(), "/opt/et");
+        assert_eq!(
+            Selection::from_env(COMMAND_ENV),
+            Selection::Explicit("/opt/et".into())
+        );
         unsafe { std::env::set_var(COMMAND_ENV, "") };
-        assert_eq!(command_from_env(), DEFAULT_COMMAND);
+        assert_eq!(Selection::from_env(COMMAND_ENV), Selection::Automatic);
         unsafe { std::env::remove_var(COMMAND_ENV) };
-        assert_eq!(command_from_env(), DEFAULT_COMMAND);
+        assert_eq!(Selection::from_env(COMMAND_ENV), Selection::Automatic);
     });
 }

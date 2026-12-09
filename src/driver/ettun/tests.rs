@@ -147,7 +147,7 @@ fn prepare_stock_jump(jump: &str) -> Result<Vec<u8>, super::prepare::Error> {
         &runtime,
         &dependencies::Commands {
             engine: engine.into(),
-            et: et.into(),
+            et: crate::driver::et::Selection::Explicit(et.into()),
         },
         &Commands {
             ssh: Some(ssh.into()),
@@ -220,7 +220,7 @@ fn prepare_publishes_a_custom_adapter_as_a_pinned_foreground_dependency() {
         &runtime,
         &dependencies::Commands {
             engine: engine.into(),
-            et: "unused-missing-et".into(),
+            et: crate::driver::et::Selection::Explicit("unused-missing-et".into()),
         },
         &Commands::from_env(),
         &bin.ctx,

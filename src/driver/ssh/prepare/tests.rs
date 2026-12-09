@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::config::Value;
+use crate::driver::listeners::{ClearPorts, Tools};
 use crate::driver::tests::{Bin, reserved_port};
 use crate::runtime::test_fixture::private_dir;
 use std::ffi::OsString;
@@ -42,6 +43,8 @@ struct Scene {
     runtime: PathBuf,
     commands: Commands,
     tools: Tools,
+    /// Start's batch answer, absent unless a test sets it.
+    clear: Option<ClearPorts>,
 }
 
 impl Scene {
@@ -65,6 +68,7 @@ impl Scene {
                 ss: Some(ss),
                 lsof: None,
             },
+            clear: None,
             runtime,
             bin,
         }
@@ -78,8 +82,15 @@ impl Scene {
             None,
             &self.commands,
             &self.bin.ctx,
-            &self.tools,
+            self.check(),
         )
+    }
+
+    fn check(&self) -> Preflight<'_> {
+        Preflight {
+            tools: &self.tools,
+            clear: self.clear.as_ref(),
+        }
     }
 
     fn has(&self, name: &str) -> bool {
@@ -135,7 +146,10 @@ fn stock_preflight_and_prepare_share_only_the_version_probe() {
             None,
             &commands,
             &bin.ctx,
-            &Tools::default(),
+            Preflight {
+                tools: &Tools::default(),
+                clear: None,
+            },
         )
         .unwrap();
     }
@@ -195,6 +209,30 @@ fn an_occupied_port_stops_before_the_gate() {
         "an occupied launch was gated"
     );
     assert!(!scene.has(AUTOSSH_FILE));
+}
+
+#[test]
+fn a_port_start_saw_clear_gets_only_its_loopback_check() {
+    let mut scene = Scene::new("ssh-prepare-batch");
+    let marker = scene.bin.root.join("ss-ran");
+    let ss = scene
+        .bin
+        .script("ss", &format!(": >'{}'\n", marker.display()));
+    let _ = fs::remove_file(&marker);
+    scene.tools.ss = Some(ss);
+    scene.clear = Some(ClearPorts::assume([scene.port]));
+    scene.prepare(&records("autossh", scene.port)).unwrap();
+    assert!(!marker.exists(), "the leg ran its own inspector");
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    scene.clear = Some(ClearPorts::assume([port]));
+    let err = scene.prepare(&records("autossh", port)).unwrap_err();
+    assert!(
+        matches!(&err, PrepareError::Port(PortError::Occupied { port: p, .. }) if *p == port),
+        "{err:?}"
+    );
+    assert!(!marker.exists(), "the leg ran its own inspector");
 }
 
 #[test]
@@ -258,7 +296,7 @@ fn the_override_replaces_the_host() {
         Some("jump.example.net"),
         &scene.commands,
         &scene.bin.ctx,
-        &scene.tools,
+        scene.check(),
     )
     .unwrap();
     assert_eq!(scene.read(TARGET_FILE), "jump.example.net\n");

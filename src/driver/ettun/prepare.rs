@@ -8,7 +8,7 @@ use crate::config::{Identifier, Record};
 use crate::digest::{self, Sha256};
 use crate::driver::et::{self, bootstrap};
 use crate::driver::keys::LOCAL_FORWARD;
-use crate::driver::listeners::{self, Tools};
+use crate::driver::listeners::{self, Preflight};
 use crate::driver::{Commands, record, ssh};
 use crate::fileio::{self, PublishError};
 use crate::snapshot::SnapshotError;
@@ -155,7 +155,7 @@ pub fn prepare(
     commands: &dependencies::Commands,
     builtins: &Commands,
     ctx: &TrustContext,
-    tools: &Tools,
+    ports: Preflight<'_>,
 ) -> Result<Prepared, Error> {
     if !runtime.is_absolute() || !trust::is_real_dir(runtime) {
         return Err(Error::Runtime(io::Error::new(
@@ -217,7 +217,7 @@ pub fn prepare(
     for record in request.records {
         if let Record::Set { leg, key, value } = record {
             if leg == request.leg && key.as_str() == LOCAL_FORWARD {
-                listeners::preflight_spec(value.as_str(), tools).map_err(Error::Port)?;
+                ports.spec(value.as_str()).map_err(Error::Port)?;
             }
         }
     }

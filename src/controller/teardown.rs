@@ -4,6 +4,7 @@
 use super::*;
 use crate::config::Record;
 use crate::driver::listeners::{self, Reaping, Tools};
+use crate::driver::ports;
 use crate::process::Signaller;
 use crate::process::{owner, scope};
 use crate::tmux::evidence::Evidence;
@@ -217,12 +218,7 @@ impl<D: ExternalDrivers + ?Sized> Locked<'_, '_, D> {
         // cannot follow a replacement symlink outside the runtime root.
         remove_residue(&root.join(generation::GENERATIONS_DIR))?;
 
-        let forwards = desired.iter().filter_map(|record| match record {
-            Record::Set { key, value, .. } if key.as_str() == driver::keys::LOCAL_FORWARD => {
-                Some(value.as_str())
-            }
-            _ => None,
-        });
+        let forwards = ports::local_forwards(desired);
         // The batch is read-only. Recheck the lock both when it succeeds
         // and before every per-port eviction when it cannot prove absence.
         if listeners::clear_evict_batch(forwards.clone(), tools) {

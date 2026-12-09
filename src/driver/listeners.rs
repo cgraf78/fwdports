@@ -158,6 +158,81 @@ impl fmt::Display for PortError {
 
 impl std::error::Error for PortError {}
 
+/// Ports one read-only stock macOS `lsof` call showed no TCP listener
+/// on, taken once for every leg just before start prepares them.
+///
+/// It is preflight-only evidence and deliberately separate from
+/// [`Tools`], which also drives eviction: a batch observation never
+/// authorizes a signal. It only lets a leg skip its own inspector call
+/// for a listed port; the leg still makes its loopback check when it is
+/// prepared, so a listener that appears after the batch is refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClearPorts(HashSet<u16>);
+
+impl ClearPorts {
+    fn covers(&self, port: u16) -> bool {
+        self.0.contains(&port)
+    }
+
+    /// Evidence for `ports` without running an inspector.
+    #[cfg(test)]
+    pub(crate) fn assume(ports: impl IntoIterator<Item = u16>) -> Self {
+        Self(ports.into_iter().collect())
+    }
+}
+
+/// Ask the stock macOS `lsof` once whether any of `specs`' local ports
+/// has a listener. Only a silent no-match for two or more distinct,
+/// parsable ports is an answer; anything else is `None`, never an error,
+/// so each leg keeps its per-port checks and diagnostics in order.
+pub fn clear_batch<'a>(specs: impl Iterator<Item = &'a str>, tools: &Tools) -> Option<ClearPorts> {
+    clear_batch_with_lsof(specs, tools.batch_lsof()?)
+}
+
+/// [`clear_batch`] with the platform and inspector gate already applied.
+fn clear_batch_with_lsof<'a>(
+    specs: impl Iterator<Item = &'a str>,
+    lsof: &Path,
+) -> Option<ClearPorts> {
+    let ports = batch_ports(specs.map(local_forward_port))?;
+    lsof_batch_empty(lsof, &ports).then(|| ClearPorts(ports.into_iter().collect()))
+}
+
+/// What a built-in leg's local-port preflight may consult: the trusted
+/// inspectors and, when start's batch answered, the ports it saw clear.
+/// Only the preflight accepts this; eviction takes [`Tools`] alone.
+#[derive(Clone, Copy, Debug)]
+pub struct Preflight<'a> {
+    /// The inspectors for every port the batch does not cover.
+    pub tools: &'a Tools,
+    /// Start's all-clear answer, if it had one.
+    pub clear: Option<&'a ClearPorts>,
+}
+
+impl Preflight<'_> {
+    /// [`preflight_argv`], except that ports the batch covers get only
+    /// their loopback check.
+    pub fn argv(self, argv: &[String]) -> Result<(), PortError> {
+        match self.clear {
+            // Still argv order, so the first failure is the one the
+            // per-port path would report.
+            Some(clear) => {
+                argv_ports(argv).try_for_each(|port| preflight_cleared(port?, self.tools, clear))
+            }
+            None => preflight_argv(argv, self.tools),
+        }
+    }
+
+    /// [`preflight_spec`], except that a port the batch covers gets only
+    /// its loopback check.
+    pub fn spec(self, spec: &str) -> Result<(), PortError> {
+        match self.clear {
+            Some(clear) => preflight_cleared(spec_port(spec)?, self.tools, clear),
+            None => preflight_spec(spec, self.tools),
+        }
+    }
+}
+
 /// Refuse a launch whose `-L` forwards name a port something already
 /// listens on. Remote forwards bind on the far side and are not checked.
 ///
@@ -230,6 +305,16 @@ fn lsof_batch_empty(lsof: &Path, ports: &[u16]) -> bool {
 /// on the port it binds.
 pub fn preflight_spec(spec: &str, tools: &Tools) -> Result<(), PortError> {
     preflight_port(spec_port(spec)?, tools)
+}
+
+/// A port the batch saw clear needs only the loopback check that also
+/// settles every empty inspector answer; any other port is inspected.
+fn preflight_cleared(port: u16, tools: &Tools, clear: &ClearPorts) -> Result<(), PortError> {
+    if clear.covers(port) {
+        preflight_loopback(port)
+    } else {
+        preflight_port(port, tools)
+    }
 }
 
 /// Parse a local port with the diagnostic shared by all built-in drivers.

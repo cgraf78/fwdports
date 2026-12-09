@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::driver::et::tests::{Fakes, id, other_leg, records, set};
+use crate::driver::listeners::{ClearPorts, Inspector, Tools};
 use crate::driver::ssh::gate;
 use crate::driver::tests::reserved_port;
 use std::net::TcpListener;
@@ -19,6 +20,8 @@ struct Scene {
     runtime: PathBuf,
     commands: Commands,
     tools: Tools,
+    /// Start's batch answer, absent unless a test sets it.
+    clear: Option<ClearPorts>,
 }
 
 impl Scene {
@@ -34,6 +37,7 @@ impl Scene {
                 ss: Some(fakes.bin.script("ss", "exit 0\n")),
                 lsof: None,
             },
+            clear: None,
             fakes,
         }
     }
@@ -46,8 +50,15 @@ impl Scene {
             None,
             &self.commands,
             &self.fakes.bin.ctx,
-            &self.tools,
+            self.check(),
         )
+    }
+
+    fn check(&self) -> Preflight<'_> {
+        Preflight {
+            tools: &self.tools,
+            clear: self.clear.as_ref(),
+        }
     }
 
     fn has(&self, name: &str) -> bool {
@@ -111,7 +122,7 @@ fn the_override_replaces_the_host_everywhere() {
         Some("replacement.example.com"),
         &scene.commands,
         &scene.fakes.bin.ctx,
-        &scene.tools,
+        scene.check(),
     )
     .unwrap();
     assert_eq!(
@@ -133,7 +144,7 @@ fn a_runtime_with_a_colon_is_refused_before_anything_is_written() {
         None,
         &scene.commands,
         &scene.fakes.bin.ctx,
-        &scene.tools,
+        scene.check(),
     )
     .unwrap_err();
     assert!(matches!(err, PrepareError::RuntimePath), "{err:?}");
@@ -212,6 +223,65 @@ fn lsof_owner_evidence_is_kept_in_the_diagnostic() {
     assert!(message.contains(&port.to_string()), "{message}");
     assert!(message.contains("listener details (lsof)"), "{message}");
     assert!(message.contains("fixture 1 user"), "{message}");
+}
+
+/// An inspector that records each launch and would report a listener.
+fn tattling_lsof(scene: &mut Scene) -> PathBuf {
+    let marker = scene.fakes.bin.root.join("lsof-ran");
+    let lsof = scene.fakes.bin.script(
+        "lsof",
+        &format!(
+            ": >'{}'\necho 'fixture 1 user 3u IPv4 TCP (LISTEN)'\n",
+            marker.display()
+        ),
+    );
+    let _ = fs::remove_file(&marker);
+    scene.tools = Tools {
+        ss: None,
+        lsof: Some(lsof),
+    };
+    marker
+}
+
+#[test]
+fn a_port_start_saw_clear_skips_the_inspector() {
+    let mut scene = Scene::new("et-prepare-batch-clear");
+    let marker = tattling_lsof(&mut scene);
+    scene.clear = Some(ClearPorts::assume([scene.port]));
+    scene.prepare(&records(scene.port)).unwrap();
+    assert!(!marker.exists(), "the leg ran its own inspector");
+}
+
+#[test]
+fn a_port_start_saw_clear_still_gets_its_loopback_check() {
+    let mut scene = Scene::new("et-prepare-batch-loopback");
+    let marker = tattling_lsof(&mut scene);
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port();
+    scene.clear = Some(ClearPorts::assume([port]));
+    let err = scene.prepare(&records(port)).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            PrepareError::Port(PortError::Occupied {
+                port: p,
+                inspector: Inspector::Connect,
+                ..
+            }) if p == port
+        ),
+        "{err:?}"
+    );
+    assert!(!marker.exists(), "the leg ran its own inspector");
+}
+
+#[test]
+fn a_port_start_did_not_cover_is_inspected() {
+    let mut scene = Scene::new("et-prepare-batch-uncovered");
+    let marker = tattling_lsof(&mut scene);
+    scene.clear = Some(ClearPorts::assume([]));
+    let message = scene.prepare(&records(scene.port)).unwrap_err().to_string();
+    assert!(message.contains("listener details (lsof)"), "{message}");
+    assert!(marker.exists());
 }
 
 #[test]

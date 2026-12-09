@@ -9,7 +9,7 @@ use super::gate;
 use super::{NoStockSsh, Openssh, ResolveError};
 use crate::config::{Identifier, Record};
 use crate::driver::autossh;
-use crate::driver::listeners::{self, PortError, Tools};
+use crate::driver::listeners::{PortError, Preflight};
 use crate::driver::{AUTOSSH, Commands, SSH, driver};
 use crate::fileio::PublishError;
 use crate::trust::TrustContext;
@@ -81,14 +81,14 @@ pub fn prepare(
     target_override: Option<&str>,
     commands: &Commands,
     ctx: &TrustContext,
-    tools: &Tools,
+    ports: Preflight<'_>,
 ) -> Result<(), PrepareError> {
     let ssh = resolve_ssh(commands, ctx)?;
     let launch = argv::build(records, leg, target_override).map_err(PrepareError::Argv)?;
     launch
         .publish(&runtime.join(ARGV_FILE), &runtime.join(TARGET_FILE))
         .map_err(PrepareError::Launch)?;
-    listeners::preflight_argv(&launch.argv, tools).map_err(PrepareError::Port)?;
+    ports.argv(&launch.argv).map_err(PrepareError::Port)?;
     let digest = config::effective_digest(ssh.path(), &launch.target, &launch.argv, Policy::Ssh)
         .map_err(PrepareError::Config)?;
     gate::prepare(runtime, &ssh, digest).map_err(PrepareError::Gate)?;

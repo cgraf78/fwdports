@@ -39,6 +39,16 @@ pub fn local_forward_port(spec: &str) -> Option<u16> {
     u16::try_from(value).ok().filter(|p| *p != 0)
 }
 
+/// Every leg's `local-forward` specs in record order, built-in and
+/// external alike. Forced eviction and start's read-only port batch
+/// share this one selection so they cannot drift apart.
+pub fn local_forwards(records: &[Record]) -> impl Iterator<Item = &str> + Clone {
+    records.iter().filter_map(|record| match record {
+        Record::Set { key, value, .. } if key.as_str() == LOCAL_FORWARD => Some(value.as_str()),
+        _ => None,
+    })
+}
+
 /// Why a profile's local forward ports were refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PortError {

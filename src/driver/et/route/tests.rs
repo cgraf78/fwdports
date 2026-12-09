@@ -14,6 +14,10 @@ fn route() -> Route {
     }
 }
 
+fn plan(ssh: &Path, target: &str) -> Result<Option<Route>, RouteError> {
+    resolve(ssh, target).map(|resolved| resolved.jump.map(|jump| jump.route))
+}
+
 #[test]
 fn a_destination_without_a_jump_is_direct() {
     let fakes = Fakes::new("et-route-direct");
@@ -82,7 +86,14 @@ fn a_jump_with_a_proxy_command_is_refused() {
 #[test]
 fn only_one_plain_alias_is_supported() {
     let fakes = Fakes::routed("et-route-alias");
-    for jump in ["jump,other", "user@jump", "jump:22", "ssh://jump", "ju%mp"] {
+    for jump in [
+        "jump,other",
+        "user@jump",
+        "jump:22",
+        "ssh://jump",
+        "ju%mp",
+        "-F",
+    ] {
         fakes.configure(
             "edge-alias",
             &TARGET.replace("proxyjump jump", &format!("proxyjump {jump}")),

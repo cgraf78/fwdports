@@ -347,6 +347,22 @@ pub struct Controller<'a, D: ?Sized> {
     pub drivers: &'a D,
 }
 
+/// A successful all-live batch can also supply the built-in pane states
+/// for the same point-in-time status report, without querying tmux again.
+struct StatusRead {
+    state: Status,
+    all_live_from_batch: bool,
+}
+
+impl From<Status> for StatusRead {
+    fn from(state: Status) -> Self {
+        Self {
+            state,
+            all_live_from_batch: false,
+        }
+    }
+}
+
 /// Exclusive authority to perform foreground runtime transitions. Holds
 /// the same flock for every operation in one CLI invocation.
 pub struct Locked<'ctl, 'a, D: ?Sized> {
@@ -367,7 +383,7 @@ impl<'a, D: ExternalDrivers + ?Sized> Controller<'a, D> {
     pub fn status(&self) -> Result<Status, Error> {
         if fs::symlink_metadata(self.root).is_ok_and(|meta| meta.is_dir()) {
             if let Some(active) = optional_pointer(self.root, PointerKind::Active, self.trust)? {
-                return self.active_status(&active, &System);
+                return self.active_status(&active, &System).map(|read| read.state);
             }
         }
         self.inactive_status()
@@ -396,23 +412,39 @@ impl<'a, D: ExternalDrivers + ?Sized> Controller<'a, D> {
         &self,
         active: &Published,
         table: &impl ProcessTable,
-    ) -> Result<Status, Error> {
+    ) -> Result<StatusRead, Error> {
         if !generation::is_native(&active.generation) {
-            return Ok(Status::UnownedSession);
+            return Ok(Status::UnownedSession.into());
         }
         let state = read_control(active, self.trust)?;
         match (state.phase, state.desired) {
-            (Phase::Preparing, _) => return Ok(Status::Starting),
+            (Phase::Preparing, _) => return Ok(Status::Starting.into()),
             (Phase::Stopping, _) | (Phase::Running, Desired::Stopped) => {
-                return Ok(Status::Stopping);
+                return Ok(Status::Stopping.into());
             }
             (Phase::Running, Desired::Running) => {}
         }
         let manifest = manifest(active)?;
         let legs = legs(&manifest)?;
         let panes = transport_panes(&active.generation, &legs)?;
+        // An external liveness hook can change the next pane before it is
+        // read. Keep the ordered observations for any such generation.
+        let all_live_from_batch = panes.len() > 1
+            && panes.len() == legs.len()
+            && legs
+                .iter()
+                .all(|(_, driver)| driver::is_builtin(driver.as_str()))
+            && pane::all_live_for_status(
+                self.server,
+                table,
+                &panes
+                    .iter()
+                    .map(|(path, _, _)| bind(active, path))
+                    .collect::<Vec<_>>(),
+                self.trust,
+            );
         let mut all_live = !panes.is_empty();
-        for (path, leg, driver) in &panes {
+        for (path, leg, driver) in panes.iter().filter(|_| !all_live_from_batch) {
             let binding = bind(active, path);
             match pane::verify(self.server, table, &binding, self.trust).map_err(Error::Pane)? {
                 Liveness::Down => all_live = false,
@@ -430,7 +462,7 @@ impl<'a, D: ExternalDrivers + ?Sized> Controller<'a, D> {
             }
         }
         if !all_live {
-            return Ok(Status::Down);
+            return Ok(Status::Down.into());
         }
         let alive = state
             .controller_pid
@@ -441,11 +473,15 @@ impl<'a, D: ExternalDrivers + ?Sized> Controller<'a, D> {
                         !process.is_inert() && process.start.as_ref() == Some(start)
                     })
             });
-        Ok(match (alive, state.probe) {
+        let state = match (alive, state.probe) {
             (false, _) => Status::ControllerDown,
             (true, Probe::Passing) => Status::Healthy,
             (true, Probe::Failing) => Status::Degraded,
             (true, Probe::Unknown | Probe::Undeclared) => Status::LiveUnverified,
+        };
+        Ok(StatusRead {
+            state,
+            all_live_from_batch,
         })
     }
 

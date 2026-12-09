@@ -16,7 +16,13 @@ pub fn status<D: ExternalDrivers + ?Sized>(
     ctx: &Controller<'_, D>,
     output: &mut impl Write,
 ) -> Result<Status, Error> {
-    let (active, state) = observe(ctx)?;
+    let (
+        active,
+        StatusRead {
+            state,
+            all_live_from_batch,
+        },
+    ) = observe(ctx)?;
     let mut report = Vec::new();
     line(&mut report, format_args!("{}\n", state.as_str()))?;
     let reportable = active.as_ref().filter(|_| {
@@ -28,7 +34,7 @@ pub fn status<D: ExternalDrivers + ?Sized>(
     if let Some(active) = reportable {
         let view = Manifest::parse(&manifest(active)?)?;
         for leg in &view.legs {
-            let status = leg_status(ctx, active, leg)?;
+            let status = leg_status(ctx, active, leg, all_live_from_batch)?;
             line(
                 &mut report,
                 format_args!("  {} [{}]: {status}\n", leg.name, leg.driver),
@@ -47,7 +53,7 @@ pub fn inspect<D: ExternalDrivers + ?Sized>(
     ctx: &Controller<'_, D>,
     output: &mut impl Write,
 ) -> Result<Status, Error> {
-    let (active, state) = observe(ctx)?;
+    let (active, StatusRead { state, .. }) = observe(ctx)?;
     let mut report = Vec::new();
     line(
         &mut report,
@@ -114,14 +120,14 @@ pub fn focus<D: ExternalDrivers + ?Sized>(ctx: &Controller<'_, D>) -> Result<Ses
 /// Use the same active pointer for the overall result and its detail.
 fn observe<D: ExternalDrivers + ?Sized>(
     ctx: &Controller<'_, D>,
-) -> Result<(Option<Published>, Status), Error> {
+) -> Result<(Option<Published>, StatusRead), Error> {
     if !fs::symlink_metadata(ctx.root).is_ok_and(|m| m.is_dir()) {
-        return Ok((None, Status::Stopped));
+        return Ok((None, Status::Stopped.into()));
     }
     let active = optional_pointer(ctx.root, PointerKind::Active, ctx.trust)?;
     let state = match &active {
         Some(active) => ctx.active_status(active, &System)?,
-        None => ctx.inactive_status()?,
+        None => ctx.inactive_status()?.into(),
     };
     Ok((active, state))
 }
@@ -277,23 +283,26 @@ fn leg_status<D: ExternalDrivers + ?Sized>(
     ctx: &Controller<'_, D>,
     active: &Published,
     leg: &Leg,
+    live_from_batch: bool,
 ) -> Result<String, Error> {
-    let path = leg.path(active);
-    if !present(&path)? {
-        return Ok("down (no pane)".into());
-    }
-    let binding = bind(active, &path);
-    match pane::verify(ctx.server, &System, &binding, ctx.trust).map_err(Error::Pane)? {
-        Liveness::Down => return Ok("down (pane exited)".into()),
-        Liveness::Live if !driver::is_builtin(leg.driver.as_str()) => {
-            let pane = evidence::read(&binding, ctx.trust)
-                .map_err(Error::Evidence)?
-                .pane;
-            if ctx.external_liveness(leg.invocation(active), pane)? == DriverLiveness::Down {
-                return Ok("down (driver-reported)".into());
-            }
+    if !live_from_batch {
+        let path = leg.path(active);
+        if !present(&path)? {
+            return Ok("down (no pane)".into());
         }
-        Liveness::Live => {}
+        let binding = bind(active, &path);
+        match pane::verify(ctx.server, &System, &binding, ctx.trust).map_err(Error::Pane)? {
+            Liveness::Down => return Ok("down (pane exited)".into()),
+            Liveness::Live if !driver::is_builtin(leg.driver.as_str()) => {
+                let pane = evidence::read(&binding, ctx.trust)
+                    .map_err(Error::Evidence)?
+                    .pane;
+                if ctx.external_liveness(leg.invocation(active), pane)? == DriverLiveness::Down {
+                    return Ok("down (driver-reported)".into());
+                }
+            }
+            Liveness::Live => {}
+        }
     }
     if leg.checks.is_empty() {
         return Ok(Status::LiveUnverified.as_str().into());

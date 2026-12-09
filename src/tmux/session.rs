@@ -20,6 +20,16 @@ use std::path::Path;
 const LABEL_OPTION: &str = "@fwdports_label";
 /// The controller pane's title.
 const CONTROLLER_TITLE: &str = "controller";
+const TRANSPORT_PLACEMENT: &str = "#{session_id}\t#{window_id}\t#{pane_id}";
+
+/// The post-retention placement of a newly created transport pane.
+/// Consumed by the immediate layout step, with no other driver work in between.
+pub(crate) struct RetainedTransport<'a> {
+    server: &'a Server,
+    nonce: &'a str,
+    pane: PaneId,
+    window: WindowId,
+}
 
 /// Create the detached session `name` on `server`, its first window the
 /// transport window running `command` in `start_dir`, with `nonce` in its
@@ -35,6 +45,18 @@ pub fn create<C: AsRef<OsStr>>(
     start_dir: &Path,
     command: &[C],
 ) -> Result<(SessionId, PaneId), TmuxError> {
+    create_transport(server, name, nonce, start_dir, command)
+        .map(|(session, transport)| (session, transport.pane))
+}
+
+/// Create a session and carry its first pane's verified placement into layout.
+pub(crate) fn create_transport<'a, C: AsRef<OsStr>>(
+    server: &'a Server,
+    name: &Identifier,
+    nonce: &'a str,
+    start_dir: &Path,
+    command: &[C],
+) -> Result<(SessionId, RetainedTransport<'a>), TmuxError> {
     if !is_executable(server.tmux()) || command.is_empty() {
         return Err(TmuxError::Unavailable);
     }
@@ -107,47 +129,19 @@ pub fn create<C: AsRef<OsStr>>(
         return Err(TmuxError::InvalidSessionIdentity);
     };
 
-    // Retaining a dead pane lets the controller report the real exit
-    // status. It is set at once, while the pane's process is still
-    // present; runners stay in the foreground and never self-daemonize.
-    // One client runs the queries and the option in order and stops at
-    // the first failure: each client costs an exec, which endpoint
-    // security can make slow.
     // Rollback kills the session only while it holds this nonce: the
     // session may already be gone, and its ID reused by another
     // generation's session on a new server.
-    let (session_text, pane_text) = (session.to_string(), pane.to_string());
-    let rollback = || {
-        let _ = abort(server, session, nonce, Stderr::Quiet);
-    };
-    let Ok(reply) = server.run(&[
-        "show-environment",
-        "-t",
-        &session_text,
-        GENERATION_VAR,
-        ";",
-        "display-message",
-        "-p",
-        "-t",
-        &pane_text,
-        "#{session_id}",
-        ";",
-        "set-option",
-        "-p",
-        "-t",
-        &pane_text,
-        "remain-on-exit",
-        "on",
-    ]) else {
-        rollback();
-        return Err(TmuxError::Failed);
-    };
-    let mut lines = reply.lines();
-    if lines.next() != Some(nonce_line(nonce).as_str()) || lines.next() != Some(&session_text) {
-        rollback();
-        return Err(TmuxError::OwnershipUnverified);
-    }
-    Ok((session, pane))
+    retain(server, session, nonce, pane)
+        .map(|transport| (session, transport))
+        .map_err(|err| {
+            let _ = abort(server, session, nonce, Stderr::Quiet);
+            match err {
+                RetainError::Queue(_) => TmuxError::Failed,
+                RetainError::InitialObservation => TmuxError::OwnershipUnverified,
+                RetainError::AfterMutation(err) => err,
+            }
+        })
 }
 
 /// Kill `session` if it still holds `nonce`; succeed if it is already
@@ -194,6 +188,17 @@ pub fn split<C: AsRef<OsStr>>(
     start_dir: &Path,
     command: &[C],
 ) -> Result<PaneId, TmuxError> {
+    split_transport(server, session, nonce, start_dir, command).map(|transport| transport.pane)
+}
+
+/// Split a pane and carry its verified placement into the next layout update.
+pub(crate) fn split_transport<'a, C: AsRef<OsStr>>(
+    server: &'a Server,
+    session: SessionId,
+    nonce: &'a str,
+    start_dir: &Path,
+    command: &[C],
+) -> Result<RetainedTransport<'a>, TmuxError> {
     check_nonce(nonce)?;
     if command.is_empty() {
         return Err(TmuxError::Unavailable);
@@ -217,13 +222,36 @@ pub fn split<C: AsRef<OsStr>>(
         command,
     );
     let pane = PaneId::parse(&server.run(&argv)?).ok_or(TmuxError::UnexpectedReply)?;
+    retain(server, session, nonce, pane).map_err(|err| match err {
+        RetainError::Queue(err) | RetainError::AfterMutation(err) => err,
+        RetainError::InitialObservation => TmuxError::UnexpectedReply,
+    })
+}
+
+/// Keep the existing create/split diagnostics apart from the layout read's.
+enum RetainError {
+    Queue(TmuxError),
+    InitialObservation,
+    AfterMutation(TmuxError),
+}
+
+/// Retain the pane on exit and read back ownership for layout in the same
+/// client. The latter read must follow the option, whose hooks can change the
+/// nonce or move the pane before the next command in the queue.
+fn retain<'a>(
+    server: &'a Server,
+    session: SessionId,
+    nonce: &'a str,
+    pane: PaneId,
+) -> Result<RetainedTransport<'a>, RetainError> {
+    let target = session.to_string();
     let pane_text = pane.to_string();
-    let reply = server.run(&[
-        "display-message",
-        "-p",
-        "-t",
-        &pane_text,
-        "#{session_id}",
+    let prefix = format!("fwdports-retain:{nonce}\t");
+    let marker = format!("{prefix}nonce");
+    let framed = format!("{prefix}{TRANSPORT_PLACEMENT}");
+    let before = placement_query(&target, &pane_text, "#{session_id}");
+    // Keeping the dead pane lets the controller report its actual exit status.
+    let retention = [
         ";",
         "set-option",
         "-p",
@@ -231,11 +259,95 @@ pub fn split<C: AsRef<OsStr>>(
         &pane_text,
         "remain-on-exit",
         "on",
-    ])?;
-    if reply.lines().next() != Some(&target) {
-        return Err(TmuxError::UnexpectedReply);
+        ";",
+        "display-message",
+        "-p",
+        "-t",
+        &pane_text,
+        &marker,
+        ";",
+    ];
+    let after = placement_query(&target, &pane_text, &framed);
+    let queue: Vec<&str> = before.into_iter().chain(retention).chain(after).collect();
+    let reply = server.run(&queue).map_err(RetainError::Queue)?;
+    let mut lines = reply.lines();
+    if lines.next() != Some(nonce_line(nonce).as_str()) || lines.next() != Some(&target) {
+        return Err(RetainError::InitialObservation);
     }
-    Ok(pane)
+
+    // Hooks can print into this client. Require one complete frame at the
+    // end or reread with the original read-only client; never replay retention.
+    let mut lines = lines.skip_while(|line| !line.starts_with(&prefix));
+    let window = match (lines.next(), lines.next(), lines.next(), lines.next()) {
+        (Some(start), Some(recorded_nonce), Some(placement), None) if start == marker => {
+            match placement.strip_prefix(&prefix) {
+                Some(placement) => {
+                    transport_window(&target, &pane_text, nonce, recorded_nonce, placement)
+                }
+                None => read_transport_window(server, &target, &pane_text, nonce),
+            }
+        }
+        _ => read_transport_window(server, &target, &pane_text, nonce),
+    }
+    .map_err(RetainError::AfterMutation)?;
+    Ok(RetainedTransport {
+        server,
+        nonce,
+        pane,
+        window,
+    })
+}
+
+/// A read-only probe for a pane's window and current generation, used when a
+/// hook makes the placement in the combined reply ambiguous.
+fn read_transport_window(
+    server: &Server,
+    session: &str,
+    pane: &str,
+    nonce: &str,
+) -> Result<WindowId, TmuxError> {
+    let reply = server.run(&placement_query(session, pane, TRANSPORT_PLACEMENT))?;
+    let (recorded_nonce, placement) = reply.split_once('\n').ok_or(TmuxError::UnexpectedReply)?;
+    transport_window(
+        session,
+        pane,
+        nonce,
+        recorded_nonce,
+        placement.lines().next().unwrap_or(""),
+    )
+}
+
+/// Read the generation nonce and the pane format as consecutive tmux output.
+fn placement_query<'a>(session: &'a str, pane: &'a str, format: &'a str) -> [&'a str; 10] {
+    [
+        "show-environment",
+        "-t",
+        session,
+        GENERATION_VAR,
+        ";",
+        "display-message",
+        "-p",
+        "-t",
+        pane,
+        format,
+    ]
+}
+
+/// The placement counts only when all identities match the current reply.
+fn transport_window(
+    session: &str,
+    pane: &str,
+    nonce: &str,
+    recorded_nonce: &str,
+    placement: &str,
+) -> Result<WindowId, TmuxError> {
+    if recorded_nonce != nonce_line(nonce) {
+        return Err(TmuxError::NonceMismatch);
+    }
+    let [recorded_session, window, recorded_pane] = tab_fields::<3>(placement);
+    WindowId::parse(window)
+        .filter(|_| recorded_session == session && recorded_pane == pane)
+        .ok_or(TmuxError::UnexpectedReply)
 }
 
 /// Label `pane` as leg `leg` run by `driver`, name its window the
@@ -249,29 +361,45 @@ pub fn configure_transport_pane(
     driver: &Identifier,
 ) -> Result<(), TmuxError> {
     check_nonce(nonce)?;
-    let (session_text, pane_text) = (session.to_string(), pane.to_string());
-    // Authenticate the session and pane in one query before any change.
-    let reply = server.run(&[
-        "show-environment",
-        "-t",
-        &session_text,
-        GENERATION_VAR,
-        ";",
-        "display-message",
-        "-p",
-        "-t",
-        &pane_text,
-        "#{session_id}\t#{window_id}",
-    ])?;
-    let (recorded_nonce, placement) = reply.split_once('\n').ok_or(TmuxError::UnexpectedReply)?;
-    let [recorded_session, window] = tab_fields::<2>(placement.lines().next().unwrap_or(""));
-    if recorded_nonce != nonce_line(nonce) {
-        return Err(TmuxError::NonceMismatch);
+    let window = read_transport_window(server, &session.to_string(), &pane.to_string(), nonce)?;
+    RetainedTransport {
+        server,
+        nonce,
+        pane,
+        window,
     }
-    let window = WindowId::parse(window)
-        .filter(|_| recorded_session == session_text)
-        .ok_or(TmuxError::UnexpectedReply)?;
-    let window_text = window.to_string();
+    .configure(leg, driver)
+    .map(drop)
+}
+
+impl RetainedTransport<'_> {
+    /// Label and lay out the new pane in the window observed after retention.
+    pub(crate) fn configure(
+        self,
+        leg: &Identifier,
+        driver: &Identifier,
+    ) -> Result<PaneId, TmuxError> {
+        let Self {
+            server,
+            nonce,
+            pane,
+            window,
+        } = self;
+        configure_transport_layout(server, nonce, pane, window, leg, driver)?;
+        Ok(pane)
+    }
+}
+
+/// The layout sequence following the fresh ownership and placement check.
+fn configure_transport_layout(
+    server: &Server,
+    nonce: &str,
+    pane: PaneId,
+    window: WindowId,
+    leg: &Identifier,
+    driver: &Identifier,
+) -> Result<(), TmuxError> {
+    let (pane_text, window_text) = (pane.to_string(), window.to_string());
 
     // A pane-scoped label tells similar transport logs apart even after a
     // child sets the terminal title. The user's border colors and other

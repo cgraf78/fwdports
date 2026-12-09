@@ -330,12 +330,21 @@ fn a_path_wrapper_is_probed_every_time_even_without_an_override() {
         a_path_wrapper_is_probed_every_time_even_without_an_override,
         {
             let fixture = Fakes::new("et-probe-path-wrapper");
+            // Put the fixture first without removing the interpreter
+            // search path Termux needs to execute a script.
+            let inherited = std::env::var_os("PATH").unwrap_or_default();
+            let path = std::env::join_paths(
+                std::iter::once(fixture.bin.root.clone()).chain(std::env::split_paths(&inherited)),
+            )
+            .unwrap();
             // SAFETY: the fixture runs in an isolated test process.
-            unsafe { std::env::set_var("PATH", &fixture.bin.root) };
+            unsafe { std::env::set_var("PATH", path) };
             let memo = ProbeMemo::default();
             for _ in 0..2 {
-                memo.select(&Selection::Automatic, &fixture.bin.ctx)
+                let et = memo
+                    .select(&Selection::Automatic, &fixture.bin.ctx)
                     .unwrap();
+                assert_eq!(et.path(), fixture.et);
             }
             assert_eq!(
                 fs::read_to_string(fixture.bin.root.join("et-probes")).unwrap(),

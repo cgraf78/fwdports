@@ -10,6 +10,7 @@ use super::{LocateError, locate, record, version_text};
 use crate::executable::ExecutableError;
 use crate::fileio::{self, PublishError};
 use crate::trust::{FileIdentity, Platform, TrustContext};
+use std::cell::RefCell;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
@@ -99,6 +100,32 @@ pub struct Openssh {
     version: String,
 }
 
+/// The last successful version probe for automatic stock selection. The
+/// path and complete file identity are compared after fresh resolution
+/// and trust checks. An explicit override can be a stateful wrapper even
+/// at the stock path, so it always runs its own probe.
+#[derive(Debug, Default)]
+pub(super) struct StockVersion(RefCell<Option<Openssh>>);
+
+impl StockVersion {
+    /// Resolve a command for this invocation. This memo never covers
+    /// effective configuration or a runtime gate.
+    pub(super) fn select(
+        &self,
+        requested: Option<&OsStr>,
+        ctx: &TrustContext,
+    ) -> Result<Openssh, Unresolved> {
+        let result = match requested.filter(|path| !path.is_empty()) {
+            Some(path) => resolve(path, ctx),
+            None => {
+                let path = command(None, ctx).map_err(Unresolved::NoSsh)?;
+                resolve_with_memo(&path, ctx, Some(self))
+            }
+        };
+        result.map_err(Unresolved::Ssh)
+    }
+}
+
 /// Why OpenSSH could not be resolved.
 #[derive(Debug)]
 pub enum ResolveError {
@@ -114,6 +141,8 @@ pub enum ResolveError {
     Writable(PathBuf),
     /// `ssh -V` could not run or failed.
     VersionQuery(PathBuf),
+    /// The stock executable changed during its version probe.
+    ChangedDuringProbe(PathBuf),
     /// `ssh -V` printed no OpenSSH version.
     UnrecognizedVersion(PathBuf),
     /// The version is older than 7.6.
@@ -151,6 +180,13 @@ impl fmt::Display for ResolveError {
             Self::VersionQuery(path) => {
                 write!(f, "cannot query OpenSSH version: {}", path.display())
             }
+            Self::ChangedDuringProbe(path) => {
+                write!(
+                    f,
+                    "OpenSSH changed during version query: {}",
+                    path.display()
+                )
+            }
             Self::UnrecognizedVersion(path) => {
                 write!(f, "unrecognized OpenSSH version output: {}", path.display())
             }
@@ -164,6 +200,16 @@ impl std::error::Error for ResolveError {}
 /// Resolve `requested` (a name searched on `PATH`, or a path) to a trusted
 /// OpenSSH 7.6 or newer.
 pub fn resolve(requested: &OsStr, ctx: &TrustContext) -> Result<Openssh, ResolveError> {
+    resolve_with_memo(requested, ctx, None)
+}
+
+/// Run trust and identity checks on each call, reusing only a successful
+/// version query of the same stock image.
+fn resolve_with_memo(
+    requested: &OsStr,
+    ctx: &TrustContext,
+    stock: Option<&StockVersion>,
+) -> Result<Openssh, ResolveError> {
     let (path, meta) = locate(requested, ctx).map_err(|err| match err {
         LocateError::Unavailable(err) => ResolveError::Unavailable(requested.to_owned(), err),
         LocateError::Unrecordable(path) => ResolveError::UnrecordablePath(path),
@@ -171,18 +217,37 @@ pub fn resolve(requested: &OsStr, ctx: &TrustContext) -> Result<Openssh, Resolve
         LocateError::UntrustedOwner(path) => ResolveError::UntrustedOwner(path),
         LocateError::Writable(path) => ResolveError::Writable(path),
     })?;
+    let identity = FileIdentity::from(&meta);
+    let cached = stock.and_then(|stock| {
+        stock
+            .0
+            .borrow()
+            .as_ref()
+            .filter(|cached| cached.path == path && cached.identity == identity)
+            .cloned()
+    });
+    if let Some(cached) = cached {
+        return Ok(cached);
+    }
     let text = version_text(&path).map_err(|_| ResolveError::VersionQuery(path.clone()))?;
+    if stock.is_some() && FileIdentity::lstat(&path).ok() != Some(identity) {
+        return Err(ResolveError::ChangedDuringProbe(path));
+    }
     let Some((version, major, minor)) = openssh_version(&text) else {
         return Err(ResolveError::UnrecognizedVersion(path));
     };
     if (major, minor) < MINIMUM_VERSION {
         return Err(ResolveError::TooOld(version));
     }
-    Ok(Openssh {
-        identity: FileIdentity::from(&meta),
+    let resolved = Openssh {
+        identity,
         path,
         version,
-    })
+    };
+    if let Some(stock) = stock {
+        stock.0.replace(Some(resolved.clone()));
+    }
+    Ok(resolved)
 }
 
 /// The first `OpenSSH_MAJOR.MINOR...` token in `text`, up to whitespace or

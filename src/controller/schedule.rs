@@ -10,7 +10,7 @@
 //! tunnel that is still connecting stays `live/unverified` rather than
 //! flapping through `degraded`. While the latest result is failing, it
 //! probes again a tick after the last probe (or after as long as that probe
-//! took) rather than an interval later, so a tunnel that comes up after
+//! took, up to the interval) rather than an interval later, so a tunnel that comes up after
 //! grace, or recovers later, is reported `healthy` within about a tick.
 
 use super::startup::HealthTiming;

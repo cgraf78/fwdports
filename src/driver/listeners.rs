@@ -37,6 +37,8 @@ const NOT_EXECUTABLE: i32 = 126;
 const SS: &str = "ss";
 /// `lsof`'s name, which it runs under.
 const LSOF: &str = "lsof";
+/// The macOS inspector with known support for comma-separated port lists.
+const MACOS_LSOF: &str = "/usr/sbin/lsof";
 
 /// The listener inspectors.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -154,23 +156,93 @@ impl std::error::Error for PortError {}
 /// The transport stays the final bind authority: this only turns the
 /// common conflict into a clear diagnostic before anything starts.
 pub fn preflight_argv(argv: &[String], tools: &Tools) -> Result<(), PortError> {
-    let mut args = argv.iter();
-    while let Some(arg) = args.next() {
-        if arg == "-L" {
-            let spec = args.next().ok_or(PortError::TruncatedArgv)?;
-            preflight_spec(spec, tools)?;
-        }
+    // Do not bypass an available ss or assume a PATH replacement supports
+    // the stock macOS lsof query (a silent failure can look like no match).
+    let batch_lsof = tools.lsof.as_deref().filter(|path| {
+        cfg!(target_os = "macos") && tools.ss.is_none() && *path == Path::new(MACOS_LSOF)
+    });
+    preflight_argv_with_batch(argv, tools, batch_lsof)
+}
+
+/// Check a single SSH or autossh leg, keeping its first failure in argv order.
+fn preflight_argv_with_batch(
+    argv: &[String],
+    tools: &Tools,
+    batch_lsof: Option<&Path>,
+) -> Result<(), PortError> {
+    let mut ports = argv_ports(argv);
+    if let Some(clear) = batch_lsof.and_then(|lsof| clear_lsof_batch(lsof, ports.clone())) {
+        return clear.into_iter().try_for_each(preflight_loopback);
     }
-    Ok(())
+    ports.try_for_each(|port| preflight_port(port?, tools))
+}
+
+/// The local ports or syntax errors in SSH's argv, in appearance order.
+fn argv_ports(argv: &[String]) -> impl Iterator<Item = Result<u16, PortError>> + Clone + '_ {
+    let mut args = argv.iter();
+    std::iter::from_fn(move || {
+        args.find(|arg| *arg == "-L")?;
+        Some(
+            args.next()
+                .ok_or(PortError::TruncatedArgv)
+                .and_then(|spec| spec_port(spec)),
+        )
+    })
+}
+
+/// A single scan can replace the per-port `lsof` calls only on unambiguous
+/// no-match. Anything else needs those calls for the original diagnostics.
+fn clear_lsof_batch(
+    lsof: &Path,
+    ports: impl Iterator<Item = Result<u16, PortError>>,
+) -> Option<Vec<u16>> {
+    let ports = ports.collect::<Result<Vec<_>, _>>().ok()?;
+    let mut seen = HashSet::new();
+    if ports.len() < 2 || !ports.iter().all(|port| seen.insert(*port)) {
+        return None;
+    }
+    let list = ports
+        .iter()
+        .map(u16::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let output = inspector(lsof, LSOF)
+        .args([
+            "-nP",
+            "-a",
+            &format!("-iTCP:{list}"),
+            "-sTCP:LISTEN",
+            "-Fpn",
+        ])
+        .output()
+        .ok()?;
+    (output.status.code() == Some(1) && output.stdout.is_empty() && output.stderr.is_empty())
+        .then_some(ports)
 }
 
 /// Refuse the local-forward specification `spec` if something listens
 /// on the port it binds.
 pub fn preflight_spec(spec: &str, tools: &Tools) -> Result<(), PortError> {
-    preflight_port(
-        local_forward_port(spec).ok_or(PortError::Unparsable)?,
-        tools,
-    )
+    preflight_port(spec_port(spec)?, tools)
+}
+
+/// Parse a local port with the diagnostic shared by all built-in drivers.
+fn spec_port(spec: &str) -> Result<u16, PortError> {
+    local_forward_port(spec).ok_or(PortError::Unparsable)
+}
+
+/// Inspectors can miss listeners (e.g., another app's sockets on Android),
+/// so always follow an empty answer with a loopback connection attempt.
+fn preflight_loopback(port: u16) -> Result<(), PortError> {
+    if accepts(port, PREFLIGHT_PROBE) {
+        Err(PortError::Occupied {
+            port,
+            inspector: Inspector::Connect,
+            details: String::new(),
+        })
+    } else {
+        Ok(())
+    }
 }
 
 /// Refuse `port` if something listens on it.
@@ -180,7 +252,6 @@ fn preflight_port(port: u16, tools: &Tools) -> Result<(), PortError> {
         inspector,
         details,
     };
-    let connected = || occupied(Inspector::Connect, String::new());
     let listeners = tools
         .ss
         .as_deref()
@@ -190,11 +261,7 @@ fn preflight_port(port: u16, tools: &Tools) -> Result<(), PortError> {
             // When netlink is denied (Android), ss reads a /proc/net view
             // that may be restricted and still exits zero, so an empty
             // answer is not proof the port is free.
-            return if accepts(port, PREFLIGHT_PROBE) {
-                Err(connected())
-            } else {
-                Ok(())
-            };
+            return preflight_loopback(port);
         }
         // Owner columns cost a /proc scan, so they are collected only for
         // the diagnostic, keeping the plain line if they are unavailable.
@@ -215,13 +282,7 @@ fn preflight_port(port: u16, tools: &Tools) -> Result<(), PortError> {
         if status != 0 && status != 1 {
             return Err(PortError::LsofFailed(port));
         }
-        // Android can deny lsof another app's descriptors in the same
-        // network namespace, so silence is settled by a connection.
-        return if accepts(port, PREFLIGHT_PROBE) {
-            Err(connected())
-        } else {
-            Ok(())
-        };
+        return preflight_loopback(port);
     }
     if tools.ss.is_some() {
         return Err(PortError::SsFailed(port));

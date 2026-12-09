@@ -193,6 +193,28 @@ impl Fakes {
         self.bin.root.join("lsof-ran").exists()
     }
 
+    /// A candidate stock `lsof` whose replies distinguish batch and legacy argv.
+    fn logged_lsof(&self, batch_reply: &str, single_reply: &str) -> Tools {
+        let log = self.bin.root.join("lsof-log");
+        let tools = self.tools(
+            None,
+            Some(Some(&format!(
+                "printf '%s\\n' \"$*\" >>'{log}'\n\
+                 case ${{2-}} in\n\
+                 -a) {batch_reply} ;;\n\
+                 *) {single_reply} ;;\n\
+                 esac\n",
+                log = log.display()
+            ))),
+        );
+        let _ = fs::remove_file(&log);
+        tools
+    }
+
+    fn lsof_log(&self) -> String {
+        fs::read_to_string(self.bin.root.join("lsof-log")).unwrap_or_default()
+    }
+
     fn tools(&self, ss: Option<&str>, lsof: Option<Option<&str>>) -> Tools {
         Tools {
             ss: ss.map(|mode| self.ss(mode)),
@@ -264,6 +286,169 @@ fn every_local_forward_is_checked() {
     assert_eq!(
         fakes.ss_log(),
         format!("-H -ltn sport = :{first}\n-H -ltn sport = :{second}\n")
+    );
+}
+
+#[test]
+fn a_clear_lsof_batch_inspects_distinct_local_ports_in_one_call() {
+    let fakes = Fakes::new("listeners-batch-free");
+    let tools = fakes.logged_lsof("exit 1", "exit 2");
+    let ((_a, first), (_b, second)) = (reserved_port(), reserved_port());
+    let mut argv = forward(first);
+    argv.extend(["-R".to_owned(), "9090:127.0.0.1:80".to_owned()]);
+    argv.extend(forward(second));
+
+    assert_eq!(
+        preflight_argv_with_batch(&argv, &tools, tools.lsof.as_deref()),
+        Ok(())
+    );
+    assert_eq!(
+        fakes.lsof_log(),
+        format!("-nP -a -iTCP:{first},{second} -sTCP:LISTEN -Fpn\n")
+    );
+}
+
+#[test]
+fn a_clear_lsof_batch_still_reports_the_first_loopback_conflict() {
+    let fakes = Fakes::new("listeners-batch-loopback");
+    let tools = fakes.logged_lsof("exit 1", "exit 2");
+    let (_free, first) = reserved_port();
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let later = TcpListener::bind("127.0.0.1:0").unwrap();
+    let second = occupied.local_addr().unwrap().port();
+    let mut argv = forward(first);
+    argv.extend(forward(second));
+    argv.extend(forward(later.local_addr().unwrap().port()));
+
+    assert_eq!(
+        preflight_argv_with_batch(&argv, &tools, tools.lsof.as_deref()),
+        Err(PortError::Occupied {
+            port: second,
+            inspector: Inspector::Connect,
+            details: String::new(),
+        })
+    );
+    assert_eq!(fakes.lsof_log().lines().count(), 1);
+}
+
+#[test]
+fn an_ambiguous_lsof_batch_replays_the_legacy_diagnostics_in_order() {
+    let ((_a, first), (_b, second)) = (reserved_port(), reserved_port());
+    let mut argv = forward(first);
+    argv.extend(forward(second));
+    for reply in [
+        "printf 'p777\\nn*:8080\\n'; exit 0",
+        "printf 'unexpected stdout'; exit 1",
+        "printf 'permission warning' >&2; exit 1",
+        "printf '\\n' >&2; exit 1",
+        "exit 0",
+        "exit 2",
+        "kill -TERM \"$$\"",
+    ] {
+        let fakes = Fakes::new("listeners-batch-ambiguous");
+        let single =
+            format!("case ${{2-}} in -iTCP:{second}) echo 'legacy listener' ;; *) exit 1 ;; esac");
+        let tools = fakes.logged_lsof(reply, &single);
+
+        assert_eq!(
+            preflight_argv_with_batch(&argv, &tools, tools.lsof.as_deref()),
+            Err(PortError::Occupied {
+                port: second,
+                inspector: Inspector::Lsof,
+                details: "legacy listener".to_owned(),
+            }),
+            "{reply}"
+        );
+        assert_eq!(
+            fakes.lsof_log(),
+            format!(
+                "-nP -a -iTCP:{first},{second} -sTCP:LISTEN -Fpn\n\
+                 -nP -iTCP:{first} -sTCP:LISTEN\n-nP -iTCP:{second} -sTCP:LISTEN\n"
+            ),
+            "{reply}"
+        );
+    }
+}
+
+#[test]
+fn lsof_batch_leaves_single_and_duplicate_ports_on_the_legacy_path() {
+    let (_a, port) = reserved_port();
+    let mut argv = forward(port);
+    for count in [1, 2] {
+        let fakes = Fakes::new("listeners-batch-single-or-repeat");
+        let tools = fakes.logged_lsof("exit 2", "exit 1");
+        assert_eq!(
+            preflight_argv_with_batch(&argv, &tools, tools.lsof.as_deref()),
+            Ok(())
+        );
+        assert_eq!(
+            fakes.lsof_log(),
+            format!("-nP -iTCP:{port} -sTCP:LISTEN\n").repeat(count)
+        );
+        argv.extend(forward(port));
+    }
+}
+
+#[test]
+fn lsof_batch_leaves_a_malformed_tail_behind_earlier_diagnostics() {
+    let ((_a, first), (_b, second)) = (reserved_port(), reserved_port());
+    for tail in [
+        vec!["-L".to_owned()],
+        vec!["-L".to_owned(), "broken".to_owned()],
+    ] {
+        let mut argv = forward(first);
+        argv.extend(forward(second));
+        argv.extend(tail);
+        let fakes = Fakes::new("listeners-batch-malformed");
+        let tools = fakes.logged_lsof("exit 1", "echo 'legacy listener'");
+
+        assert_eq!(
+            preflight_argv_with_batch(&argv, &tools, tools.lsof.as_deref()),
+            Err(PortError::Occupied {
+                port: first,
+                inspector: Inspector::Lsof,
+                details: "legacy listener".to_owned(),
+            })
+        );
+        assert_eq!(
+            fakes.lsof_log(),
+            format!("-nP -iTCP:{first} -sTCP:LISTEN\n")
+        );
+    }
+}
+
+#[test]
+fn replacement_lsof_is_not_asked_to_batch_ports() {
+    let fakes = Fakes::new("listeners-batch-override");
+    let tools = fakes.logged_lsof("exit 2", "exit 1");
+    let ((_a, first), (_b, second)) = (reserved_port(), reserved_port());
+    let mut argv = forward(first);
+    argv.extend(forward(second));
+
+    assert_eq!(preflight_argv(&argv, &tools), Ok(()));
+    assert_eq!(
+        fakes.lsof_log(),
+        format!("-nP -iTCP:{first} -sTCP:LISTEN\n-nP -iTCP:{second} -sTCP:LISTEN\n")
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn stock_macos_lsof_keeps_the_diagnostic_for_a_later_listener() {
+    let tools = Tools {
+        ss: None,
+        lsof: Some(PathBuf::from(MACOS_LSOF)),
+    };
+    let (_free, first) = reserved_port();
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let second = occupied.local_addr().unwrap().port();
+    let mut argv = forward(first);
+    argv.extend(forward(second));
+
+    let result = preflight_argv(&argv, &tools);
+    assert!(
+        matches!(result, Err(PortError::Occupied { port, inspector: Inspector::Lsof, .. }) if port == second),
+        "stock lsof should see a listener even when it is not the first port: {result:?}"
     );
 }
 

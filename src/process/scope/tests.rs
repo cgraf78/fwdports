@@ -272,6 +272,127 @@ fn group_wait_stops_at_an_inspection_failure() {
 }
 
 #[test]
+fn exit_wake_needs_two_complete_scans() {
+    let table = Scripted::new(vec![
+        Some(vec![process(GROUP, GROUP, SESSION, 'S')]),
+        Some(bystander()),
+        Some(bystander()),
+    ]);
+    let woke_at = std::cell::Cell::new(None);
+    assert_eq!(
+        wait_group_empty_with(
+            &table,
+            id(GROUP),
+            1,
+            Duration::from_millis(10),
+            Some(|_| {
+                woke_at.set(Some(table.scanned.get()));
+                Ok(true)
+            })
+        ),
+        Ok(())
+    );
+    assert_eq!(woke_at.get(), Some(1));
+    assert_eq!(table.scanned.get(), 3);
+}
+
+#[test]
+fn worker_surviving_exit_wake_gets_every_scheduled_retry() {
+    let table = Scripted::new(vec![
+        Some(vec![process(GROUP, GROUP, SESSION, 'S')]),
+        Some(vec![process(4243, GROUP, SESSION, 'S')]),
+    ]);
+    let start = std::time::Instant::now();
+    assert_eq!(
+        wait_group_empty_with(
+            &table,
+            id(GROUP),
+            2,
+            Duration::from_millis(10),
+            Some(|_| Ok(true))
+        ),
+        Err(WaitError::Remains)
+    );
+    assert_eq!(table.scanned.get(), 4, "initial, wake, and both retries");
+    assert!(start.elapsed() >= Duration::from_millis(20));
+}
+
+#[test]
+fn incomplete_exit_wake_scan_cannot_replace_the_scheduled_retry() {
+    let table = Scripted::new(vec![
+        Some(vec![process(GROUP, GROUP, SESSION, 'S')]),
+        Some(bystander()),
+        None,
+        Some(vec![process(4243, GROUP, SESSION, 'S')]),
+    ]);
+    let start = std::time::Instant::now();
+    assert_eq!(
+        wait_group_empty_with(
+            &table,
+            id(GROUP),
+            1,
+            Duration::from_millis(10),
+            Some(|_| Ok(true))
+        ),
+        Err(WaitError::Remains)
+    );
+    assert_eq!(table.scanned.get(), 4);
+    assert!(start.elapsed() >= Duration::from_millis(10));
+}
+
+#[test]
+fn interrupted_exit_watch_falls_back_to_polling() {
+    let table = Scripted::new(vec![
+        Some(vec![process(GROUP, GROUP, SESSION, 'S')]),
+        Some(vec![process(4243, GROUP, SESSION, 'S')]),
+        Some(bystander()),
+    ]);
+    let calls = std::cell::Cell::new(0);
+    let start = std::time::Instant::now();
+    assert_eq!(
+        wait_group_empty_with(
+            &table,
+            id(GROUP),
+            2,
+            Duration::from_millis(10),
+            Some(|_| {
+                calls.set(calls.get() + 1);
+                Err(std::io::ErrorKind::Interrupted.into())
+            })
+        ),
+        Ok(())
+    );
+    assert_eq!(calls.get(), 1, "disable the interrupted watch");
+    assert_eq!(table.scanned.get(), 4);
+    assert!(start.elapsed() >= Duration::from_millis(20));
+}
+
+#[test]
+fn exit_watch_timeout_keeps_the_watch_for_the_next_wait() {
+    let table = Scripted::new(vec![
+        Some(vec![process(GROUP, GROUP, SESSION, 'S')]),
+        Some(vec![process(GROUP, GROUP, SESSION, 'S')]),
+        Some(bystander()),
+    ]);
+    let calls = std::cell::Cell::new(0);
+    assert_eq!(
+        wait_group_empty_with(
+            &table,
+            id(GROUP),
+            2,
+            Duration::from_millis(10),
+            Some(|_| {
+                calls.set(calls.get() + 1);
+                Ok(calls.get() == 2)
+            })
+        ),
+        Ok(())
+    );
+    assert_eq!(calls.get(), 2);
+    assert_eq!(table.scanned.get(), 4);
+}
+
+#[test]
 fn session_wait_retries_a_transient_inspection_failure() {
     let table = Scripted::new(vec![
         None,

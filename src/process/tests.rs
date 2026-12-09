@@ -74,6 +74,20 @@ fn missing_process_has_no_start_identity() {
     assert_eq!(start_identity(pid), None);
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn exit_watch_reports_an_owned_child_exit_after_reaping() {
+    let mut child = session_leader();
+    let mut watch = System.watch_exit(id(child.id()));
+    let before = watch.as_mut().map(|wait| wait(Duration::ZERO));
+    let killed = child.kill();
+    let reaped = child.wait();
+    killed.unwrap();
+    reaped.unwrap();
+    assert!(!before.expect("watch a live child").unwrap());
+    assert!(watch.unwrap()(Duration::from_secs(1)).unwrap());
+}
+
 #[test]
 fn scan_includes_this_process_and_its_parent() {
     let processes = System.scan().unwrap();

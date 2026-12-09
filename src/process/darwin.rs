@@ -6,9 +6,82 @@
 //! zero), so the session comes from `getsid(2)`, which Bash reached through
 //! its snapshotted Python helper.
 
-use super::{Process, ScanError, StartIdentity};
+use super::{Id, Process, ScanError, StartIdentity};
 use std::io;
 use std::mem;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::ptr;
+use std::time::Duration;
+
+/// Register before TERM so a quick leader exit can wake the group wait.
+/// This private queue is optional and grants no process authority.
+pub(super) fn watch_exit(pid: Id) -> Option<impl FnMut(Duration) -> io::Result<bool>> {
+    let pid = libc::pid_t::try_from(pid.get()).ok()? as libc::uintptr_t;
+    // SAFETY: kqueue takes no arguments and returns an owned descriptor on success.
+    let fd = unsafe { libc::kqueue() };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: this is a new, uniquely owned descriptor.
+    let queue = unsafe { OwnedFd::from_raw_fd(fd) };
+    // SAFETY: F_SETFD takes descriptor flags as its third argument.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+        return None;
+    }
+    let change = libc::kevent {
+        ident: pid,
+        filter: libc::EVFILT_PROC,
+        flags: libc::EV_ADD | libc::EV_ONESHOT,
+        fflags: libc::NOTE_EXIT,
+        data: 0,
+        udata: ptr::null_mut(),
+    };
+    // SAFETY: apply the single change with no output or wait. Errors like
+    // a vanished PID are returned by the call when there is no event list.
+    if unsafe { libc::kevent(fd, &change, 1, ptr::null_mut(), 0, ptr::null()) } != 0 {
+        return None;
+    }
+    Some(move |delay| wait_exit(&queue, pid, delay))
+}
+
+/// Wait up to one poll interval for the requested exit notification.
+fn wait_exit(queue: &OwnedFd, pid: libc::uintptr_t, delay: Duration) -> io::Result<bool> {
+    let secs = libc::time_t::try_from(delay.as_secs()).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let timeout = libc::timespec {
+        tv_sec: secs,
+        tv_nsec: delay.subsec_nanos().into(),
+    };
+    let mut event = mem::MaybeUninit::<libc::kevent>::uninit();
+    // SAFETY: no changes, one writable output slot, and a live timeout.
+    let n = unsafe {
+        libc::kevent(
+            queue.as_raw_fd(),
+            ptr::null(),
+            0,
+            event.as_mut_ptr(),
+            1,
+            &timeout,
+        )
+    };
+    match n {
+        -1 => Err(io::Error::last_os_error()),
+        0 => Ok(false),
+        1 => {
+            // SAFETY: the returned count says the one slot was initialized.
+            let event = unsafe { event.assume_init() };
+            if event.ident == pid
+                && event.filter == libc::EVFILT_PROC
+                && event.flags & libc::EV_ERROR == 0
+                && event.fflags & libc::NOTE_EXIT != 0
+            {
+                Ok(true)
+            } else {
+                Err(io::ErrorKind::InvalidData.into())
+            }
+        }
+        _ => Err(io::ErrorKind::InvalidData.into()),
+    }
+}
 
 /// Every process libproc lists.
 pub(super) fn scan() -> Result<Vec<Process>, ScanError> {

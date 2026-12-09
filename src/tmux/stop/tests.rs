@@ -468,6 +468,40 @@ fn revoked_authority_signals_nothing() {
     assert!(signals.0.borrow().is_empty());
 }
 
+/// Withdraw authority while registering the best-effort exit watch.
+struct RevokeDuringWatch<'a>(&'a Scene);
+
+impl ProcessTable for RevokeDuringWatch<'_> {
+    fn scan(&self) -> Result<Vec<Process>, ScanError> {
+        System.scan()
+    }
+
+    fn inspect(&self, pid: u32) -> Result<Option<Process>, ScanError> {
+        System.inspect(pid)
+    }
+
+    fn signalable(&self, pid: u32) -> bool {
+        System.signalable(pid)
+    }
+
+    fn watch_exit(&self, pid: Id) -> Option<impl FnMut(Duration) -> io::Result<bool>> {
+        assert_eq!(pid.get(), self.0.leader);
+        self.0.revoke();
+        None::<fn(Duration) -> _>
+    }
+}
+
+#[test]
+fn authority_withdrawn_during_exit_watch_registration_prevents_term() {
+    let scene = Scene::new("stop-watch-revoked", Mode::Term);
+    let table = RevokeDuringWatch(&scene);
+    let signals = Recording::default();
+    let stop = scene.stop(&scene.test.server, &table, &signals, bound(3));
+    let err = terminate_group(&stop).unwrap_err();
+    assert!(matches!(err, StopError::Revoked), "{err:?}");
+    assert!(signals.0.borrow().is_empty());
+}
+
 #[test]
 fn a_moved_pointer_signals_nothing() {
     let scene = Scene::new("stop-pointer", Mode::Term);

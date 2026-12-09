@@ -402,7 +402,11 @@ pub fn terminate_group<T: ProcessTable, S: Signaller>(
         }
         Err(err) => return Err(StopError::Unverified(err)),
     }
-    let pgid = owner::verify_group(stop.table, &stop.leader()?).map_err(StopError::Ownership)?;
+    let leader = stop.leader()?;
+    // Arm the passive hint before the final group verification and stop
+    // authorization, leaving both checks immediately before TERM.
+    let wake = stop.table.watch_exit(leader.pid);
+    let pgid = owner::verify_group(stop.table, &leader).map_err(StopError::Ownership)?;
     stop.authorize()?;
 
     if stop.signals.signal_group(pgid, Signal::Term).is_err() {
@@ -412,7 +416,15 @@ pub fn terminate_group<T: ProcessTable, S: Signaller>(
             Err(_) => Err(StopError::TermUndelivered),
         };
     }
-    if stop.wait_group(pgid, stop.bound.attempts.get()).is_ok() {
+    if scope::wait_group_empty_with(
+        stop.table,
+        pgid,
+        stop.bound.attempts.get(),
+        stop.bound.delay,
+        wake,
+    )
+    .is_ok()
+    {
         return Ok(Outcome::Term);
     }
 

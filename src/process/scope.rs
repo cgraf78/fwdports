@@ -11,8 +11,9 @@
 
 use super::{Id, Process, ProcessTable};
 use std::fmt;
+use std::io;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// What one look at a group or session found.
 #[derive(Debug, PartialEq, Eq)]
@@ -135,16 +136,49 @@ pub fn wait_group_empty(
     retries: u32,
     delay: Duration,
 ) -> Result<(), WaitError> {
-    let mut index = 0;
+    wait_group_empty_with(table, pgid, retries, delay, None::<fn(Duration) -> _>)
+}
+
+/// Like [`wait_group_empty`], with an optional one-shot leader exit wake.
+/// The wake may prompt an extra observation, never replace a scheduled
+/// one or serve as evidence about any member of the group.
+pub(crate) fn wait_group_empty_with(
+    table: &impl ProcessTable,
+    pgid: Id,
+    retries: u32,
+    delay: Duration,
+    mut wake: Option<impl FnMut(Duration) -> io::Result<bool>>,
+) -> Result<(), WaitError> {
+    let mut retries = retries;
     loop {
         match live_group(table, pgid) {
             Observation::Absent => return Ok(()),
             Observation::Indeterminate => return Err(WaitError::Indeterminate),
-            Observation::Members(_) if index >= retries => return Err(WaitError::Remains),
+            Observation::Members(_) if retries == 0 => return Err(WaitError::Remains),
             Observation::Members(_) => {}
         }
-        thread::sleep(delay);
-        index += 1;
+        retries -= 1;
+        let Some(wait) = wake.as_mut() else {
+            thread::sleep(delay);
+            continue;
+        };
+        let start = Instant::now();
+        match wait(delay) {
+            Ok(true) => {
+                wake = None;
+                // A worker can survive its leader, and an incomplete
+                // extra look cannot bring forward the escalation check.
+                if live_group(table, pgid) == Observation::Absent {
+                    return Ok(());
+                }
+            }
+            Ok(false) => {}
+            Err(_) => wake = None,
+        }
+        let remaining = delay.saturating_sub(start.elapsed());
+        if !remaining.is_zero() {
+            thread::sleep(remaining);
+        }
     }
 }
 

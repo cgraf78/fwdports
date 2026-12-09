@@ -15,6 +15,7 @@
 use std::fmt;
 use std::io;
 use std::num::NonZeroU32;
+use std::time::Duration;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod procfs;
@@ -112,6 +113,17 @@ pub trait ProcessTable {
     /// Whether `kill(pid, 0)` succeeds, as Bash's `kill -0` asked. A
     /// process another user owns (`EPERM`) does not count.
     fn signalable(&self, pid: u32) -> bool;
+
+    /// Optionally watch an authenticated leader's PID for an exit. The
+    /// waiter reports an exit (once), a timeout, or a watch failure. A
+    /// notification is only a hint to inspect, since the PID might have
+    /// changed hands before registration and its children can outlive it.
+    fn watch_exit(&self, _pid: Id) -> Option<impl FnMut(Duration) -> io::Result<bool>>
+    where
+        Self: Sized,
+    {
+        None::<fn(Duration) -> _>
+    }
 }
 
 /// The running system's process table.
@@ -134,6 +146,11 @@ impl ProcessTable for System {
         // PID 0 and negative values address groups, not one process.
         // SAFETY: kill with signal 0 only checks for existence and permission.
         pid > 0 && unsafe { libc::kill(pid, 0) } == 0
+    }
+
+    #[cfg(target_os = "macos")]
+    fn watch_exit(&self, pid: Id) -> Option<impl FnMut(Duration) -> io::Result<bool>> {
+        darwin::watch_exit(pid)
     }
 }
 

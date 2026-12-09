@@ -282,9 +282,10 @@ extend observations. The controller probes at activation and then every 250 ms
 (or every tick, if shorter) until control state reads back a passing result
 (or the profile declares no checks), the startup grace (5 ticks by default)
 ends, or 20 s pass; a longer grace probes once per tick until it ends. A
-failing result is not published during grace, so a generation whose
-connections are still coming up reports `live/unverified` rather than
-`degraded`. A fresh probe at grace expiry publishes the failure at once. After
+failing result is not published during grace until a passing result has
+been published, so a generation whose connections are still coming up reports
+`live/unverified` rather than `degraded`; once a pass has been published, a
+later failure is published at once. A fresh probe at grace expiry publishes the failure at once. After
 that, probes run every interval (30 ticks by default) from that moment. A
 result the controller could not publish because a lifecycle command held the
 lock is retried at the fast cadence until it reads back. The controller never

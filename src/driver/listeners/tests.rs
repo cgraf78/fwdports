@@ -1184,6 +1184,139 @@ fn survivors_are_listed_one_per_line() {
 // ---- eviction
 
 #[test]
+fn a_clear_force_batch_inspects_eight_local_ports_twice() {
+    let fakes = Fakes::new("listeners-force-batch-clear");
+    let tools = fakes.logged_lsof("exit 1", "exit 2");
+    let ports: [_; 8] = std::array::from_fn(|_| reserved_port());
+    let specs = ports
+        .iter()
+        .map(|(_, port)| format!("{port}:h:1"))
+        .collect::<Vec<_>>();
+
+    assert!(clear_evict_batch_with_lsof(
+        specs.iter().map(String::as_str),
+        tools.lsof.as_deref().unwrap()
+    ));
+    let order = ports
+        .iter()
+        .map(|(_, port)| port.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    assert_eq!(
+        fakes.lsof_log(),
+        format!("-nP -a -iTCP:{order} -sTCP:LISTEN -Fpn\n").repeat(2)
+    );
+}
+
+#[test]
+fn an_inconclusive_first_force_scan_cannot_skip_eviction() {
+    let ((_one, first), (_two, second)) = (reserved_port(), reserved_port());
+    let specs = [first, second].map(|port| format!("{port}:h:1"));
+    for reply in [
+        "printf 'invalid stdout'; exit 1",
+        "printf 'permissions warning' >&2; exit 1",
+        "exit 0",
+        "exit 2",
+        "kill -TERM \"$$\"",
+    ] {
+        let fakes = Fakes::new("listeners-force-batch-inconclusive");
+        let tools = fakes.logged_lsof(reply, "exit 2");
+        assert!(
+            !clear_evict_batch_with_lsof(
+                specs.iter().map(String::as_str),
+                tools.lsof.as_deref().unwrap()
+            ),
+            "{reply}"
+        );
+        assert_eq!(fakes.lsof_log().lines().count(), 1, "{reply}");
+    }
+}
+
+#[test]
+fn an_owner_seen_on_the_second_force_scan_needs_individual_eviction() {
+    let fakes = Fakes::new("listeners-force-batch-late");
+    let mut holder = Holder::new("listeners-force-batch-late-holder");
+    let (_guard, first) = reserved_port();
+    let specs = [first, holder.port].map(|port| format!("{port}:h:1"));
+    let marker = fakes.bin.root.join("first-batch");
+    let tools = fakes.logged_lsof(
+        &format!(
+            "test -e '{marker}' || {{ : >'{marker}'; exit 1; }}; printf 'p{pid}\\nn*:{port}\\n'",
+            marker = marker.display(),
+            pid = holder.pid(),
+            port = holder.port
+        ),
+        "exit 2",
+    );
+
+    assert!(!clear_evict_batch_with_lsof(
+        specs.iter().map(String::as_str),
+        tools.lsof.as_deref().unwrap()
+    ));
+    assert_eq!(fakes.lsof_log().lines().count(), 2);
+    assert!(holder.alive());
+    assert!(!holder.got_term(), "batch output is not signal authority");
+}
+
+#[test]
+fn loopback_can_disprove_two_clear_force_scans() {
+    let fakes = Fakes::new("listeners-force-batch-loopback");
+    let tools = fakes.logged_lsof("exit 1", "exit 2");
+    let (_guard, first) = reserved_port();
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let specs = [first, occupied.local_addr().unwrap().port()].map(|port| format!("{port}:h:1"));
+
+    assert!(!clear_evict_batch_with_lsof(
+        specs.iter().map(String::as_str),
+        tools.lsof.as_deref().unwrap()
+    ));
+    assert_eq!(fakes.lsof_log().lines().count(), 2);
+}
+
+#[test]
+fn incomplete_or_repeated_force_ports_leave_eviction_untouched() {
+    let fakes = Fakes::new("listeners-force-batch-unsuitable");
+    let tools = fakes.logged_lsof("exit 1", "exit 2");
+    for specs in [
+        &[][..],
+        &["8000:h:1"][..],
+        &["8000:h:1", "08000:h:2"],
+        &["8000:h:1", "broken"],
+    ] {
+        assert!(!clear_evict_batch_with_lsof(
+            specs.iter().copied(),
+            tools.lsof.as_deref().unwrap()
+        ));
+    }
+    assert_eq!(fakes.lsof_log(), "");
+}
+
+#[test]
+fn replacement_lsof_is_not_asked_to_batch_force_ports() {
+    let fakes = Fakes::new("listeners-force-batch-override");
+    let tools = fakes.logged_lsof("exit 1", "exit 2");
+
+    assert!(!clear_evict_batch(
+        ["8000:h:1", "8001:h:1"].into_iter(),
+        &tools
+    ));
+    assert_eq!(fakes.lsof_log(), "");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn stock_macos_lsof_can_batch_clear_force_ports() {
+    let tools = Tools {
+        ss: None,
+        lsof: Some(PathBuf::from(MACOS_LSOF)),
+    };
+    let ((_one, first), (_two, second)) = (reserved_port(), reserved_port());
+    let specs = [first, second].map(|port| format!("{port}:h:1"));
+
+    assert!(clear_evict_batch(specs.iter().map(String::as_str), &tools));
+}
+
+#[test]
 fn eviction_terminates_a_residual_listener() {
     let fakes = Fakes::new("listeners-evict");
     let mut holder = Holder::new("listeners-evict-holder");

@@ -217,17 +217,24 @@ impl<D: ExternalDrivers + ?Sized> Locked<'_, '_, D> {
         // cannot follow a replacement symlink outside the runtime root.
         remove_residue(&root.join(generation::GENERATIONS_DIR))?;
 
+        let forwards = desired.iter().filter_map(|record| match record {
+            Record::Set { key, value, .. } if key.as_str() == driver::keys::LOCAL_FORWARD => {
+                Some(value.as_str())
+            }
+            _ => None,
+        });
+        // The batch is read-only. Recheck the lock both when it succeeds
+        // and before every per-port eviction when it cannot prove absence.
+        if listeners::clear_evict_batch(forwards.clone(), tools) {
+            return self.lock.ensure_current().map_err(Error::Lock);
+        }
         let reaping = Reaping {
             attempts: bound.attempts.get(),
             delay: bound.delay,
         };
-        for record in desired {
-            if let Record::Set { key, value, .. } = record {
-                if key.as_str() == driver::keys::LOCAL_FORWARD {
-                    self.lock.ensure_current().map_err(Error::Lock)?;
-                    listeners::evict(value.as_str(), reaping, tools).map_err(Error::ForcePort)?;
-                }
-            }
+        for spec in forwards {
+            self.lock.ensure_current().map_err(Error::Lock)?;
+            listeners::evict(spec, reaping, tools).map_err(Error::ForcePort)?;
         }
         Ok(())
     }

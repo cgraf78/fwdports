@@ -432,6 +432,216 @@ fn replacement_lsof_is_not_asked_to_batch_ports() {
     );
 }
 
+// ---- start's batch across legs
+
+fn spec(port: u16) -> String {
+    format!("127.0.0.1:{port}:127.0.0.1:80")
+}
+
+/// The fake stands in for the stock path the platform gate selects.
+fn fake_lsof(tools: &Tools) -> PathBuf {
+    tools.lsof.clone().unwrap()
+}
+
+#[test]
+fn a_clear_start_batch_asks_once_and_leaves_only_loopback_checks() {
+    let fakes = Fakes::new("listeners-start-batch-free");
+    let tools = fakes.logged_lsof("exit 1", "exit 2");
+    let ((_a, first), (_b, second)) = (reserved_port(), reserved_port());
+    let specs = [spec(first), spec(second)];
+    let clear = clear_batch_with_lsof(specs.iter().map(String::as_str), &fake_lsof(&tools));
+    let check = Preflight {
+        tools: &tools,
+        clear: clear.as_ref(),
+    };
+
+    assert!(clear.is_some());
+    assert_eq!(check.spec(&specs[0]), Ok(()));
+    assert_eq!(check.argv(&forward(second)), Ok(()));
+    assert_eq!(
+        fakes.lsof_log(),
+        format!("-nP -a -iTCP:{first},{second} -sTCP:LISTEN -Fpn\n"),
+        "a leg ran its own inspector"
+    );
+}
+
+#[test]
+fn a_clear_start_batch_still_refuses_a_later_listener_by_loopback() {
+    let fakes = Fakes::new("listeners-start-batch-loopback");
+    let tools = fakes.logged_lsof("exit 1", "exit 2");
+    let (_free, first) = reserved_port();
+    // The fake batch reports no match, as it would have for a listener
+    // that appeared after the batch ran.
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = occupied.local_addr().unwrap().port();
+    let clear = clear_batch_with_lsof(
+        [spec(first), spec(port)].iter().map(String::as_str),
+        &fake_lsof(&tools),
+    )
+    .unwrap();
+    let check = Preflight {
+        tools: &tools,
+        clear: Some(&clear),
+    };
+    assert_eq!(
+        check.spec(&spec(port)),
+        Err(PortError::Occupied {
+            port,
+            inspector: Inspector::Connect,
+            details: String::new(),
+        })
+    );
+    assert_eq!(fakes.lsof_log().lines().count(), 1);
+}
+
+#[test]
+fn an_ambiguous_start_batch_replays_the_per_port_diagnostics() {
+    let ((_a, first), (_b, second)) = (reserved_port(), reserved_port());
+    let specs = [spec(first), spec(second)];
+    for reply in [
+        "printf 'p777\\nn*:8080\\n'; exit 0",
+        "printf 'unexpected stdout'; exit 1",
+        "printf 'permission warning' >&2; exit 1",
+        "exit 0",
+        "exit 2",
+        "kill -TERM \"$$\"",
+    ] {
+        let fakes = Fakes::new("listeners-start-batch-ambiguous");
+        let single =
+            format!("case ${{2-}} in -iTCP:{second}) echo 'legacy listener' ;; *) exit 1 ;; esac");
+        let tools = fakes.logged_lsof(reply, &single);
+        let clear = clear_batch_with_lsof(specs.iter().map(String::as_str), &fake_lsof(&tools));
+        assert_eq!(clear, None, "{reply}");
+        let check = Preflight {
+            tools: &tools,
+            clear: clear.as_ref(),
+        };
+        for spec in &specs {
+            assert_eq!(check.spec(spec), preflight_spec(spec, &tools), "{reply}");
+        }
+        assert_eq!(
+            check.spec(&specs[1]),
+            Err(PortError::Occupied {
+                port: second,
+                inspector: Inspector::Lsof,
+                details: "legacy listener".to_owned(),
+            }),
+            "{reply}"
+        );
+    }
+}
+
+#[test]
+fn a_start_batch_leaves_single_duplicate_and_invalid_specs_alone() {
+    let ((_a, first), (_b, second)) = (reserved_port(), reserved_port());
+    for specs in [
+        vec![],
+        vec![spec(first)],
+        vec![spec(first), spec(first)],
+        vec![spec(first), format!("0{first}:127.0.0.1:80")],
+        vec![spec(first), spec(second), "broken".to_owned()],
+    ] {
+        let fakes = Fakes::new("listeners-start-batch-skip");
+        let tools = fakes.logged_lsof("exit 1", "exit 1");
+        let clear = clear_batch_with_lsof(specs.iter().map(String::as_str), &fake_lsof(&tools));
+        assert_eq!(clear, None, "{specs:?}");
+        assert_eq!(fakes.lsof_log(), "", "{specs:?}");
+    }
+}
+
+#[test]
+fn a_start_batch_needs_the_stock_macos_lsof_and_no_ss() {
+    let ((_a, first), (_b, second)) = (reserved_port(), reserved_port());
+    let specs = [spec(first), spec(second)];
+    let fakes = Fakes::new("listeners-start-batch-gate");
+    // A replacement lsof on PATH, or any ss, keeps the per-port path.
+    let mut tools = fakes.logged_lsof("exit 1", "exit 1");
+    assert_eq!(clear_batch(specs.iter().map(String::as_str), &tools), None);
+    tools.ss = Some(fakes.ss("empty"));
+    tools.lsof = Some(PathBuf::from(MACOS_LSOF));
+    assert_eq!(clear_batch(specs.iter().map(String::as_str), &tools), None);
+    assert_eq!(fakes.lsof_log(), "");
+}
+
+/// Off macOS, even the stock path never batches, so nothing runs it.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_start_batch_never_runs_off_macos() {
+    let tools = Tools {
+        ss: None,
+        lsof: Some(PathBuf::from(MACOS_LSOF)),
+    };
+    assert_eq!(tools.batch_lsof(), None);
+    assert_eq!(
+        clear_batch(["1024:h:1", "1025:h:1"].into_iter(), &tools),
+        None
+    );
+}
+
+#[test]
+fn a_start_batch_keeps_each_legs_first_failure() {
+    let fakes = Fakes::new("listeners-start-batch-order");
+    let ((_a, free), (_b, uncovered)) = (reserved_port(), reserved_port());
+    let single =
+        format!("case ${{2-}} in -iTCP:{uncovered}) echo 'legacy listener' ;; *) exit 1 ;; esac");
+    let tools = fakes.logged_lsof("exit 2", &single);
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let taken = occupied.local_addr().unwrap().port();
+    let clear = ClearPorts::assume([free, taken]);
+    let check = Preflight {
+        tools: &tools,
+        clear: Some(&clear),
+    };
+    let argv = |parts: &[&[String]]| parts.concat();
+    let broken = ["-L".to_owned(), "broken".to_owned()];
+    let connect = Err(PortError::Occupied {
+        port: taken,
+        inspector: Inspector::Connect,
+        details: String::new(),
+    });
+
+    assert_eq!(check.argv(&argv(&[&forward(taken), &broken])), connect);
+    assert_eq!(
+        check.argv(&argv(&[&forward(free), &broken, &forward(taken)])),
+        Err(PortError::Unparsable)
+    );
+    assert_eq!(
+        check.argv(&argv(&[
+            &forward(free),
+            &forward(taken),
+            &["-L".to_owned()]
+        ])),
+        connect
+    );
+    assert_eq!(
+        check.argv(&argv(&[&forward(uncovered), &forward(taken)])),
+        Err(PortError::Occupied {
+            port: uncovered,
+            inspector: Inspector::Lsof,
+            details: "legacy listener".to_owned(),
+        })
+    );
+    assert_eq!(check.spec("broken"), Err(PortError::Unparsable));
+    assert_eq!(
+        fakes.lsof_log(),
+        format!("-nP -iTCP:{uncovered} -sTCP:LISTEN\n"),
+        "only the uncovered port is inspected, and never batched again"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn stock_macos_lsof_start_batch_sees_a_later_listener() {
+    let tools = Tools {
+        ss: None,
+        lsof: Some(PathBuf::from(MACOS_LSOF)),
+    };
+    let (_free, first) = reserved_port();
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let specs = [spec(first), spec(occupied.local_addr().unwrap().port())];
+    assert_eq!(clear_batch(specs.iter().map(String::as_str), &tools), None);
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn stock_macos_lsof_keeps_the_diagnostic_for_a_later_listener() {

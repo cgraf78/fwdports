@@ -5,7 +5,8 @@ use super::*;
 use crate::cli::{ConfigEnv, ConfigPaths, StartOptions};
 use crate::config::{self, FailurePolicy, Record, ResolvedProfile};
 use crate::controller::{Locked, Recovery, Status};
-use crate::driver::{self, Commands, et, listeners::Tools, ssh};
+use crate::driver::listeners::{self, Preflight, Tools};
+use crate::driver::{self, Commands, et, ports, ssh};
 use crate::fileio;
 use crate::process::System;
 use crate::runtime::control::{self, Control, Desired, Phase, Probe};
@@ -318,6 +319,24 @@ impl Start<'_> {
         let mut snapshots = BTreeMap::new();
         let runtime_root = published.generation.join(evidence::LEGS_DIR);
         private_directory(&runtime_root, trust)?;
+        // Any forced teardown and repair stop have already run, so the
+        // ports now belong to whatever will hold them at bind time. One
+        // stock macOS lsof answers for every leg instead of one per port
+        // (about 0.2 s each). It is advice only: anything but a silent
+        // no-match leaves each leg on its own per-port checks, and a
+        // covered port still gets its loopback check at prepare time.
+        let clear = if self
+            .legs()
+            .any(|(_, driver)| driver::is_builtin(driver.as_str()))
+        {
+            listeners::clear_batch(ports::local_forwards(&self.desired.records), &self.tools)
+        } else {
+            None
+        };
+        let check = Preflight {
+            tools: &self.tools,
+            clear: clear.as_ref(),
+        };
         for (leg, driver) in self.legs() {
             let view = DriverLeg {
                 published,
@@ -326,7 +345,7 @@ impl Start<'_> {
             };
             let runtime = view.runtime();
             private_directory(&runtime, trust)?;
-            let argv = if let Some(kind) = self.prepare_builtin(view, &runtime)? {
+            let argv = if let Some(kind) = self.prepare_builtin(view, &runtime, check)? {
                 let path = runner::publish(program, &runtime, kind).map_err(Error::failure)?;
                 runner::launch_argv(&path).into()
             } else {
@@ -452,6 +471,7 @@ impl Start<'_> {
         &self,
         leg: DriverLeg<'_>,
         runtime: &Path,
+        check: Preflight<'_>,
     ) -> Result<Option<runner::Kind>, Error> {
         let ctx = self.ctl.trust;
         let records = &self.desired.records;
@@ -464,7 +484,7 @@ impl Start<'_> {
                     self.target,
                     &self.commands,
                     ctx,
-                    &self.tools,
+                    check,
                 )
                 .map_err(Error::failure)?;
                 if leg.driver.as_str() == driver::SSH {
@@ -481,7 +501,7 @@ impl Start<'_> {
                     self.target,
                     &self.commands,
                     ctx,
-                    &self.tools,
+                    check,
                 )
                 .map_err(Error::failure)?;
                 runner::Kind::Et
@@ -494,7 +514,7 @@ impl Start<'_> {
                     &self.ettun,
                     &self.commands,
                     ctx,
-                    &self.tools,
+                    check,
                 )
                 .map_err(Error::failure)?;
                 runner::Kind::Ettun {

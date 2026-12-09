@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::driver::et::tests::{Fakes, JUMP, TARGET, records};
-use crate::driver::listeners::Tools;
+use crate::driver::listeners::{Preflight, Tools};
 use crate::driver::tests::reserved_port;
 use crate::test_support::write_script;
 use std::os::fd::OwnedFd;
@@ -42,7 +42,10 @@ impl Generation {
             None,
             &fakes.commands(),
             &fakes.bin.ctx,
-            &tools,
+            Preflight {
+                tools: &tools,
+                clear: None,
+            },
         )
         .unwrap();
         write_script(&runtime.join(files::BIN_DIR).join(files::SHIM), "exit 0\n");

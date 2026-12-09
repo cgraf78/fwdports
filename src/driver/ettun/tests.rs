@@ -109,7 +109,8 @@ fn an_adapter_that_disappears_after_validation_is_not_a_legacy_adapter() {
 fn prepare_stock_jump(jump: &str) -> Result<Vec<u8>, super::prepare::Error> {
     use super::{dependencies, files, prepare};
     use crate::digest::sha256;
-    use crate::driver::{Commands, et, listeners::Tools, tests::Bin};
+    use crate::driver::listeners::{Preflight, Tools};
+    use crate::driver::{Commands, et, tests::Bin};
     let bin = Bin::new("ettun-prepare-stock-jump");
     let engine = bin.script(
         "engine",
@@ -154,7 +155,10 @@ fn prepare_stock_jump(jump: &str) -> Result<Vec<u8>, super::prepare::Error> {
             ..Commands::from_env()
         },
         &bin.ctx,
-        &Tools::default(),
+        Preflight {
+            tools: &Tools::default(),
+            clear: None,
+        },
     );
     if let Err(err) = &prepared {
         assert!(!runtime.join(files::ARGV).exists(), "{err}");
@@ -185,7 +189,8 @@ fn stock_et_refuses_an_ssh_alias_the_provider_cannot_use_before_publishing_argv(
 fn prepare_publishes_a_custom_adapter_as_a_pinned_foreground_dependency() {
     use super::{dependencies, files, prepare};
     use crate::digest::sha256_file;
-    use crate::driver::{Commands, listeners::Tools, tests::Bin};
+    use crate::driver::listeners::{Preflight, Tools};
+    use crate::driver::{Commands, tests::Bin};
     use std::os::unix::fs::PermissionsExt;
 
     let bin = Bin::new("ettun-prepare-adapter");
@@ -224,7 +229,10 @@ fn prepare_publishes_a_custom_adapter_as_a_pinned_foreground_dependency() {
         },
         &Commands::from_env(),
         &bin.ctx,
-        &Tools::from_env(&bin.ctx),
+        Preflight {
+            tools: &Tools::from_env(&bin.ctx),
+            clear: None,
+        },
     )
     .unwrap();
     assert!(!prepared.stock_et());

@@ -8,7 +8,7 @@ use super::bootstrap::{self, BootstrapError};
 use super::{Et, ResolveError, files};
 use crate::config::{Identifier, Record};
 use crate::driver::keys::LOCAL_FORWARD;
-use crate::driver::listeners::{self, PortError, Tools};
+use crate::driver::listeners::{PortError, Preflight};
 use crate::driver::ssh::Unresolved;
 use crate::driver::{Commands, ET, driver};
 use crate::fileio::PublishError;
@@ -78,7 +78,7 @@ pub fn prepare(
     target_override: Option<&str>,
     commands: &Commands,
     ctx: &TrustContext,
-    tools: &Tools,
+    ports: Preflight<'_>,
 ) -> Result<(), PrepareError> {
     // Refused first, since nothing else could make the launch usable.
     let canonical = fs::canonicalize(runtime).map_err(PrepareError::Runtime)?;
@@ -94,7 +94,7 @@ pub fn prepare(
         .publish(&runtime.join(files::ARGV), &runtime.join(files::TARGET))
         .map_err(PrepareError::Launch)?;
     for spec in local_forwards(records, leg) {
-        listeners::preflight_spec(spec, tools).map_err(PrepareError::Port)?;
+        ports.spec(spec).map_err(PrepareError::Port)?;
     }
     bootstrap::prepare(runtime, &launch.target, commands, ctx).map_err(PrepareError::Bootstrap)?;
     for dir in [files::BIN_DIR, files::TMP_DIR] {

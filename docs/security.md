@@ -67,8 +67,14 @@ user identity, or otherwise escape that process session.
 
 Local-listener discovery is diagnostic only. `lsof` or `ss` can explain a
 conflict; when Android hides another process from `lsof`, a bounded loopback
-TCP connect probe can still identify the occupied endpoint. None of those results
-grants authority to stop the owner, except through an explicit forced start:
+TCP connect probe can still identify the occupied endpoint. On stock macOS
+without `ss`, start first asks `/usr/sbin/lsof` once about every leg's local
+ports, when there are at least two distinct ports and at least one built-in
+leg. Only a silent no-match counts, and it only lets each built-in leg skip its
+own inspector call: each of those ports still gets its loopback probe when its
+leg is prepared, and any other answer falls back to the per-port checks and
+diagnostics. None of those results grants authority to stop the owner, except
+through an explicit forced start:
 `--force` evicts listeners on the desired local-forward ports (SIGTERM, then
 SIGKILL) after its dependency checks pass, so the rebuild cannot observe a
 residual bind. Where the platform exposes no owner-resolution method

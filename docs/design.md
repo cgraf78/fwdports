@@ -286,7 +286,13 @@ failing result is not published during grace until a passing result has
 been published, so a generation whose connections are still coming up reports
 `live/unverified` rather than `degraded`; once a pass has been published, a
 later failure is published at once. A fresh probe at grace expiry publishes the failure at once. After
-that, probes run every interval (30 ticks by default) from that moment. A
+that, probes run every interval (30 ticks by default) from that moment, except
+that while the latest probe fails, the next one runs a tick after it finishes,
+or as long as that probe took if longer (up to the interval), so a slow check
+to an unreachable host never runs back to back. A connection that comes up
+after grace, or recovers from an outage, then reports `healthy` within about a
+tick rather than an interval; the first passing probe restores the interval
+from that probe. A
 result the controller could not publish because a lifecycle command held the
 lock is retried at the fast cadence until it reads back. The controller never
 waits for the lock; foreground commands retry a busy lock for about 250 ms, so

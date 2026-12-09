@@ -8,7 +8,10 @@
 //! Startup probes quickly so a tunnel that comes up is reported `healthy`
 //! promptly, while withholding failures for the startup grace period so a
 //! tunnel that is still connecting stays `live/unverified` rather than
-//! flapping through `degraded`.
+//! flapping through `degraded`. While the latest result is failing, it
+//! probes again a tick after the last probe (or after as long as that probe
+//! took, up to the interval) rather than an interval later, so a tunnel that comes up after
+//! grace, or recovers later, is reported `healthy` within about a tick.
 
 use super::startup::HealthTiming;
 use crate::runtime::control::Probe;
@@ -39,18 +42,26 @@ pub(super) struct Schedule {
     tick: Duration,
     /// The startup cadence and the retry cadence for an unpublished result.
     fast: Duration,
-    /// The steady-state period between probes.
+    /// The steady period after a passing or undeclared probe; see
+    /// [`Schedule::steady_period`].
     interval: Duration,
     /// Failing results are withheld until this much time has elapsed.
     grace: Duration,
     /// The fast cadence ends here; a longer grace probes at the tick.
     ceiling: Duration,
-    /// Whether startup has ended and the interval applies.
+    /// Whether startup has ended and the steady period applies.
     steady: bool,
     /// Elapsed time at which the next probe is due.
     next: Duration,
     /// The latest publishable result not yet read back from control state.
     held: Option<Probe>,
+    /// Whether the latest probe failed, which shortens the steady period
+    /// until a probe passes.
+    failing: bool,
+    /// Elapsed time at which the latest probe started.
+    started: Duration,
+    /// How long the latest probe took.
+    took: Duration,
 }
 
 impl Schedule {
@@ -69,6 +80,9 @@ impl Schedule {
             steady: grace.is_zero(),
             next: Duration::ZERO,
             held: None,
+            failing: false,
+            started: Duration::ZERO,
+            took: Duration::ZERO,
         }
     }
 
@@ -83,6 +97,7 @@ impl Schedule {
             }
         }
         if now >= self.next {
+            self.started = now;
             return Step::Probe;
         }
         match self.held {
@@ -101,7 +116,9 @@ impl Schedule {
     ) -> Option<Probe> {
         // A failure that finishes inside grace is withheld. One finishing
         // at or after expiry is the latest result and is published at once.
-        let withheld = !self.steady && result == Probe::Failing && now < self.grace;
+        self.failing = result == Probe::Failing;
+        self.took = now.saturating_sub(self.started);
+        let withheld = !self.steady && self.failing && now < self.grace;
         if !self.steady && (now >= self.grace || (result == published && conclusive(result))) {
             self.settle(now);
         } else {
@@ -133,7 +150,7 @@ impl Schedule {
     /// The probe period at `now` before the next probe is scheduled.
     fn cadence(&self, now: Duration) -> Duration {
         if self.steady {
-            self.interval
+            self.steady_period()
         } else if now < self.ceiling {
             self.fast
         } else {
@@ -141,10 +158,25 @@ impl Schedule {
         }
     }
 
-    /// End startup; the interval runs from this moment.
+    /// The steady period: the interval, or while the latest probe failed,
+    /// a tick, so recovery is noticed within about a tick. A failing
+    /// loopback check is refused at once, but a `tcp` check to an
+    /// unreachable host can take up to the connect timeout per address, so
+    /// the period is at least as long as that probe took, keeping such
+    /// checks from running back to back. It never exceeds the interval, and
+    /// an unchanged result takes no lock.
+    fn steady_period(&self) -> Duration {
+        if self.failing {
+            self.tick.max(self.took).min(self.interval)
+        } else {
+            self.interval
+        }
+    }
+
+    /// End startup; the steady period runs from this moment.
     fn settle(&mut self, now: Duration) {
         self.steady = true;
-        self.next = now.saturating_add(self.interval);
+        self.next = now.saturating_add(self.steady_period());
     }
 }
 

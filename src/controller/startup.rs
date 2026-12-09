@@ -79,7 +79,9 @@ impl ActivationTiming {
 pub struct HealthTiming {
     /// How often to poll for activation and tick while running.
     pub activation: ActivationTiming,
-    /// The steady-state period between health probes, in ticks.
+    /// The steady-state period between health probes after a passing or
+    /// undeclared result, in ticks; a failing probe is retried about a tick
+    /// later.
     pub interval_ticks: NonZeroU64,
     /// The startup grace in ticks of wall time from activation, during
     /// which a failing probe is not published.

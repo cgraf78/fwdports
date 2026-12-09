@@ -359,8 +359,8 @@ fn health_drops_telemetry_while_lifecycle_lock_is_held_and_publishes_after_relea
     let held = lock::acquire(&fixture.root, &fixture.ctx).unwrap();
     publish(Probe::Failing);
     assert_eq!(observed(), Probe::Unknown);
-    // The dropped publication is retried on the next fast wake, well
-    // before the 30-tick interval, without probing again.
+    // The dropped publication is retried on the next fast wake, before
+    // the next probe, without probing again.
     let retry = expiry + Duration::from_millis(250);
     assert_eq!(schedule.sleep(expiry), Duration::from_millis(250));
     assert_eq!(
@@ -390,7 +390,8 @@ fn health_drops_telemetry_while_lifecycle_lock_is_held_and_publishes_after_relea
         thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(observed(), Probe::Failing);
-    assert_eq!(schedule.sleep(retry), Duration::from_secs(1));
+    // The published failure is probed again a tick after expiry.
+    assert_eq!(schedule.sleep(retry), Duration::from_millis(750));
 }
 
 #[test]

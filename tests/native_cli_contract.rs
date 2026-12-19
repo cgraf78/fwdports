@@ -1,5 +1,6 @@
 //! Black-box CLI checks that must also work without tmux installed.
 
+use fwdports::fileio::publish_private;
 use std::fs::{self, DirBuilder};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::PathBuf;
@@ -48,7 +49,10 @@ fn scratch(name: &str) -> Scratch {
         .unwrap_or_else(|| test_exe.parent().unwrap().to_owned());
     let root = base.join(format!("fp-{name}-{}", std::process::id()));
     DirBuilder::new().mode(0o700).create(&root).unwrap();
-    fs::create_dir(root.join("empty-bin")).unwrap();
+    DirBuilder::new()
+        .mode(0o700)
+        .create(root.join("empty-bin"))
+        .unwrap();
     Scratch(root)
 }
 
@@ -84,10 +88,15 @@ const ROUTE: &str = "profile default\nleg web\nset web host web.example\n\
 fn et_route_reads_nondefault_inherited_config_without_runtime_or_tools() {
     let scratch = scratch("route");
     let dir = scratch.0.join("config/fwdports");
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(
-        dir.join("tunnels.conf"),
-        format!("{ROUTE}set link port 4207\nprofile child extends access\n"),
+    // A permissive caller umask must not turn this into a trust failure.
+    DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&dir)
+        .unwrap();
+    publish_private(
+        &dir.join("tunnels.conf"),
+        format!("{ROUTE}set link port 4207\nprofile child extends access\n").as_bytes(),
     )
     .unwrap();
     let output = isolated(&scratch)
@@ -103,7 +112,11 @@ fn et_route_reads_nondefault_inherited_config_without_runtime_or_tools() {
 fn et_route_uses_the_default_server_port_and_checks_explicit_config_trust() {
     let scratch = scratch("explicit");
     let file = scratch.0.join("routes.conf");
-    fs::write(&file, ROUTE.replace("127.0.0.1:22", "localhost:8022")).unwrap();
+    publish_private(
+        &file,
+        ROUTE.replace("127.0.0.1:22", "localhost:8022").as_bytes(),
+    )
+    .unwrap();
     let mut query = isolated(&scratch);
     query.args(["--et-route", "10022", "--config"]).arg(&file);
     assert_eq!(stdout(query.output().unwrap()), "gateway.example\t2022\n");
@@ -111,6 +124,7 @@ fn et_route_uses_the_default_server_port_and_checks_explicit_config_trust() {
     let result = query.output().unwrap();
     assert_eq!(result.status.code(), Some(1), "{result:?}");
     assert!(result.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("untrusted path"));
 }
 
 #[test]
@@ -118,7 +132,7 @@ fn et_route_refuses_to_guess_the_destination() {
     let scratch = scratch("refuse");
     let file = scratch.0.join("routes.conf");
     let failure = |config: &str| {
-        fs::write(&file, config).unwrap();
+        publish_private(&file, config.as_bytes()).unwrap();
         let result = isolated(&scratch)
             .args(["--et-route", "10022", "--config"])
             .arg(&file)

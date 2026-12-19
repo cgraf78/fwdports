@@ -19,6 +19,7 @@ raw shell command options, or evaluated configuration fragments.
 
 ```text
 fwdports [start] [TARGET] [--profile NAME] [--config FILE] [--force]
+fwdports --et-route PORT [--config FILE]
 fwdports status
 fwdports inspect
 fwdports stop
@@ -28,7 +29,7 @@ fwdports --driver-api-version
 fwdports --help
 ```
 
-`start` is implied when the first token is a target or an option. `TARGET`
+`start` is implied when the first token is a target or a start option. `TARGET`
 overrides the selected leg target where its driver supports that concept.
 Repeated start with an identical fingerprint reconciles the current generation.
 A different fingerprint is refused unless `--force`; force checks the
@@ -37,6 +38,21 @@ authenticated stop, raw removal of stale pointers and generations,
 residual session kill, eviction of listeners on desired local-forward
 ports) before creating the new one. A matching fingerprint under `--force`
 rebuilds as well; only a plain repeated start is a no-churn success.
+
+### ET route lookup
+
+`--et-route PORT` resolves every profile from the same trusted configuration
+snapshot used by `start`. The caller supplies a known local SSH port. The
+matching built-in `et` leg must forward between loopback addresses
+(`127.0.0.1`, `localhost` or `[::1]`). The forwarded service may use any port.
+The query prints the leg's `host`, a tab, its ET server `port` (default
+`2022`) and a newline. Identical inherited mappings agree. Another claim on
+the local port with a different forward, server or driver makes it ambiguous.
+
+The query describes configuration only. It ignores running generations and
+target overrides, runs no drivers and makes no connections. A missing route,
+ambiguous mapping or configuration error returns status 1 with a diagnostic
+on stderr and empty stdout. Invalid arguments return status 64.
 
 ## Data grammar
 

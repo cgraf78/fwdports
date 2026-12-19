@@ -84,11 +84,17 @@ See [the design contract](docs/design.md) and the directly tested
 fwdports                       # start the default profile
 fwdports host.example.com      # override the profile target
 fwdports --profile local-dev
+fwdports --et-route 10022      # look up the ET server for a local SSH port
 fwdports status
 fwdports inspect
 fwdports attach
 fwdports stop
 ```
+
+`fwdports --et-route PORT [--config FILE]` reads all configured profiles and
+prints the ET host and server port separated by a tab. Use it when you know
+the local port forwards SSH to the ET server itself. It requires an unambiguous
+loopback-to-loopback `et` forward and works even when fwdports is stopped.
 
 After a successful start, `fwdports` prints the normalized standard forward
 records from the immutable generation manifest, without guessing at endpoint
@@ -164,6 +170,11 @@ on PATH. Scripts are probed each time. Set `FWDPORTS_ET_COMMAND` (or
 `FWDPORTS_ETTUN_ET_COMMAND` for ettun) to explicitly select a wrapper or client
 whose probes should always run. SSH configuration and launch guards still
 check their inputs at the same points.
+
+During automatic client discovery both ET drivers skip a delegating `et`
+launcher whose first two lines are exactly `#!/usr/bin/env bash` and
+`# fwdports: et route launcher v1`. This lets the launch gate verify and pin
+the underlying client. Explicit executable overrides still take precedence.
 
 ET uses an explicit four-part network form. It accepts a direct host or one
 single-hop `ProxyJump` SSH alias; the destination and jump-host configurations

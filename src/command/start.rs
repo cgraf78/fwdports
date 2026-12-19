@@ -16,15 +16,9 @@ use crate::tmux::{SessionId, evidence, pane, session};
 use std::collections::BTreeMap;
 
 pub(super) fn run(options: &StartOptions) -> Result<u8, Error> {
-    let home = std::env::var_os("HOME");
-    let xdg = std::env::var_os("XDG_CONFIG_HOME");
-    let paths = options
-        .resolve_config(ConfigEnv {
-            home: home.as_deref(),
-            xdg_config_home: xdg.as_deref(),
-        })
-        .map_err(Error::failure)?;
-    let desired = resolve(&paths, &options.profile)?;
+    let (paths, desired) = read_config(options.config.as_deref(), |file| {
+        config::resolve(file, &options.profile.to_string_lossy())
+    })?;
     // Pure manifest errors cannot be repaired by stopping an active
     // generation. Only actual bind checks wait until after cutover.
     if legs(&desired.records).next().is_none() {
@@ -63,7 +57,22 @@ pub(super) fn run(options: &StartOptions) -> Result<u8, Error> {
     Ok(0)
 }
 
-fn resolve(paths: &ConfigPaths, profile: &OsStr) -> Result<ResolvedProfile, Error> {
+/// Both startup and route lookup resolve records from one trusted private
+/// snapshot. Discard it before any runtime state can be opened.
+pub(super) fn read_config<T>(
+    file: Option<&Path>,
+    resolve: impl FnOnce(&Path) -> Result<T, config::ConfigError>,
+) -> Result<(ConfigPaths, T), Error> {
+    let home = std::env::var_os("HOME");
+    let xdg = std::env::var_os("XDG_CONFIG_HOME");
+    let paths = ConfigPaths::resolve(
+        file,
+        ConfigEnv {
+            home: home.as_deref(),
+            xdg_config_home: xdg.as_deref(),
+        },
+    )
+    .map_err(Error::failure)?;
     let anchor = paths.file.parent().filter(|p| p.is_dir()).ok_or_else(|| {
         Error::failure(format_args!(
             "config parent is unavailable: {}",
@@ -86,7 +95,7 @@ fn resolve(paths: &ConfigPaths, profile: &OsStr) -> Result<ResolvedProfile, Erro
         &TrustContext::current(),
     )
     .map_err(Error::failure)?;
-    config::resolve(&copied, &profile.to_string_lossy()).map_err(Error::failure)
+    Ok((paths, resolve(&copied).map_err(Error::failure)?))
 }
 
 struct Scratch(PathBuf);

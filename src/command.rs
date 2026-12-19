@@ -1,5 +1,6 @@
 //! Public command composition and the binary's generation-owned modes.
 
+mod et_route;
 mod start;
 
 use crate::cli::{self, Action};
@@ -46,6 +47,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> u8 {
         Some(CONTROLLER_MODE | EXTERNAL_MODE) => internal(&args),
         _ => match cli::parse(args) {
             Ok(cli::Command::Start(options)) => start::run(&options),
+            Ok(cli::Command::EtRoute(port, file)) => et_route::run(port, file.as_deref()),
             Ok(cli::Command::Action(action)) => action.run(),
             Ok(cli::Command::Print(info)) => info
                 .write(io::stdout().lock())

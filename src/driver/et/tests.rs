@@ -355,6 +355,137 @@ fn a_path_wrapper_is_probed_every_time_even_without_an_override() {
 }
 
 #[test]
+fn the_et_gate_pins_the_client_behind_a_route_launcher() {
+    crate::isolated_test!(the_et_gate_pins_the_client_behind_a_route_launcher, {
+        use crate::driver::ettun::dependencies;
+        use crate::driver::listeners::{Preflight, Tools};
+        use std::os::unix::fs::symlink;
+
+        let fakes = Fakes::new("et-route-launcher");
+        let front = fakes.runtime("front");
+        let back = fakes.runtime("back");
+        let launcher = front.join("et");
+        fs::write(
+            &launcher,
+            "#!/usr/bin/env bash\n# fwdports: et route launcher v1\n: >\"$0.ran\"\nexit 2\n",
+        )
+        .unwrap();
+        chmod(&launcher, 0o700);
+        symlink(&fakes.et, back.join("et")).unwrap();
+        let inherited = std::env::var_os("PATH").unwrap_or_default();
+        let path = std::env::join_paths(
+            [front.clone(), back]
+                .into_iter()
+                .chain(std::env::split_paths(&inherited)),
+        )
+        .unwrap();
+        // SAFETY: only this test runs in the isolated child.
+        unsafe {
+            std::env::set_var("PATH", path);
+            std::env::remove_var(COMMAND_ENV);
+            std::env::remove_var(dependencies::ET_COMMAND_ENV);
+        }
+        let mut commands = fakes.commands();
+        commands.et = Selection::from_env(COMMAND_ENV);
+        let runtime = fakes.runtime("runtime");
+        let records = [
+            Record::Leg {
+                leg: id("edge"),
+                driver: id("et"),
+            },
+            set("host", "shell.example.com"),
+            set("remote-forward", "127.0.0.1:19090:127.0.0.1:9090"),
+        ];
+        prepare::prepare(
+            &records,
+            &id("edge"),
+            &runtime,
+            None,
+            &commands,
+            &fakes.bin.ctx,
+            Preflight {
+                tools: &Tools {
+                    ss: None,
+                    lsof: None,
+                },
+                clear: None,
+            },
+        )
+        .unwrap();
+        crate::test_support::write_script(
+            &runtime.join(files::BIN_DIR).join(files::SHIM),
+            "exit 0\n",
+        );
+        assert_eq!(
+            gate::launch(&runtime).unwrap().get_program(),
+            fakes.et.as_os_str()
+        );
+        let stock = dependencies::Commands::from_env();
+        let et = commands
+            .eternal_terminal(&stock.et, &fakes.bin.ctx)
+            .unwrap();
+        assert_eq!(et.path(), fakes.et);
+        assert!(!front.join("et.ran").exists());
+        fakes.write_et("et version 7.1.0", &CAPABILITIES);
+        assert!(matches!(
+            gate::launch(&runtime),
+            Err(gate::LaunchError::Drift(gate::Drift::Binary))
+        ));
+    });
+}
+
+#[test]
+fn a_writable_route_launcher_blocks_automatic_lookup() {
+    crate::isolated_test!(a_writable_route_launcher_blocks_automatic_lookup, {
+        let fakes = Fakes::new("et-route-untrusted");
+        let front = fakes.runtime("front");
+        let launcher = front.join("et");
+        fs::write(&launcher, ROUTE_LAUNCHER).unwrap();
+        chmod(&launcher, 0o720);
+        let path = std::env::join_paths([&front, &fakes.bin.root]).unwrap();
+        // SAFETY: only this test runs in the isolated child.
+        unsafe { std::env::set_var("PATH", path) };
+        assert!(matches!(
+            ProbeMemo::default().select(&Selection::Automatic, &fakes.bin.ctx),
+            Err(ResolveError::Writable)
+        ));
+        assert!(!fakes.bin.root.join("et-probes").exists());
+    });
+}
+
+#[test]
+fn only_the_exact_route_launcher_header_is_skipped_on_automatic_lookup() {
+    crate::isolated_test!(
+        only_the_exact_route_launcher_header_is_skipped_on_automatic_lookup,
+        {
+            let bin = Bin::new("et-route-launcher-only");
+            let et = bin.root.join("et");
+            let header = "#!/usr/bin/env bash\n# fwdports: et route launcher v1";
+            fs::write(&et, format!("{header}\nexit 2\n")).unwrap();
+            chmod(&et, 0o700);
+            // SAFETY: only this test runs in the isolated child.
+            unsafe { std::env::set_var("PATH", &bin.root) };
+            let memo = ProbeMemo::default();
+            assert!(matches!(
+                memo.select(&Selection::Automatic, &bin.ctx),
+                Err(ResolveError::Unavailable(_, ExecutableError::NotFound))
+            ));
+            for requested in [OsString::from("et"), et.clone().into_os_string()] {
+                assert!(matches!(
+                    memo.select(&Selection::Explicit(requested), &bin.ctx),
+                    Err(ResolveError::VersionQuery)
+                ));
+            }
+            fs::write(&et, format!("{header}0\nexit 2\n")).unwrap();
+            assert!(matches!(
+                memo.select(&Selection::Automatic, &bin.ctx),
+                Err(ResolveError::VersionQuery)
+            ));
+        }
+    );
+}
+
+#[test]
 fn a_supported_client_is_recorded() {
     let fakes = Fakes::new("et-resolve");
     let et = fakes.resolve().unwrap();

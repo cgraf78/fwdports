@@ -9,9 +9,9 @@ pub mod gate;
 pub mod prepare;
 pub mod route;
 
-use super::{LocateError, locate, record, run_captured};
+use super::{LocateError, Vetting, locate, record, run_captured, vet};
 use crate::digest::{self, Sha256};
-use crate::executable::ExecutableError;
+use crate::executable::{self, ExecutableError, SearchEnv};
 use crate::fileio::{self, PublishError};
 use crate::trust::{FileIdentity, TrustContext};
 use std::cell::RefCell;
@@ -25,6 +25,10 @@ pub const COMMAND_ENV: &str = "FWDPORTS_ET_COMMAND";
 
 /// The ET client searched for on `PATH` when [`COMMAND_ENV`] is unset.
 pub const DEFAULT_COMMAND: &str = "et";
+
+/// A routing launcher can choose another client and run its own SSH probes.
+/// The gate must pin the client itself before installing its private SSH shim.
+const ROUTE_LAUNCHER: &[u8] = b"#!/usr/bin/env bash\n# fwdports: et route launcher v1\n";
 
 /// Preserve separate defaults and overrides for the ET and ettun drivers.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -119,7 +123,8 @@ impl ProbeMemo {
     ) -> Result<Et, ResolveError> {
         match selection {
             Selection::Automatic => {
-                resolve_with(OsStr::new(DEFAULT_COMMAND), ctx, Some(self), merged_output)
+                let path = automatic_client(ctx)?;
+                resolve_with(path.as_os_str(), ctx, Some(self), merged_output)
             }
             Selection::Explicit(path) => resolve(path, ctx),
         }
@@ -138,6 +143,43 @@ impl ProbeMemo {
             && FileIdentity::lstat(path).ok()? == identity)
             .then(|| et.clone())
     }
+}
+
+/// Search one entry at a time using the normal link and ancestor checks.
+/// Only a trusted file with the exact delegating header can redirect the
+/// search. Other scripts keep their ordinary probes and launch checks.
+fn automatic_client(ctx: &TrustContext) -> Result<PathBuf, ResolveError> {
+    let unavailable = |err| ResolveError::Unavailable(DEFAULT_COMMAND.into(), err);
+    let cwd =
+        std::env::current_dir().map_err(|_| unavailable(ExecutableError::NoWorkingDirectory))?;
+    let home = std::env::var_os("HOME");
+    let path = std::env::var_os("PATH").ok_or_else(|| unavailable(ExecutableError::NotFound))?;
+    for entry in std::env::split_paths(&path) {
+        let env = SearchEnv {
+            path: Some(entry.as_os_str()),
+            home: home.as_deref(),
+            cwd: &cwd,
+        };
+        let candidate = match executable::canonical(OsStr::new(DEFAULT_COMMAND), &env, ctx) {
+            Ok(candidate) => candidate,
+            Err(ExecutableError::NotFound) => continue,
+            Err(err) => return Err(unavailable(err)),
+        };
+        let mut file = fileio::open_regular(&candidate).map_err(|_| ResolveError::Unidentified)?;
+        let meta = file.metadata().map_err(|_| ResolveError::Unidentified)?;
+        vet(&meta, ctx).map_err(|err| match err {
+            Vetting::UntrustedOwner => ResolveError::UntrustedOwner,
+            Vetting::Writable => ResolveError::Writable,
+        })?;
+        let mut header = [0; ROUTE_LAUNCHER.len()];
+        match file.read_exact(&mut header) {
+            Ok(()) if header == ROUTE_LAUNCHER => continue,
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(candidate),
+            Err(_) => return Err(ResolveError::Unidentified),
+        }
+    }
+    Err(unavailable(ExecutableError::NotFound))
 }
 
 /// Why the ET client could not be resolved.

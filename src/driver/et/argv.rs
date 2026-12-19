@@ -175,19 +175,24 @@ pub fn safe_target(target: &str) -> bool {
     !host.is_empty() && !host.starts_with('[') && !host.ends_with(']') && !host.contains(':')
 }
 
-/// Build `leg`'s ET launch from the resolved profile's `records`,
-/// connecting to `target_override` instead of the leg's `host` when one is
-/// given, with ET logging to `log_dir`, which is created private.
+/// Validated ET options before any log files or launch state are created.
+pub(crate) struct Options<'a> {
+    pub target: &'a str,
+    pub server_port: Option<&'a str>,
+    local: Option<&'a str>,
+    remote: Option<&'a str>,
+}
+
+/// Validate the options for both launch and route lookup.
 ///
 /// Records are read in order and the last `host` and `port` win, as
 /// Bash's loop left them; a bad forward, a repeated one, or an unknown
 /// key is reported when it is reached, before the driver is checked.
-pub fn build(
-    records: &[Record],
+pub(crate) fn validate<'a>(
+    records: &'a [Record],
     leg: &Identifier,
-    target_override: Option<&str>,
-    log_dir: &Path,
-) -> Result<Launch<OsString>, ArgvError> {
+    target_override: Option<&'a str>,
+) -> Result<Options<'a>, ArgvError> {
     let (mut host, mut server_port_text) = (None, None);
     let (mut local, mut remote) = (None, None);
     for record in records {
@@ -238,6 +243,27 @@ pub fn build(
             return Err(ArgvError::UncheckedForward(leg.clone()));
         }
     }
+    Ok(Options {
+        target,
+        server_port: server_port_text,
+        local,
+        remote,
+    })
+}
+
+/// Build the ET launch with a private log directory and optional target override.
+pub fn build(
+    records: &[Record],
+    leg: &Identifier,
+    target_override: Option<&str>,
+    log_dir: &Path,
+) -> Result<Launch<OsString>, ArgvError> {
+    let Options {
+        target,
+        server_port,
+        local,
+        remote,
+    } = validate(records, leg, target_override)?;
     let log_dir = private_log_dir(log_dir)?;
 
     let mut argv: Vec<OsString> = [
@@ -250,7 +276,7 @@ pub fn build(
     .map(OsStr::to_owned)
     .into();
     let options = [
-        ("--port", server_port_text),
+        ("--port", server_port),
         ("--tunnel", local),
         ("--reversetunnel", remote),
     ];

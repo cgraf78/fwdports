@@ -1,6 +1,6 @@
 //! The public command line, its static output, and start's config paths.
 
-use crate::{driver, pathtext};
+use crate::{config::Port, driver, pathtext};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io::{self, Write};
@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 const DEFAULT_PROFILE: &str = "default";
 const PROFILE: &str = "--profile";
 const CONFIG: &str = "--config";
+const ET_ROUTE: &str = "--et-route";
 const FORCE: &str = "--force";
 const UNKNOWN_OPTION: &str = "unknown option: ";
 const USAGE_STATUS: i32 = 64;
@@ -18,6 +19,8 @@ const USAGE_STATUS: i32 = 64;
 pub enum Command {
     /// Start one profile, with optional overrides.
     Start(StartOptions),
+    /// Look up an ET server by local port across configured profiles.
+    EtRoute(Port, Option<PathBuf>),
     /// Run a command that does not accept options or positional arguments.
     Action(Action),
     /// Print static information without touching the runtime.
@@ -151,6 +154,13 @@ impl std::error::Error for ConfigError {}
 impl StartOptions {
     /// Resolve the profile config path and trust anchors.
     pub fn resolve_config(&self, env: ConfigEnv<'_>) -> Result<ConfigPaths, ConfigError> {
+        ConfigPaths::resolve(self.config.as_deref(), env)
+    }
+}
+
+impl ConfigPaths {
+    /// Select the same trust anchors for a start and a read-only query.
+    pub(crate) fn resolve(config: Option<&Path>, env: ConfigEnv<'_>) -> Result<Self, ConfigError> {
         let home = env.home.map(Path::new).filter(|p| p.is_absolute());
         let base = env
             .xdg_config_home
@@ -166,9 +176,8 @@ impl StartOptions {
             .filter(|dir| dir.is_dir())
             .ok_or(ConfigError::HomeUnavailable)?
             .to_owned();
-        let file = self
-            .config
-            .clone()
+        let file = config
+            .map(Path::to_owned)
             .unwrap_or_else(|| append(&root, b"tunnels.conf"));
         Ok(ConfigPaths {
             root,
@@ -187,6 +196,8 @@ fn append(directory: &Path, name: &[u8]) -> PathBuf {
 /// A syntax error. The entry point reports it with usage status 64.
 #[derive(Debug, Eq, PartialEq)]
 pub enum ParseError {
+    /// The route query requires one port and accepts only a config override.
+    InvalidEtRoute,
     /// A lifecycle subcommand that accepts no arguments received one.
     UnexpectedArguments(Action),
     /// `--profile` was not followed by a value.
@@ -226,6 +237,7 @@ impl fmt::Display for ParseError {
                 write!(f, "{} accepts no arguments", command.as_str())
             }
             Self::MissingProfile => write!(f, "{PROFILE} requires a value"),
+            Self::InvalidEtRoute => write!(f, "expected {ET_ROUTE} PORT [{CONFIG} FILE]"),
             Self::MissingConfig => write!(f, "{CONFIG} requires a value"),
             Self::UnknownOption(option) => {
                 write!(f, "{UNKNOWN_OPTION}{}", option.to_string_lossy())
@@ -247,6 +259,23 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, ParseE
             Some("-h" | "--help") => return Ok(Command::Print(Info::Help)),
             Some("--version") => return Ok(Command::Print(Info::Version)),
             Some("--driver-api-version") => return Ok(Command::Print(Info::DriverApiVersion)),
+            Some(ET_ROUTE) => {
+                let port = args
+                    .next()
+                    .and_then(|arg| Port::parse(arg.to_str()?))
+                    .ok_or(ParseError::InvalidEtRoute)?;
+                let file = match args.next() {
+                    None => None,
+                    Some(arg) if arg == CONFIG => {
+                        Some(args.next().ok_or(ParseError::MissingConfig)?.into())
+                    }
+                    _ => return Err(ParseError::InvalidEtRoute),
+                };
+                if args.next().is_some() {
+                    return Err(ParseError::InvalidEtRoute);
+                }
+                return Ok(Command::EtRoute(port, file));
+            }
             Some("start") => return parse_start(args),
             _ => {}
         }

@@ -495,11 +495,7 @@ impl Declarations {
 /// The path must be a regular file, not a symlink; callers that accept a
 /// managed symlink resolve and trust-check its target first.
 pub fn resolve(config: &Path, profile: &str) -> Result<ResolvedProfile, ConfigError> {
-    let not_regular = || ConfigError::NotRegularFile(config.to_owned());
-    let checked = fs::symlink_metadata(config)
-        .ok()
-        .filter(|m| m.file_type().is_file())
-        .ok_or_else(not_regular)?;
+    let checked = regular_file(config)?;
     // The file type is checked before the profile name, matching Bash's
     // diagnostic precedence.
     let selected = Identifier::parse(profile)
@@ -507,6 +503,23 @@ pub fn resolve(config: &Path, profile: &str) -> Result<ResolvedProfile, ConfigEr
     let bytes = read_checked(config, &checked)?;
     let declarations = parse(&bytes)?;
     resolve_declarations(&declarations, selected)
+}
+
+/// Resolve every profile from a single read so a query cannot mix versions.
+pub(crate) fn resolve_all(config: &Path) -> Result<Vec<ResolvedProfile>, ConfigError> {
+    let declarations = parse(&read_checked(config, &regular_file(config)?)?)?;
+    declarations
+        .profiles
+        .iter()
+        .map(|profile| resolve_declarations(&declarations, profile.name.clone()))
+        .collect()
+}
+
+fn regular_file(config: &Path) -> Result<fs::Metadata, ConfigError> {
+    fs::symlink_metadata(config)
+        .ok()
+        .filter(|m| m.file_type().is_file())
+        .ok_or_else(|| ConfigError::NotRegularFile(config.to_owned()))
 }
 
 /// Read the file that `checked` described, refusing a swapped path.

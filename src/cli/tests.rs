@@ -187,6 +187,7 @@ fn help_output_is_exact() {
         actual,
         br#"Usage:
   fwdports [start] [TARGET] [--profile NAME] [--config FILE] [--force]
+  fwdports --et-route PORT [--config FILE]
   fwdports status
   fwdports inspect
   fwdports stop

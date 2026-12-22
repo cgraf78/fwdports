@@ -40,40 +40,156 @@ pub fn probe_tcp(host: &str, port: u16) -> Probe {
     Probe::Failing
 }
 
-/// Run every `check` record in `manifest`, the bytes of a generation's
-/// manifest as its caller authenticated them (the controller holds them
-/// bound to the manifest digest), so a check never runs from a file that
-/// changed since it was verified.
-///
-/// Passing only when every check passes; [`Probe::Undeclared`] when the
-/// profile declares none. A malformed check record counts as failing
-/// rather than being skipped, so a profile cannot pass a check it never
-/// ran.
-pub fn probe_manifest(manifest: &[u8]) -> Probe {
-    probe_records(manifest, probe_tcp)
+/// A check that has failed this long without a pass is probed less often.
+/// Until then it keeps the quick cadence, so ordinary restarts and short
+/// outages are noticed at once.
+pub const BACKOFF_AFTER: Duration = Duration::from_secs(180);
+
+/// How often checks run once startup has ended.
+#[derive(Clone, Copy, Debug)]
+pub struct Pace {
+    /// The quickest period for a failing check, and where its backoff starts.
+    pub tick: Duration,
+    /// The period of a passing check, and the longest backoff.
+    pub interval: Duration,
 }
 
-/// [`probe_manifest`], with `probe` making each connection.
-fn probe_records(bytes: &[u8], probe: impl Fn(&str, u16) -> Probe) -> Probe {
-    let mut found = false;
-    let mut failed = false;
-    for line in records::lines(bytes) {
-        let [kind, _leg, check_kind, host, port, _label, extra] = records::fields::<7>(line);
-        if kind != keyword::CHECK.as_bytes() {
-            continue;
+/// A profile's checks and what each last observed.
+///
+/// Each check has its own schedule. A failing check is probed often, so that
+/// its recovery shows quickly, but that must not repeat the checks that pass:
+/// a passing check reaches the service behind the tunnel, and connecting and
+/// closing without logging in makes some servers (OpenSSH, for one) refuse
+/// everyone who shares that source address for a while.
+#[derive(Debug)]
+pub struct Checks(Vec<Check>);
+
+#[derive(Debug)]
+struct Check {
+    /// `None` for a malformed record, which fails without being probed.
+    target: Option<(String, Port)>,
+    state: State,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum State {
+    New,
+    Passing {
+        /// When the passing probe started.
+        at: Duration,
+    },
+    Failing {
+        /// When the first failure since the last pass started.
+        since: Duration,
+        /// The current backoff, zero until [`BACKOFF_AFTER`].
+        period: Duration,
+        /// No probe is due before this.
+        next: Duration,
+    },
+}
+
+impl Checks {
+    /// The `check` records in `manifest`, the bytes of a generation's
+    /// manifest as its caller authenticated them (the controller holds them
+    /// bound to the manifest digest), so a check never runs from a file that
+    /// changed since it was verified.
+    pub fn parse(manifest: &[u8]) -> Self {
+        let checks = records::lines(manifest).filter_map(|line| {
+            let [kind, _leg, check_kind, host, port, _label, extra] = records::fields::<7>(line);
+            (kind == keyword::CHECK.as_bytes()).then(|| Check {
+                target: target(check_kind, host, port, extra)
+                    .map(|(host, port)| (host.to_owned(), port)),
+                state: State::New,
+            })
+        });
+        Self(checks.collect())
+    }
+
+    /// Run the checks that are due at `now` and return the overall result.
+    /// `now` is monotonic, like every time here.
+    ///
+    /// Passing only when every check's latest result is a pass;
+    /// [`Probe::Undeclared`] when the profile declares none. A malformed
+    /// check record counts as failing rather than being skipped, so a profile
+    /// cannot pass a check it never ran.
+    pub fn run(&mut self, now: Duration, pace: Pace) -> Probe {
+        self.run_with(now, pace, probe_tcp)
+    }
+
+    /// [`Checks::run`], with `probe` making each connection.
+    pub(crate) fn run_with(
+        &mut self,
+        now: Duration,
+        pace: Pace,
+        probe: impl Fn(&str, u16) -> Probe,
+    ) -> Probe {
+        // Every due check runs even after one fails, so a slow check costs
+        // the same whatever its position.
+        for check in &mut self.0 {
+            if check.due(pace) > now {
+                continue;
+            }
+            let passed = check
+                .target
+                .as_ref()
+                .is_some_and(|(host, port)| probe(host, port.get()) == Probe::Passing);
+            check.state = check.state.after(passed, now, pace);
         }
-        found = true;
-        // Every check runs even after one fails, as Bash's loop did, so a
-        // slow check costs the same whatever its position.
-        match target(check_kind, host, port, extra) {
-            Some((host, port)) if probe(host, port.get()) == Probe::Passing => {}
-            _ => failed = true,
+        if self.0.is_empty() {
+            Probe::Undeclared
+        } else if self.failing() {
+            Probe::Failing
+        } else {
+            Probe::Passing
         }
     }
-    match (found, failed) {
-        (false, _) => Probe::Undeclared,
-        (true, true) => Probe::Failing,
-        (true, false) => Probe::Passing,
+
+    /// When the next check is due, or zero when nothing defers it.
+    pub fn due(&self, pace: Pace) -> Duration {
+        self.0
+            .iter()
+            .map(|check| check.due(pace))
+            .min()
+            .unwrap_or_default()
+    }
+
+    fn failing(&self) -> bool {
+        self.0
+            .iter()
+            .any(|check| matches!(check.state, State::Failing { .. }))
+    }
+}
+
+impl Check {
+    fn due(&self, pace: Pace) -> Duration {
+        match self.state {
+            State::New => Duration::ZERO,
+            State::Passing { at } => at.saturating_add(pace.interval),
+            State::Failing { next, .. } => next,
+        }
+    }
+}
+
+impl State {
+    /// The state after a probe that started at `now`.
+    fn after(self, passed: bool, now: Duration, pace: Pace) -> Self {
+        if passed {
+            return Self::Passing { at: now };
+        }
+        let (since, period) = match self {
+            Self::Failing { since, period, .. } => (since, period),
+            Self::New | Self::Passing { .. } => (now, Duration::ZERO),
+        };
+        let period = if now.saturating_sub(since) < BACKOFF_AFTER {
+            Duration::ZERO
+        } else {
+            period.max(pace.tick).saturating_mul(2).min(pace.interval)
+        };
+        Self::Failing {
+            since,
+            period,
+            next: now.saturating_add(period),
+        }
     }
 }
 

@@ -4,7 +4,7 @@
 use super::*;
 use crate::cli::{ConfigEnv, ConfigPaths, StartOptions};
 use crate::config::{self, FailurePolicy, Record, ResolvedProfile};
-use crate::controller::{Locked, Recovery, Status};
+use crate::controller::{Locked, Recovery, Status, report};
 use crate::driver::listeners::{self, Preflight, Tools};
 use crate::driver::{self, Commands, et, ports, ssh};
 use crate::fileio;
@@ -150,7 +150,10 @@ impl Start<'_> {
                     "a different profile or driver is already running; use --force",
                 ));
             }
-            let state = self.ctl.status()?;
+            let mut state = self.ctl.status()?;
+            if state == Status::Degraded && report::recovered(&active)? {
+                state = Status::Healthy;
+            }
             let profile = &self.desired.name;
             match state {
                 Status::Healthy | Status::LiveUnverified => {

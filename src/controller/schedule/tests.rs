@@ -45,7 +45,7 @@ fn simulate(
         let publish = match schedule.step(now, state) {
             Step::Probe => {
                 trace.probes.push(now);
-                schedule.record(now, probe(now), state)
+                schedule.record(now, probe(now), state, Duration::ZERO)
             }
             Step::Publish(result) => Some(result),
             Step::Wait => None,
@@ -214,7 +214,7 @@ fn a_probe_finishing_after_expiry_is_published_without_another_probe() {
     let mut schedule = Schedule::new(timing(secs(1), 5, 30));
     assert_eq!(schedule.step(4900 * MS, Probe::Unknown), Step::Probe);
     // A slow check started inside grace and finished after it.
-    let publish = schedule.record(5100 * MS, Probe::Failing, Probe::Unknown);
+    let publish = schedule.record(5100 * MS, Probe::Failing, Probe::Unknown, Duration::ZERO);
     assert_eq!(publish, Some(Probe::Failing));
     assert_eq!(schedule.step(5100 * MS, Probe::Failing), Step::Wait);
     assert_eq!(schedule.sleep(5100 * MS), secs(1));
@@ -229,14 +229,14 @@ fn a_slow_failing_probe_waits_at_least_as_long_as_it_took() {
     assert_eq!(schedule.step(Duration::ZERO, Probe::Unknown), Step::Probe);
     // A check to an unreachable host ran into its connect timeout.
     assert_eq!(
-        schedule.record(secs(10), Probe::Failing, Probe::Unknown),
+        schedule.record(secs(10), Probe::Failing, Probe::Unknown, Duration::ZERO),
         Some(Probe::Failing)
     );
     assert_eq!(schedule.step(19900 * MS, Probe::Failing), Step::Wait);
     assert_eq!(schedule.step(secs(20), Probe::Failing), Step::Probe);
     // A probe slower than the interval never pushes past the interval.
     assert_eq!(
-        schedule.record(secs(70), Probe::Failing, Probe::Failing),
+        schedule.record(secs(70), Probe::Failing, Probe::Failing, Duration::ZERO),
         None
     );
     assert_eq!(schedule.step(99900 * MS, Probe::Failing), Step::Wait);
@@ -248,7 +248,12 @@ fn unchanged_results_need_no_publication() {
     let mut schedule = Schedule::new(timing(secs(1), 0, 30));
     assert_eq!(schedule.step(Duration::ZERO, Probe::Passing), Step::Probe);
     assert_eq!(
-        schedule.record(Duration::ZERO, Probe::Passing, Probe::Passing),
+        schedule.record(
+            Duration::ZERO,
+            Probe::Passing,
+            Probe::Passing,
+            Duration::ZERO
+        ),
         None
     );
     assert_eq!(schedule.step(secs(1), Probe::Passing), Step::Wait);
@@ -259,7 +264,12 @@ fn an_unchanged_failure_is_probed_next_tick_without_publication() {
     let mut schedule = Schedule::new(timing(secs(1), 0, 30));
     assert_eq!(schedule.step(Duration::ZERO, Probe::Failing), Step::Probe);
     assert_eq!(
-        schedule.record(Duration::ZERO, Probe::Failing, Probe::Failing),
+        schedule.record(
+            Duration::ZERO,
+            Probe::Failing,
+            Probe::Failing,
+            Duration::ZERO
+        ),
         None
     );
     assert_eq!(schedule.step(secs(1), Probe::Failing), Step::Probe);
@@ -358,7 +368,12 @@ fn a_zero_tick_probes_on_every_wake_without_sleeping() {
     let mut schedule = Schedule::new(timing(Duration::ZERO, 5, 30));
     for _ in 0..3 {
         assert_eq!(schedule.step(Duration::ZERO, Probe::Unknown), Step::Probe);
-        schedule.record(Duration::ZERO, Probe::Failing, Probe::Unknown);
+        schedule.record(
+            Duration::ZERO,
+            Probe::Failing,
+            Probe::Unknown,
+            Duration::ZERO,
+        );
         assert_eq!(schedule.sleep(Duration::ZERO), Duration::ZERO);
     }
 }
@@ -368,8 +383,95 @@ fn huge_tick_counts_saturate() {
     let mut schedule = Schedule::new(timing(secs(1), u64::MAX, u64::MAX));
     assert_eq!(schedule.step(Duration::ZERO, Probe::Unknown), Step::Probe);
     assert_eq!(
-        schedule.record(Duration::ZERO, Probe::Failing, Probe::Unknown),
+        schedule.record(
+            Duration::ZERO,
+            Probe::Failing,
+            Probe::Unknown,
+            Duration::ZERO
+        ),
         None
     );
     assert_eq!(schedule.sleep(Duration::ZERO), 250 * MS);
+}
+
+#[test]
+fn a_failure_that_backs_off_waits_until_a_check_is_due() {
+    let mut schedule = Schedule::new(timing(secs(1), 0, 30));
+    assert_eq!(schedule.step(secs(200), Probe::Failing), Step::Probe);
+    schedule.record(secs(200), Probe::Failing, Probe::Failing, secs(208));
+    assert_eq!(schedule.step(secs(207), Probe::Failing), Step::Wait);
+    // It still wakes every tick to notice a stop.
+    assert_eq!(schedule.sleep(secs(201)), secs(1));
+    assert_eq!(schedule.step(secs(208), Probe::Failing), Step::Probe);
+    // Never longer than the interval.
+    schedule.record(secs(208), Probe::Failing, Probe::Failing, secs(900));
+    assert_eq!(schedule.step(secs(238), Probe::Failing), Step::Probe);
+}
+
+/// The times at which each port of a two-check profile is probed when the real
+/// schedule and checks run together. Port 2 fails during `outage`; publication
+/// fails while `locked` holds.
+fn paired(
+    end: Duration,
+    outage: std::ops::Range<Duration>,
+    locked: impl Fn(Duration) -> bool,
+) -> [Vec<Duration>; 2] {
+    let manifest = b"check\tweb\ttcp\t127.0.0.1\t1\tup\ncheck\tweb\ttcp\t127.0.0.1\t2\tdown\n";
+    let mut checks = crate::health::Checks::parse(manifest);
+    let seen = std::cell::RefCell::new([Vec::new(), Vec::new()]);
+    let mut schedule = Schedule::new(timing(secs(1), 5, 30));
+    let pace = schedule.pace();
+    let mut state = Probe::Unknown;
+    let mut now = Duration::ZERO;
+    while now <= end {
+        let publish = match schedule.step(now, state) {
+            Step::Probe => {
+                let result = checks.run_with(now, pace, |_, port| {
+                    seen.borrow_mut()[usize::from(port) - 1].push(now);
+                    if port == 2 && outage.contains(&now) {
+                        Probe::Failing
+                    } else {
+                        Probe::Passing
+                    }
+                });
+                schedule.record(now, result, state, checks.due(pace))
+            }
+            Step::Publish(result) => Some(result),
+            Step::Wait => None,
+        };
+        if let Some(result) = publish.filter(|_| !locked(now)) {
+            state = result;
+        }
+        now += schedule.sleep(now);
+    }
+    seen.into_inner()
+}
+
+#[test]
+fn a_recovery_does_not_postpone_the_checks_that_kept_passing() {
+    let [up, down] = paired(secs(130), secs(40)..secs(59), never);
+    let gaps = |times: &[Duration]| {
+        times
+            .windows(2)
+            .map(|pair| pair[1] - pair[0])
+            .max()
+            .unwrap()
+    };
+    assert!(gaps(&up) <= secs(31), "{up:?}");
+    assert!(gaps(&down) <= secs(31), "{down:?}");
+    assert!(up.len() <= 6, "{up:?}");
+}
+
+#[test]
+fn a_start_with_one_slow_leg_probes_the_other_once() {
+    let [up, down] = paired(secs(20), secs(0)..secs(1000), never);
+    assert_eq!(up, [Duration::ZERO]);
+    assert!(down.len() > 30, "{down:?}");
+}
+
+#[test]
+fn an_unpublished_pass_is_not_probed_again() {
+    let [up, down] = paired(secs(4), secs(0)..secs(0), |now| now < secs(4));
+    assert_eq!(up, [Duration::ZERO]);
+    assert_eq!(down, [Duration::ZERO]);
 }

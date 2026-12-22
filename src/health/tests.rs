@@ -5,12 +5,18 @@ use std::net::TcpListener;
 const HEADER: &str =
     "version\t1\ngeneration\tgeneration.example\ntarget\tnone\nprofile\tdemo\nleg\tweb\tssh\n";
 
+const PACE: Pace = Pace {
+    tick: Duration::from_secs(1),
+    interval: Duration::from_secs(30),
+};
+
 /// Run the manifest's checks, answering the Nth connection with
 /// `results[N]` (the last repeating), and return the outcome and the
 /// connections made.
 fn run(manifest: &str, results: &[Probe]) -> (Probe, Vec<(String, u16)>) {
     let calls = RefCell::new(Vec::new());
-    let outcome = probe_records(manifest.as_bytes(), |host, port| {
+    let mut checks = Checks::parse(manifest.as_bytes());
+    let outcome = checks.run_with(Duration::ZERO, PACE, |host, port| {
         let mut calls = calls.borrow_mut();
         calls.push((host.to_owned(), port));
         results[(calls.len() - 1).min(results.len() - 1)]
@@ -152,7 +158,7 @@ fn non_utf8_host_fails_without_probing() {
     let at = manifest.windows(4).position(|w| w == b"HOST").unwrap();
     manifest.splice(at..at + 4, [0xffu8, 0xfe]);
     let probed = RefCell::new(false);
-    let outcome = probe_records(&manifest, |_, _| {
+    let outcome = Checks::parse(&manifest).run_with(Duration::ZERO, PACE, |_, _| {
         *probed.borrow_mut() = true;
         Probe::Passing
     });
@@ -199,4 +205,62 @@ fn refused_port_fails() {
 #[test]
 fn unresolvable_host_fails() {
     assert_eq!(probe_tcp("host.invalid", 80), Probe::Failing);
+}
+
+// per-check schedule
+
+const TWO_CHECKS: &str = "check\tweb\ttcp\t127.0.0.1\t1\tup\n\
+                          check\tweb\ttcp\t127.0.0.1\t2\tdown\n";
+
+/// The seconds at which each port is probed when a round runs every second
+/// and port 2 passes only outside `outage`.
+fn rounds(end: u64, outage: std::ops::Range<u64>) -> [Vec<u64>; 2] {
+    let mut checks = Checks::parse(TWO_CHECKS.as_bytes());
+    let seen = RefCell::new([Vec::new(), Vec::new()]);
+    for second in 0..=end {
+        let now = Duration::from_secs(second);
+        if second > 0 && checks.due(PACE) > now {
+            continue;
+        }
+        checks.run_with(now, PACE, |_, port| {
+            seen.borrow_mut()[usize::from(port) - 1].push(second);
+            if port == 2 && outage.contains(&second) {
+                Probe::Failing
+            } else {
+                Probe::Passing
+            }
+        });
+    }
+    seen.into_inner()
+}
+
+#[test]
+fn a_failing_check_never_repeats_the_passing_one() {
+    let [passing, failing] = rounds(120, 0..1000);
+    assert_eq!(passing, [0, 30, 60, 90, 120]);
+    assert_eq!(failing, (0..=120).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_long_failure_backs_off_to_the_interval_after_three_minutes() {
+    let [passing, failing] = rounds(330, 0..1000);
+    let quick: Vec<_> = (0..=180).collect();
+    assert_eq!(failing[..181], quick[..]);
+    assert_eq!(failing[181..], [182, 186, 194, 210, 240, 270, 300, 330]);
+    // The passing check keeps its interval throughout.
+    assert_eq!(passing, (0..=11).map(|n| n * 30).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_pass_restores_the_quick_checks_for_the_next_failure() {
+    let mut checks = Checks::parse(check("web\ttcp\t127.0.0.1\t1\tup").as_bytes());
+    let mut at = |second, result| {
+        checks.run_with(Duration::from_secs(second), PACE, |_, _| result);
+        checks.due(PACE)
+    };
+    at(0, Probe::Failing);
+    assert_eq!(at(200, Probe::Failing), Duration::from_secs(202));
+    assert_eq!(at(202, Probe::Failing), Duration::from_secs(206));
+    assert_eq!(at(206, Probe::Passing), Duration::from_secs(236));
+    assert_eq!(at(236, Probe::Failing), Duration::from_secs(236));
 }

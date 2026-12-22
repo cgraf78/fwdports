@@ -23,8 +23,8 @@ pub fn status<D: ExternalDrivers + ?Sized>(
             all_live_from_batch,
         },
     ) = observe(ctx)?;
-    let mut report = Vec::new();
-    line(&mut report, format_args!("{}\n", state.as_str()))?;
+    let mut state = state;
+    let mut legs = Vec::new();
     let reportable = active.as_ref().filter(|_| {
         !matches!(
             state,
@@ -33,17 +33,56 @@ pub fn status<D: ExternalDrivers + ?Sized>(
     });
     if let Some(active) = reportable {
         let view = Manifest::parse(&manifest(active)?)?;
-        for leg in &view.legs {
-            let status = leg_status(ctx, active, leg, all_live_from_batch)?;
+        let failing = view.probe();
+        let mut worst = LegState::Live;
+        for (leg, failing) in view.legs.iter().zip(&failing) {
+            let LegStatus {
+                state: leg_state,
+                text: status,
+            } = leg_status(ctx, active, leg, failing, all_live_from_batch)?;
+            worst = worst.max(leg_state);
             line(
-                &mut report,
+                &mut legs,
                 format_args!("  {} [{}]: {status}\n", leg.name, leg.driver),
             )?;
         }
+        state = match worst {
+            LegState::Live => fresh(state, &view, &failing),
+            LegState::Unpublished => state,
+            // It ended after the overall state was read.
+            LegState::Down => Status::Down,
+        };
         same_active(ctx, active, "status")?;
     }
+    let mut report = Vec::new();
+    line(&mut report, format_args!("{}\n", state.as_str()))?;
+    report.extend(legs);
     output.write_all(&report).map_err(Error::Output)?;
     Ok(state)
+}
+
+/// The overall state, given the checks that just ran. The controller's last
+/// result can be up to an interval old, and must not contradict the legs
+/// printed below it. A failure during the startup grace stays unverified, as
+/// the controller also withholds it.
+fn fresh(state: Status, view: &Manifest, failing: &[Vec<&str>]) -> Status {
+    let checked = view.legs.iter().any(|leg| !leg.checks.is_empty());
+    let passed = failing.iter().all(Vec::is_empty);
+    match state {
+        Status::Healthy | Status::Degraded | Status::LiveUnverified if checked && passed => {
+            Status::Healthy
+        }
+        Status::Healthy if checked => Status::Degraded,
+        other => other,
+    }
+}
+
+/// Whether every check of a generation the controller last saw as degraded
+/// passes now. The controller can take up to an interval to notice a recovery,
+/// and `start` must not rebuild tunnels that work again.
+pub fn recovered(active: &Published) -> Result<bool, Error> {
+    let view = Manifest::parse(&manifest(active)?)?;
+    Ok(fresh(Status::Degraded, &view, &view.probe()) == Status::Healthy)
 }
 
 /// Render a human-readable inspection without changing the generation.
@@ -185,6 +224,39 @@ struct Check {
 }
 
 impl Manifest {
+    /// Run every check now and return each leg's failing labels. They run in
+    /// parallel, so several unreachable hosts take no longer than the slowest.
+    fn probe(&self) -> Vec<Vec<&str>> {
+        std::thread::scope(|scope| {
+            let legs: Vec<Vec<_>> = self
+                .legs
+                .iter()
+                .map(|leg| {
+                    leg.checks
+                        .iter()
+                        .map(|check| {
+                            let thread = std::thread::Builder::new();
+                            (check, thread.spawn_scoped(scope, || check.probe()).ok())
+                        })
+                        .collect()
+                })
+                .collect();
+            legs.into_iter()
+                .map(|checks| {
+                    checks
+                        .into_iter()
+                        .filter_map(|(check, probe)| {
+                            // Without a thread, probe here instead.
+                            let result = probe.map_or_else(|| Ok(check.probe()), |p| p.join());
+                            let passed = result.is_ok_and(|p| p == Probe::Passing);
+                            (!passed).then_some(check.label.as_str())
+                        })
+                        .collect()
+                })
+                .collect()
+        })
+    }
+
     fn parse(bytes: &[u8]) -> Result<Self, Error> {
         let mut profile = None;
         let mut legs: Vec<_> = legs(bytes)?
@@ -279,48 +351,74 @@ impl Check {
     }
 }
 
+/// Whether a leg's driver runs, from best to worst.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum LegState {
+    Live,
+    /// The generation never published a pane for it.
+    Unpublished,
+    Down,
+}
+
+/// One leg's line, and the state behind it.
+struct LegStatus {
+    state: LegState,
+    text: String,
+}
+
+impl LegStatus {
+    fn down(state: LegState, reason: &str) -> Self {
+        Self {
+            state,
+            text: format!("{} ({reason})", Status::Down.as_str()),
+        }
+    }
+
+    fn live(text: impl Into<String>) -> Self {
+        Self {
+            state: LegState::Live,
+            text: text.into(),
+        }
+    }
+}
+
 fn leg_status<D: ExternalDrivers + ?Sized>(
     ctx: &Controller<'_, D>,
     active: &Published,
     leg: &Leg,
+    failing: &[&str],
     live_from_batch: bool,
-) -> Result<String, Error> {
+) -> Result<LegStatus, Error> {
     if !live_from_batch {
         let path = leg.path(active);
         if !present(&path)? {
-            return Ok("down (no pane)".into());
+            return Ok(LegStatus::down(LegState::Unpublished, "no pane"));
         }
         let binding = bind(active, &path);
         match pane::verify(ctx.server, &System, &binding, ctx.trust).map_err(Error::Pane)? {
-            Liveness::Down => return Ok("down (pane exited)".into()),
+            Liveness::Down => return Ok(LegStatus::down(LegState::Down, "pane exited")),
             Liveness::Live if !driver::is_builtin(leg.driver.as_str()) => {
                 let pane = evidence::read(&binding, ctx.trust)
                     .map_err(Error::Evidence)?
                     .pane;
                 if ctx.external_liveness(leg.invocation(active), pane)? == DriverLiveness::Down {
-                    return Ok("down (driver-reported)".into());
+                    return Ok(LegStatus::down(LegState::Down, "driver-reported"));
                 }
             }
             Liveness::Live => {}
         }
     }
     if leg.checks.is_empty() {
-        return Ok(Status::LiveUnverified.as_str().into());
+        return Ok(LegStatus::live(Status::LiveUnverified.as_str()));
     }
-    let failing: Vec<_> = leg
-        .checks
-        .iter()
-        .filter(|check| check.probe() != Probe::Passing)
-        .map(|check| check.label.as_str())
-        .collect();
     if failing.is_empty() {
-        Ok(Status::Healthy.as_str().into())
+        Ok(LegStatus::live(Status::Healthy.as_str()))
     } else {
-        Ok(format!(
+        Ok(LegStatus::live(format!(
             "{} (failing: {})",
             Status::Degraded.as_str(),
             failing.join(", ")
-        ))
+        )))
     }
 }
 

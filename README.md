@@ -146,6 +146,13 @@ down
   db [ssh]: degraded (failing: db-listener)
 ```
 
+An `et` or `ettun` leg whose session ended for good, for example because its ET
+server rebooted, starts a new session by itself. Until that works it shows
+`restarting (restart N)`, and the overall state is `degraded`. The other legs
+keep running. OpenSSH never asks for a password, a passphrase or a security key
+touch in a restart. If a login needs one, the leg ends after several attempts,
+and `fwdports start` starts it with you there. See [the design](docs/design.md#restarting-an-ended-session).
+
 Scripts that only need the overall state can read the first line. For deeper
 diagnosis, `fwdports inspect` authenticates the active
 generation and reports the overall state, controller and transport pane/window
@@ -208,7 +215,9 @@ port. The immutable launch gate pins that allocation, so concurrently started
 legs cannot select overlapping generated relay/control palettes. Adapters that
 declare `single-invocation-v1` are also pinned to one invocation; an external
 authenticated collision then asks the owning command to restart instead of
-repeating adapter authentication.
+repeating adapter authentication. An adapter that never prompts when
+`ETTUN_UNATTENDED=1` is set, and exits 78 if it would have to, may declare
+`unattended-restart-v1`; only then does its leg restart an ended session.
 See the exact transport limits in [the design contract](docs/design.md).
 Additional drivers are trusted, single-file executables under
 `${XDG_CONFIG_HOME:-$HOME/.config}/fwdports/drivers.d/`. Their versioned argv

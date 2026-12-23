@@ -163,10 +163,12 @@ pub fn prepare(
             "expected an absolute, real directory",
         )));
     }
-    let engine = dependencies::engine(&commands.engine, ctx).map_err(Error::Resolve)?;
+    let (engine, contracts) =
+        dependencies::engine(&commands.engine, ctx).map_err(Error::Resolve)?;
     engine
         .publish(&runtime.join(files::SOURCE))
         .map_err(|e| Error::Publish(files::SOURCE, e))?;
+    publish(runtime, files::ENGINE_CAPABILITIES, contracts.bytes())?;
     let route = route(request)?;
     publish(
         runtime,

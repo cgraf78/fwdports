@@ -30,7 +30,8 @@ fail-closed differences.
   ordinary migration is to stop it with the old command before switching.
 - The `ettun` driver checks the engine's three help markers (`Usage:`,
   `ettun VIA [--jump-host JUMP_HOST]`, and
-  `Provider contract: remote-port-slot-v1`). An adapter must pass
+  `Provider contract: remote-port-slot-v1`). A fourth,
+  `Provider contract: session-restart-v1`, is optional. An adapter must pass
   `--fwdports-validate`; the driver's `--ettun-capabilities` query requires
   `connect-v2` for reverse routes but permits absent capabilities for local-only
   routes. The ettun repository documents its side of this contract.

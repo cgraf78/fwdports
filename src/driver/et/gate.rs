@@ -289,6 +289,25 @@ impl std::error::Error for ShimError {}
 /// relay call `ENDPOINT COMMAND`. Any other shape fails closed rather
 /// than being guessed into a route.
 pub fn shim(runtime: &Path, args: &[OsString]) -> Result<Command, ShimError> {
+    let Bootstrap { ssh, args, .. } = bootstrap(runtime, args)?;
+    let mut command = Command::new(ssh);
+    crate::driver::private_umask(&mut command).args(args);
+    Ok(command)
+}
+
+/// One bootstrap call that passed its gate.
+pub(super) struct Bootstrap {
+    /// The pinned OpenSSH client.
+    pub ssh: PathBuf,
+    /// The arguments the gate checked, with the destination and the remote
+    /// command last.
+    pub args: Vec<OsString>,
+    /// The jump endpoint, if this call goes through one with `-J`.
+    pub jump: Option<String>,
+}
+
+/// Check one bootstrap call; see [`shim`].
+pub(super) fn bootstrap(runtime: &Path, args: &[OsString]) -> Result<Bootstrap, ShimError> {
     let runtime = fs::canonicalize(runtime).map_err(|_| ShimError::Generation)?;
     let target = read_text(&runtime.join(files::TARGET)).ok_or(ShimError::Generation)?;
     let target = target.trim_end_matches('\n');
@@ -338,8 +357,15 @@ pub fn shim(runtime: &Path, args: &[OsString]) -> Result<Command, ShimError> {
     };
     let mut gated = hardened;
     gated.extend_from_slice(args);
-    ssh_gate::command(&runtime.join(gate), &gated).map_err(ShimError::Ssh)
+    let ssh = ssh_gate::check(&runtime.join(gate), &gated).map_err(ShimError::Ssh)?;
+    Ok(Bootstrap {
+        ssh,
+        args: gated,
+        jump: route
+            .filter(|_| gate == files::BOOTSTRAP_GATE)
+            .map(|route| route.jump_endpoint),
+    })
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

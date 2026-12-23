@@ -120,6 +120,13 @@ requires the resulting `--jumphost` value to match the same prepared plan. The
 jump must itself be direct and use its default SSH port; `ProxyCommand`, nested
 routes, and multi-hop lists remain rejected.
 
+A restart after a session ended runs with nobody at the terminal. The shim
+checks the unchanged arguments against the same gates and only then adds
+options that stop OpenSSH from prompting, so these options cannot hide drift.
+They exclude security-key algorithms. No refused launch ever runs, but a leg
+tries again until 20 launches in a row were refused by a gate or the server,
+instead of filling a server's log for ever.
+
 ## ettun consistency
 
 The ettun built-in records canonical identities and SHA-256 digests for the
@@ -137,7 +144,8 @@ All legs validate before any such call, and all calls finish before tmux can
 start. The gate also removes ambient transport and client-identity overrides
 that are absent from the manifest, replaces any ambient remote-port slot with
 the generation-assigned value, pins an authenticated single-invocation adapter
-assertion, and keeps temporary state beneath the generation. Distinct slots are
+assertion, turns on session restarts only for a transport that cannot prompt,
+and keeps temporary state beneath the generation. Distinct slots are
 allocated without replacement and exclude declared route endpoint residues;
 malformed or missing slot evidence fails closed before the engine runs. Only
 loopback-bound local and reverse forwards are accepted by this built-in.

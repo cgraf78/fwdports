@@ -3,6 +3,7 @@ use crate::config::{Identifier, ResolvedProfile, resolve};
 use crate::runtime::test_fixture::private_dir;
 use crate::test_support::test_dir;
 use std::fs;
+use std::path::PathBuf;
 
 #[test]
 fn a_legacy_adapter_can_only_supply_local_routes() {
@@ -25,11 +26,16 @@ fn adapter_probes_get_eof_without_ambient_provider_state() {
     use crate::driver::tests::Bin;
     crate::isolated_test!(adapter_probes_get_eof_without_ambient_provider_state, {
         // SAFETY: isolated_test runs this case in a separate process.
-        unsafe { std::env::set_var("ETTUN_REMOTE_PORT_SLOT_V1", "818") };
+        unsafe {
+            std::env::set_var("ETTUN_REMOTE_PORT_SLOT_V1", "818");
+            std::env::set_var("ETTUN_SESSION_RESTART_V1", "/ambient");
+            std::env::set_var("ETTUN_UNATTENDED", "1");
+        }
         let bin = Bin::new("ettun-adapter-probes");
         let command = bin.script(
             "adapter",
-            "test -z \"$ETTUN_REMOTE_PORT_SLOT_V1\" || exit 70\n\
+            "test -z \"$ETTUN_REMOTE_PORT_SLOT_V1$ETTUN_SESSION_RESTART_V1$ETTUN_UNATTENDED\" \
+             || exit 70\n\
              if read -r input; then exit 71; fi\n\
              case $1 in --fwdports-validate) exit 0 ;; \
              --ettun-capabilities) printf '%s\\n' connect-v2 single-invocation-v1 ;; \
@@ -436,4 +442,76 @@ fn unsafe_and_ambiguous_routes_are_refused_at_preparation() {
             error
         );
     }
+}
+
+/// The restart record path that the gate gives an engine which prints
+/// `contract` and an adapter with these capabilities.
+fn restart_record(name: &str, contract: &str, capabilities: &str) -> (PathBuf, Option<PathBuf>) {
+    use super::{dependencies, prepare};
+    use crate::driver::listeners::{Preflight, Tools};
+    use crate::driver::{Commands, tests::Bin};
+
+    let bin = Bin::new(name);
+    let engine = bin.script(
+        "engine",
+        &format!(
+            "printf '%s\\n' 'Usage: ettun VIA LOCAL_PORT TARGET TARGET_PORT' \
+             'Provider contract: remote-port-slot-v1' '{contract}' \
+             'ettun VIA [--jump-host JUMP_HOST]'\n"
+        ),
+    );
+    let adapter = bin.script(
+        "adapter",
+        &format!(
+            "case $1 in --fwdports-validate) ;; \
+             --ettun-capabilities) printf '%s\\n' {capabilities} ;; *) exit 64 ;; esac\n"
+        ),
+    );
+    let runtime = private_dir(&bin.root.join("leg"));
+    let profile = profile(&format!(
+        "{REMOTE}set relay transport {}\n",
+        adapter.display()
+    ));
+    prepare::prepare(
+        prepare::Request {
+            records: &profile.records,
+            leg: &Identifier::parse("relay").unwrap(),
+            override_host: None,
+        },
+        &crate::digest::sha256(b"manifest"),
+        &runtime,
+        &dependencies::Commands {
+            engine: engine.into(),
+            et: crate::driver::et::Selection::Explicit("unused-missing-et".into()),
+        },
+        &Commands::from_env(),
+        &bin.ctx,
+        Preflight {
+            tools: &Tools::from_env(&bin.ctx),
+            clear: None,
+        },
+    )
+    .unwrap();
+    let command = super::gate::launch(&runtime).unwrap();
+    let record = command
+        .get_envs()
+        .find(|(key, _)| *key == dependencies::SESSION_RESTART_ENV)
+        .and_then(|(_, value)| value.map(PathBuf::from));
+    (runtime, record)
+}
+
+#[test]
+fn sessions_restart_only_if_the_engine_and_the_adapter_support_it() {
+    let contract = "Provider contract: session-restart-v1";
+    let able = "connect-v2 unattended-restart-v1";
+    let (runtime, record) = restart_record("ettun-restart-both", contract, able);
+    assert_eq!(
+        record,
+        Some(runtime.join(crate::driver::restart::RECORD)),
+        "both"
+    );
+    let (_, record) = restart_record("ettun-restart-old-engine", "", able);
+    assert_eq!(record, None, "an engine without the contract");
+    let (_, record) = restart_record("ettun-restart-old-adapter", contract, "connect-v2");
+    assert_eq!(record, None, "an adapter that could prompt");
 }

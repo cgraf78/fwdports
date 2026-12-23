@@ -37,6 +37,10 @@ case "${1-}" in
   -V) printf 'OpenSSH_9.9p1\n' >&2; exit 0 ;;
   -G) printf 'hostname edge\nuser example\nport 22\nforwardagent no\n'; exit 0 ;;
 esac
+if [ -n "${TRACE_LOGIN-}" ]; then
+  printf '%s\n' "$@" > "$TRACE_ROOT/login"
+  exit "$TRACE_LOGIN"
+fi
 printf '%s\n' "$$" > "$TRACE_ROOT/ssh.pid"
 printf '%s\n' "$@" > "$TRACE_ROOT/.ssh"
 mv "$TRACE_ROOT/.ssh" "$TRACE_ROOT/ssh.out"
@@ -448,6 +452,26 @@ fn stock_et_uses_its_generation_environment_and_hardened_ssh_shim() {
         ],
     );
     assert_et_ssh(&f.trace("ssh"), "echo direct-bootstrap");
+
+    // The published shim again, as a restarted ET client would call it.
+    let record = runtime.join("session-restarts");
+    let login = |status: &str, unattended: &str| {
+        fs::write(&record, "restarting\t1\n").unwrap();
+        let done = f
+            .command(&runtime.join("et-bin/ssh"))
+            .args(["example@edge", "echo again"])
+            .env("TRACE_LOGIN", status)
+            .env("ETTUN_UNATTENDED", unattended)
+            .status()
+            .unwrap();
+        assert_eq!(done.code().unwrap().to_string(), status);
+        fs::read_to_string(f.root.join("login")).unwrap()
+    };
+    assert!(login("255", "1").starts_with("-o\nBatchMode=yes\n"));
+    assert!(record.exists(), "still restarting");
+    login("0", "1");
+    assert!(!record.exists(), "connected");
+    assert!(!login("0", "").contains("BatchMode"));
     f.stop(&runtime);
 }
 

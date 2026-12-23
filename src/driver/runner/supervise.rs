@@ -4,17 +4,21 @@
 //! runner need not poll for the lifetime of every healthy forwarding leg.
 
 use super::SOFTWARE;
+use crate::driver::restart;
 use crate::health;
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::Path;
 use std::process::{Child, Command, ExitStatus};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
-const DRIFT: i32 = 78;
-const STABLE: Duration = Duration::from_secs(60);
+/// `EX_CONFIG`: a gate refused, so another launch would fail the same way.
+pub(super) const DRIFT: i32 = 78;
+/// A launch that lasted this long worked, so its end is a new failure.
+pub(super) const STABLE: Duration = Duration::from_secs(60);
 const SIGNALS: [libc::c_int; 4] = [libc::SIGHUP, libc::SIGINT, libc::SIGTERM, libc::SIGCHLD];
 
 static STOP: AtomicI32 = AtomicI32::new(0);
@@ -163,18 +167,49 @@ unsafe fn errno_address() -> *mut libc::c_int {
     }
 }
 
-/// Run a driver that needs supervision, optionally retrying direct OpenSSH.
+/// When to launch a driver again after it ends. A gate's refusal is always
+/// final.
+#[derive(Clone, Copy)]
+pub(super) enum Retry<'a> {
+    /// The driver retries by itself.
+    Never,
+    /// OpenSSH, which runs without a terminal and never prompts.
+    Always,
+    /// Only once a session has worked for `after`, so that a leg which never
+    /// did still fails at once. Later launches are unattended.
+    Ended {
+        /// The leg runtime, which holds the restart record.
+        runtime: &'a Path,
+        /// [`STABLE`], except in tests.
+        after: Duration,
+    },
+}
+
+/// Run a driver that needs supervision. `new_command` is told whether nobody
+/// watches the launch.
 /// A stop during spawn or retry is retained even when no child PID is known.
-pub(super) fn run(retry: bool, new_command: impl Fn() -> io::Result<Command>) -> i32 {
+pub(super) fn run(retry: Retry<'_>, new_command: impl Fn(bool) -> io::Result<Command>) -> i32 {
+    let status = supervise(retry, new_command);
+    if let Retry::Ended { runtime, .. } = retry {
+        restart::clear(runtime);
+    }
+    status
+}
+
+fn supervise(retry: Retry<'_>, new_command: impl Fn(bool) -> io::Result<Command>) -> i32 {
     let Ok(mut wake) = Wake::open() else {
         return SOFTWARE;
     };
     let mut failures = 0u32;
+    let mut restarts = 0u32;
     loop {
         if wake.stop() != 0 {
             return 128 + wake.stop();
         }
-        let Ok(mut command) = new_command() else {
+        if let Retry::Ended { runtime, .. } = retry {
+            restart::launching(runtime);
+        }
+        let Ok(mut command) = new_command(restarts > 0) else {
             return SOFTWARE;
         };
         let start = Instant::now();
@@ -213,10 +248,24 @@ pub(super) fn run(retry: bool, new_command: impl Fn() -> io::Result<Command>) ->
         if wake.stop() != 0 {
             return 128 + wake.stop();
         }
-        if !retry || status == DRIFT {
+        let stable = match retry {
+            Retry::Ended { runtime, after } => restart::worked_for(runtime) >= after,
+            _ => start.elapsed() >= STABLE,
+        };
+        let again = match retry {
+            Retry::Never => false,
+            Retry::Always => true,
+            Retry::Ended { .. } => stable || restarts > 0,
+        };
+        if !again || status == DRIFT {
             return status;
         }
-        failures = if start.elapsed() >= STABLE {
+        if let Retry::Ended { runtime, .. } = retry {
+            restarts = restarts.saturating_add(1);
+            eprintln!("fwdports: the session ended; restarting it (restart {restarts})");
+            restart::publish(runtime, restarts);
+        }
+        failures = if stable {
             0
         } else {
             failures.saturating_add(1)

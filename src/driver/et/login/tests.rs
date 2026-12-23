@@ -180,8 +180,14 @@ fn refused_logins_count_and_other_failures_do_not() {
     ] {
         assert_refusal(name, &format!("echo '{text}' >&2; exit 255"), 255, true);
     }
-    // A key that asks by itself runs into the time limit.
-    assert_refusal("et-login-timeout", "kill -ALRM $$; sleep 9", 142, true);
+    // A key that asks by itself runs into the time limit. Android's shell
+    // catches this signal, so signal the program that replaces the shell.
+    assert_refusal(
+        "et-login-timeout",
+        "while kill -ALRM $$ 2>/dev/null; do sleep 0.2; done & exec sleep 30",
+        142,
+        true,
+    );
     assert_refusal(
         "et-login-unreachable",
         "echo 'connect to host h port 22: Connection refused' >&2; exit 255",

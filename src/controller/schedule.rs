@@ -11,9 +11,12 @@
 //! flapping through `degraded`. While the latest result is failing, it
 //! probes again a tick after the last probe (or after as long as that probe
 //! took, up to the interval) rather than an interval later, so a tunnel that comes up after
-//! grace, or recovers later, is reported `healthy` within about a tick.
+//! grace, or recovers later, is reported `healthy` within about a tick. A
+//! check that keeps failing for minutes backs off up to the interval; see
+//! [`crate::health::Checks`], which decides what each probe actually runs.
 
 use super::startup::HealthTiming;
+use crate::health::Pace;
 use crate::runtime::control::Probe;
 use std::time::Duration;
 
@@ -62,6 +65,8 @@ pub(super) struct Schedule {
     started: Duration,
     /// How long the latest probe took.
     took: Duration,
+    /// Elapsed time before which no check is due.
+    due: Duration,
 }
 
 impl Schedule {
@@ -83,6 +88,15 @@ impl Schedule {
             failing: false,
             started: Duration::ZERO,
             took: Duration::ZERO,
+            due: Duration::ZERO,
+        }
+    }
+
+    /// The cadence that individual checks follow after startup.
+    pub(super) fn pace(&self) -> Pace {
+        Pace {
+            tick: self.tick,
+            interval: self.interval,
         }
     }
 
@@ -107,17 +121,19 @@ impl Schedule {
     }
 
     /// Record a probe result that finished at `now`, and return the result
-    /// to publish, if any.
+    /// to publish, if any. No check is `due` again before that time.
     pub(super) fn record(
         &mut self,
         now: Duration,
         result: Probe,
         published: Probe,
+        due: Duration,
     ) -> Option<Probe> {
         // A failure that finishes inside grace is withheld. One finishing
         // at or after expiry is the latest result and is published at once.
         self.failing = result == Probe::Failing;
         self.took = now.saturating_sub(self.started);
+        self.due = due;
         let withheld = !self.steady && self.failing && now < self.grace;
         if !self.steady && (now >= self.grace || (result == published && conclusive(result))) {
             self.settle(now);
@@ -150,7 +166,7 @@ impl Schedule {
     /// The probe period at `now` before the next probe is scheduled.
     fn cadence(&self, now: Duration) -> Duration {
         if self.steady {
-            self.steady_period()
+            self.steady_period(now)
         } else if now < self.ceiling {
             self.fast
         } else {
@@ -163,11 +179,17 @@ impl Schedule {
     /// loopback check is refused at once, but a `tcp` check to an
     /// unreachable host can take up to the connect timeout per address, so
     /// the period is at least as long as that probe took, keeping such
-    /// checks from running back to back. It never exceeds the interval, and
-    /// an unchanged result takes no lock.
-    fn steady_period(&self) -> Duration {
+    /// checks from running back to back. Once every failing check backs off,
+    /// it lasts until one is due. While everything passes, it also ends when
+    /// the oldest pass is an interval old, which is sooner than an interval
+    /// after a recovery. It never exceeds the interval, and an unchanged
+    /// result takes no lock.
+    fn steady_period(&self, now: Duration) -> Duration {
+        let due = self.due.saturating_sub(now);
         if self.failing {
-            self.tick.max(self.took).min(self.interval)
+            self.tick.max(self.took).max(due).min(self.interval)
+        } else if !due.is_zero() {
+            due.min(self.interval)
         } else {
             self.interval
         }
@@ -176,7 +198,7 @@ impl Schedule {
     /// End startup; the steady period runs from this moment.
     fn settle(&mut self, now: Duration) {
         self.steady = true;
-        self.next = now.saturating_add(self.steady_period());
+        self.next = now.saturating_add(self.steady_period(now));
     }
 }
 

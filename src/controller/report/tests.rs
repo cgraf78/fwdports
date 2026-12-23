@@ -3,6 +3,7 @@ use crate::controller::tests::{activate_for, create_pane, pending_of, pin_fixtur
 use crate::runtime::test_fixture::Fixture;
 use crate::tmux::test_server::TestServer;
 use std::net::TcpListener;
+use std::time::{Duration, Instant};
 
 #[test]
 fn stopped_status_and_inspection_use_separate_stable_formats() {
@@ -43,6 +44,57 @@ fn status_includes_current_probe_results_even_when_overall_is_published() {
     assert_eq!(
         output,
         b"degraded\n  web [ssh]: healthy\n  missing [ssh]: down (no pane)\n"
+    );
+}
+
+#[test]
+fn overall_status_follows_the_checks_it_just_ran() {
+    let fixture = Fixture::new("report-fresh");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let profile = format!(
+        "version\t1\nprofile\tdemo\nleg\tweb\tssh\ncheck\tweb\ttcp\t127.0.0.1\t{port}\tendpoint\n"
+    );
+    let published = pending_of(&fixture, &profile);
+    pin_fixture(&published);
+    let tmux = TestServer::new("report-fresh");
+    let name = Identifier::parse("fwdports").unwrap();
+    create_pane(&fixture, &tmux, &published, &name, None, "web");
+    activate_for(&published, &fixture, Probe::Failing);
+    let report = |expected: Status, text: &str| {
+        let mut output = Vec::new();
+        assert_eq!(
+            status(&scene(&fixture, &tmux.server, &name), &mut output).unwrap(),
+            expected
+        );
+        assert_eq!(String::from_utf8(output).unwrap(), text);
+    };
+    // The controller has not noticed the recovery yet.
+    report(Status::Healthy, "healthy\n  web [ssh]: healthy\n");
+    // Reading status changes nothing that the controller owns.
+    let recorded = || read_control(&published, &fixture.ctx).unwrap().probe;
+    assert_eq!(recorded(), Probe::Failing);
+
+    assert!(recovered(&published).unwrap());
+
+    // Nor has it noticed this outage.
+    drop(listener);
+    // A child that another test is spawning can hold the listener until exec.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while recovered(&published).unwrap() {
+        assert!(Instant::now() < deadline, "the closed port still accepts");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    activate_for(&published, &fixture, Probe::Passing);
+    report(
+        Status::Degraded,
+        "degraded\n  web [ssh]: degraded (failing: endpoint)\n",
+    );
+    // During the startup grace a failure is not conclusive.
+    activate_for(&published, &fixture, Probe::Unknown);
+    report(
+        Status::LiveUnverified,
+        "live/unverified\n  web [ssh]: degraded (failing: endpoint)\n",
     );
 }
 

@@ -353,7 +353,7 @@ fn health_drops_telemetry_while_lifecycle_lock_is_held_and_publishes_after_relea
     });
     let expiry = Duration::from_secs(5);
     assert_eq!(schedule.step(expiry, Probe::Unknown), Step::Probe);
-    let failing = schedule.record(expiry, Probe::Failing, Probe::Unknown);
+    let failing = schedule.record(expiry, Probe::Failing, Probe::Unknown, Duration::ZERO);
     assert_eq!(failing, Some(Probe::Failing));
 
     let held = lock::acquire(&fixture.root, &fixture.ctx).unwrap();

@@ -262,10 +262,14 @@ leg:
   leg's pane is dead, its external driver reports it not live, or no pane was
   published.
 
-Leg checks are point-in-time local TCP connects like `inspect`'s, so a leg can
-briefly disagree with the controller-published overall token.
+Leg checks are point-in-time local TCP connects like `inspect`'s. `status` runs
+them itself, in parallel, and while every leg is live the overall token follows
+what it just saw rather than the controller's last result. Failures during the
+startup grace keep `live/unverified`. Reading status never changes the
+controller's result or schedule.
 
-`inspect` is the human-readable companion: it authenticates the active pointer
+`inspect` is the human-readable companion; its overall state is the
+controller's last result: it authenticates the active pointer
 and manifest before emitting a report, then shows controller and leg tmux
 identities, supervisor or driver-reported liveness, standard forwards, and a
 bounded point-in-time result for every normalized check. A configured check is
@@ -284,7 +288,8 @@ external driver owns retry policy inside its foreground `run` process.
 
 The controller observes configured service checks and publishes status; it does
 not mutate transport panes in the background. Published probe results still
-decide what an explicit matching `start` keeps or rebuilds: it retains a live
+decide what an explicit matching `start` keeps or rebuilds, except that one
+whose checks have all recovered since counts as healthy: it retains a live
 healthy or unchecked (`live/unverified`) generation, including one still in
 its startup grace. It also retains a still-live degraded generation only when
 every declared leg uses `preserve`. Otherwise, or when a pane/controller is
@@ -305,10 +310,16 @@ later failure is published at once. A fresh probe at grace expiry publishes the 
 that, probes run every interval (30 ticks by default) from that moment, except
 that while the latest probe fails, the next one runs a tick after it finishes,
 or as long as that probe took if longer (up to the interval), so a slow check
-to an unreachable host never runs back to back. A connection that comes up
-after grace, or recovers from an outage, then reports `healthy` within about a
-tick rather than an interval; the first passing probe restores the interval
-from that probe. A
+to an unreachable host never runs back to back. Each check keeps its own
+schedule: a check that passes runs once per interval even while another one
+fails, because every connection it makes reaches the service behind the tunnel,
+and some servers penalize sources that connect without logging in. A connection
+that comes up after grace, or recovers from an outage, then reports `healthy`
+within about a tick rather than an interval; its first passing probe restores
+its interval from that probe. A check that has failed for three minutes without
+a pass backs off from two ticks, doubling to the interval, so a recovery after a
+long outage can take up to an interval to be reported. `status` and `start` do
+not wait for that: they run the checks themselves. A
 result the controller could not publish because a lifecycle command held the
 lock is retried at the fast cadence until it reads back. The controller never
 waits for the lock; foreground commands retry a busy lock for about 250 ms, so

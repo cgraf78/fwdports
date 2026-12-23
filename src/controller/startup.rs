@@ -4,7 +4,7 @@
 
 use super::schedule::{Schedule, Step};
 use super::*;
-use crate::health;
+use crate::health::Checks;
 use crate::process::StartIdentity;
 use crate::trust::{self, NodeRole};
 use std::num::NonZeroU64;
@@ -358,8 +358,9 @@ pub fn run(
     // Grace and every probe deadline are monotonic time from this moment.
     let activation = Instant::now();
     println!("{ACTIVATED}");
-    let manifest = manifest(published)?;
+    let mut checks = Checks::parse(&manifest(published)?);
     let mut schedule = Schedule::new(timing);
+    let pace = schedule.pace();
     loop {
         let Ok(active) = pointer::read(root, PointerKind::Active, trust) else {
             return Ok(());
@@ -381,8 +382,8 @@ pub fn run(
         // stop. The schedule skips the lock for unchanged telemetry.
         let publish = match schedule.step(activation.elapsed(), state.probe) {
             Step::Probe => {
-                let probe = health::probe_manifest(&manifest);
-                schedule.record(activation.elapsed(), probe, state.probe)
+                let probe = checks.run(activation.elapsed(), pace);
+                schedule.record(activation.elapsed(), probe, state.probe, checks.due(pace))
             }
             Step::Publish(probe) => Some(probe),
             Step::Wait => None,

@@ -3,6 +3,7 @@
 
 use crate::digest::{self, Sha256};
 use crate::driver::et;
+use crate::driver::restart;
 use crate::driver::{LocateError, locate, record, run_captured};
 use crate::executable::{self, SearchEnv};
 use crate::fileio::{self, PublishError};
@@ -17,6 +18,11 @@ use std::process::{Command, Stdio};
 pub const CONNECT_V2: &str = "connect-v2";
 /// The adapter can share one transport invocation across the route.
 pub const SINGLE_INVOCATION: &str = "single-invocation-v1";
+/// The adapter never prompts, and exits 78 if it would have to, when
+/// [`restart::UNATTENDED_ENV`] is set.
+pub const UNATTENDED_RESTART: &str = "unattended-restart-v1";
+/// The engine can restart a session that ended.
+pub const SESSION_RESTART: &str = "session-restart-v1";
 /// Environment key selecting a non-default engine.
 pub const ENGINE_COMMAND_ENV: &str = "FWDPORTS_ETTUN_COMMAND";
 /// Environment key selecting a non-default stock ET client for ettun.
@@ -33,6 +39,9 @@ pub const CLIENT_ID_ENV: &str = "ETTUN_CLIENT_ID";
 pub const SLOT_ENV: &str = "ETTUN_REMOTE_PORT_SLOT_V1";
 /// Single-invocation agreement between fwdports, the adapter, and ettun.
 pub const SINGLE_INVOCATION_ENV: &str = "ETTUN_TRANSPORT_SINGLE_INVOCATION_V1";
+
+/// Turns on [`SESSION_RESTART`], and names the engine's restart record.
+pub const SESSION_RESTART_ENV: &str = "ETTUN_SESSION_RESTART_V1";
 
 const VALIDATE: &str = "--fwdports-validate";
 const CAPABILITIES: &str = "--ettun-capabilities";
@@ -275,6 +284,8 @@ pub(super) fn scrub(command: &mut Command) -> &mut Command {
         BOOTSTRAP_TIMEOUT_ENV,
         SLOT_ENV,
         SINGLE_INVOCATION_ENV,
+        SESSION_RESTART_ENV,
+        restart::UNATTENDED_ENV,
     ] {
         command.env_remove(name);
     }
@@ -327,7 +338,11 @@ pub fn adapter(
 
 /// Vet the provider executable and check the exact help contracts used by
 /// the fwdports engine boundary and its remaining external dependencies.
-pub fn engine(requested: &OsStr, ctx: &TrustContext) -> Result<Pinned, ResolveError> {
+/// Also report the optional contracts it offers.
+pub fn engine(
+    requested: &OsStr,
+    ctx: &TrustContext,
+) -> Result<(Pinned, Capabilities), ResolveError> {
     pin(requested, Source::Engine, ctx, |path| {
         let output = run_captured(path, ["--help"]).map_err(|_| ResolveError::Help)?;
         if !output.status.success() {
@@ -367,9 +382,14 @@ pub fn engine(requested: &OsStr, ctx: &TrustContext) -> Result<Pinned, ResolveEr
             executable::find_in_path(OsStr::new(name), &env)
                 .map_err(|_| ResolveError::LocalDependency(name))?;
         }
-        Ok(())
+        let contract = format!("Provider contract: {SESSION_RESTART}");
+        let restarts = help.lines().any(|line| line.trim() == contract);
+        Ok(Capabilities(if restarts {
+            vec![SESSION_RESTART.to_owned()]
+        } else {
+            Vec::new()
+        }))
     })
-    .map(|(program, ())| program)
 }
 
 fn pin<T>(

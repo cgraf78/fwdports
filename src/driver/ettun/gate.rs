@@ -3,8 +3,8 @@
 
 use super::argv::{JUMP, LOCAL, REVERSE, host_token, jump_host};
 use super::dependencies::{
-    self, CONNECT_V2, Capabilities, ET_ENV, SINGLE_INVOCATION, SINGLE_INVOCATION_ENV, SLOT_ENV,
-    TRANSPORT_ENV,
+    self, CONNECT_V2, Capabilities, ET_ENV, SESSION_RESTART, SESSION_RESTART_ENV,
+    SINGLE_INVOCATION, SINGLE_INVOCATION_ENV, SLOT_ENV, TRANSPORT_ENV, UNATTENDED_RESTART,
 };
 use super::prepare::{present, snapshot_matches};
 use super::{files, slot};
@@ -12,6 +12,7 @@ use crate::config::Port;
 use crate::driver::et::{self, route};
 use crate::driver::launch::read_argv;
 use crate::driver::record;
+use crate::driver::restart;
 use crate::driver::ssh::gate as ssh_gate;
 use crate::fileio;
 use crate::trust;
@@ -111,6 +112,8 @@ pub fn launch(runtime: &Path) -> Result<Command, GateError> {
     if !snapshot_matches(&engine, engine_digest) {
         return Err(invalid());
     }
+    let contracts =
+        recorded_capabilities(&runtime, files::ENGINE_CAPABILITIES).ok_or_else(invalid)?;
     let slot = text_line(&runtime.join(files::SLOT))
         .and_then(|text| text.parse::<u16>().ok().filter(|n| n.to_string() == text))
         .filter(|n| *n < slot::COUNT)
@@ -126,14 +129,8 @@ pub fn launch(runtime: &Path) -> Result<Command, GateError> {
         if !snapshot_matches(&adapter_path, adapter_digest) {
             return Err(invalid());
         }
-        let raw = crate::runtime::read_regular(&runtime.join(files::ADAPTER_CAPABILITIES))
-            .map_err(|_| invalid())?;
-        let info = Capabilities::parse(&raw).map_err(|_| invalid())?;
-        // Query output is normalized at preparation. Refuse an edited
-        // record (such as an extra blank token) rather than normalizing it.
-        if raw != info.bytes() {
-            return Err(invalid());
-        }
+        let info =
+            recorded_capabilities(&runtime, files::ADAPTER_CAPABILITIES).ok_or_else(invalid)?;
         Transport::Adapter(adapter_path, info)
     } else {
         if present(&runtime.join(files::ADAPTER_SOURCE)) {
@@ -174,6 +171,16 @@ pub fn launch(runtime: &Path) -> Result<Command, GateError> {
         .env("TMPDIR", &tmp)
         .env("TMP", &tmp)
         .env("TEMP", &tmp);
+    // The stock transport's SSH shim never prompts in a restart. An adapter
+    // has to say that it does not either, or the leg ends with its session.
+    let restarts = contracts.has(SESSION_RESTART)
+        && match &transport {
+            Transport::Stock(..) => true,
+            Transport::Adapter(_, info) => info.has(UNATTENDED_RESTART),
+        };
+    if restarts {
+        command.env(SESSION_RESTART_ENV, runtime.join(restart::RECORD));
+    }
     match transport {
         Transport::Stock(gate, _, _) => {
             command.env(ET_ENV, gate);
@@ -303,6 +310,14 @@ fn selected_transport(runtime: &Path) -> Option<Option<String>> {
     } else {
         text_line(&path).map(Some)
     }
+}
+
+/// Query output is normalized at preparation. Refuse an edited record (such
+/// as an extra blank token) rather than normalizing it.
+fn recorded_capabilities(runtime: &Path, name: &str) -> Option<Capabilities> {
+    let raw = crate::runtime::read_regular(&runtime.join(name)).ok()?;
+    let info = Capabilities::parse(&raw).ok()?;
+    (raw == info.bytes()).then_some(info)
 }
 
 fn text_line(path: &Path) -> Option<String> {

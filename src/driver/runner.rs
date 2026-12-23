@@ -8,7 +8,7 @@ use super::et::files;
 use super::launch::read_argv;
 use super::ssh::prepare::{ARGV_FILE, AUTOSSH_FILE, TARGET_FILE};
 use super::{AUTOSSH, ET, ETTUN, SSH};
-use super::{et, record, ssh};
+use super::{et, record, restart, ssh};
 use crate::fileio::{self, TempFile};
 use crate::trust::FileIdentity;
 use std::env;
@@ -22,9 +22,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const SOFTWARE: i32 = 70;
+/// `EX_TEMPFAIL`: an unattended launch was refused, and can be tried again.
+const TEMPORARY: i32 = 75;
 const PRIVATE_PROGRAM_MODE: u32 = fileio::PRIVATE_FILE_MODE | 0o100;
 
 mod supervise;
+
+use supervise::Retry;
 
 pub use super::ettun::files::{ET_GATE as ETTUN_ET_GATE, GATE as ETTUN_GATE};
 pub use crate::runtime::generation::{NATIVE_IMAGE as PINNED_PROGRAM, is_native};
@@ -302,7 +306,13 @@ pub fn dispatch(
         Ok(entry) => entry?,
         Err(status) => return Some(status),
     };
-    Some(dispatch_at(entry, &image, args, ettun))
+    Some(dispatch_at(
+        entry,
+        &image,
+        args,
+        restart::unattended(),
+        ettun,
+    ))
 }
 
 /// A basename the generation publishes as a private alias of its executable.
@@ -429,6 +439,7 @@ fn dispatch_at(
     entry: Entry,
     image: &Path,
     args: &[OsString],
+    unattended: bool,
     ettun: impl Fn(EttunEntry, &Path, &[OsString]) -> Result<Command, i32>,
 ) -> i32 {
     let Ok(runtime) = entry.runtime(image) else {
@@ -438,6 +449,16 @@ fn dispatch_at(
         eprintln!("fwdports: invalid built-in driver snapshot");
         return SOFTWARE;
     };
+    // Only these launches are restarted by something that stops at the limit.
+    let restarted = unattended && matches!(entry, Entry::Et | Entry::EtShim | Entry::EttunEt);
+    if restarted && entry != Entry::EtShim && restart::gave_up(runtime) {
+        let reason = recorded_drift(runtime).unwrap_or_else(|| "login refused".to_owned());
+        eprintln!(
+            "fwdports: this leg cannot reconnect without you ({reason}); \
+             run `fwdports start` to restart it"
+        );
+        return supervise::DRIFT;
+    }
     let command = match (entry, kind) {
         (Entry::Runner, _) => return run_builtin(runtime, kind),
         (Entry::Ssh, Kind::Ssh | Kind::Autossh) => {
@@ -454,12 +475,24 @@ fn dispatch_at(
         }
         (Entry::EtShim, Kind::Et | Kind::Ettun { .. }) => {
             set_private_umask();
-            et::gate::shim(runtime, args).map_err(|err| {
+            let report = |err: et::gate::ShimError| {
                 if matches!(err, et::gate::ShimError::Shape { .. }) {
                     eprintln!("fwdports: {err}");
                 }
                 err.exit_code()
-            })
+            };
+            if kind != Kind::Et && !unattended {
+                et::gate::shim(runtime, args).map_err(report)
+            } else {
+                // The runner needs to know when the login succeeded. ettun does
+                // not: it sees its own tunnel work.
+                let status = et::login::run(runtime, args, unattended).unwrap_or_else(report);
+                // ettun clears its own record, once its tunnel works.
+                if kind == Kind::Et && restart::is_connected(runtime) {
+                    restart::clear(runtime);
+                }
+                Err(status)
+            }
         }
         (Entry::Ettun, Kind::Ettun { .. }) => {
             set_private_umask();
@@ -471,7 +504,34 @@ fn dispatch_at(
         }
         _ => Err(SOFTWARE),
     };
-    command.map_or_else(|status| status, exec)
+    match command {
+        Ok(command) => exec(command),
+        // Do not end the leg for a refusal that can pass; see `restart`.
+        Err(supervise::DRIFT) if restarted => {
+            restart::refuse(runtime);
+            TEMPORARY
+        }
+        Err(status) => status,
+    }
+}
+
+/// The class of the drift that the last refused ET launch left behind. A
+/// launch that passes a gate removes that gate's record.
+fn recorded_drift(runtime: &Path) -> Option<String> {
+    let gates = [
+        files::AMBIENT_GATE,
+        files::BOOTSTRAP_GATE,
+        files::JUMP_AMBIENT_GATE,
+        files::JUMP_BOOTSTRAP_GATE,
+    ];
+    [files::DRIFT.into(), super::ettun::files::ET_DRIFT.into()]
+        .into_iter()
+        .chain(gates.map(|gate| Path::new(gate).join(ssh::gate::DRIFT_FILE)))
+        .find_map(|name: PathBuf| {
+            let bytes = crate::runtime::read_regular(&runtime.join(name)).ok()?;
+            let class = String::from_utf8(bytes).ok()?.trim_end().to_owned();
+            (!class.is_empty()).then_some(class)
+        })
 }
 
 fn recorded_kind(runtime: &Path) -> Option<Kind> {
@@ -512,16 +572,26 @@ fn run_builtin(runtime: &Path, kind: Kind) -> i32 {
                 return SOFTWARE;
             }
             if kind == Kind::Autossh {
-                supervise::run(false, || autossh_command(runtime))
+                supervise::run(Retry::Never, |_| autossh_command(runtime))
             } else {
-                supervise::run(true, || {
+                supervise::run(Retry::Always, |_| {
                     let mut command = gate(SSH_GATE)?;
                     command.stdin(Stdio::null());
                     Ok(command)
                 })
             }
         }
-        Kind::Et => supervise::run(false, || gate(ET_GATE)),
+        Kind::Et => supervise::run(
+            Retry::Ended {
+                runtime,
+                after: supervise::STABLE,
+            },
+            |unattended| {
+                let mut command = gate(ET_GATE)?;
+                restart::mark(&mut command, unattended);
+                Ok(command)
+            },
+        ),
         Kind::Ettun { .. } => {
             // Do not install the supervisory signal handlers or redirect the
             // terminal. Ettun is the actual pane process, not its child.

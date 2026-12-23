@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::config::{CheckKind, Port, Value};
+use crate::driver::restart;
 use crate::health;
 use crate::tmux::SessionId;
 use crate::tmux::evidence::Evidence;
@@ -48,6 +49,7 @@ pub fn status<D: ExternalDrivers + ?Sized>(
         }
         state = match worst {
             LegState::Live => fresh(state, &view, &failing),
+            LegState::Restarting => restarting(state),
             LegState::Unpublished => state,
             // It ended after the overall state was read.
             LegState::Down => Status::Down,
@@ -59,6 +61,15 @@ pub fn status<D: ExternalDrivers + ?Sized>(
     report.extend(legs);
     output.write_all(&report).map_err(Error::Output)?;
     Ok(state)
+}
+
+/// The overall state while a leg restarts. A dead controller still needs an
+/// explicit `start`, so do not hide it.
+fn restarting(state: Status) -> Status {
+    match state {
+        Status::Healthy | Status::LiveUnverified => Status::Degraded,
+        other => other,
+    }
 }
 
 /// The overall state, given the checks that just ran. The controller's last
@@ -82,6 +93,9 @@ fn fresh(state: Status, view: &Manifest, failing: &[Vec<&str>]) -> Status {
 /// and `start` must not rebuild tunnels that work again.
 pub fn recovered(active: &Published) -> Result<bool, Error> {
     let view = Manifest::parse(&manifest(active)?)?;
+    if view.legs.iter().any(|leg| leg.restart(active).is_some()) {
+        return Ok(false);
+    }
     Ok(fresh(Status::Degraded, &view, &view.probe()) == Status::Healthy)
 }
 
@@ -340,6 +354,11 @@ impl Leg {
         }
     }
 
+    /// The restart in progress, for the drivers that restart a session.
+    fn restart(&self, active: &Published) -> Option<u32> {
+        restart::in_progress(self.path(active).parent()?)
+    }
+
     fn path(&self, active: &Published) -> PathBuf {
         evidence::leg_path(&active.generation, &self.name)
     }
@@ -355,6 +374,8 @@ impl Check {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum LegState {
     Live,
+    /// Its session ended, and it is starting another one.
+    Restarting,
     /// The generation never published a pane for it.
     Unpublished,
     Down,
@@ -407,6 +428,12 @@ fn leg_status<D: ExternalDrivers + ?Sized>(
             }
             Liveness::Live => {}
         }
+    }
+    if let Some(count) = leg.restart(active) {
+        return Ok(LegStatus {
+            state: LegState::Restarting,
+            text: format!("restarting (restart {count})"),
+        });
     }
     if leg.checks.is_empty() {
         return Ok(LegStatus::live(Status::LiveUnverified.as_str()));
@@ -489,6 +516,7 @@ fn inspect_leg<D: ExternalDrivers + ?Sized>(
     let observation = observe_pane(ctx, &bind(active, &leg.path(active)))?;
     let transport = match observation.state {
         Liveness::Down => "down (foreground pane)",
+        Liveness::Live if leg.restart(active).is_some() => "restarting (supervisor live)",
         Liveness::Live if driver::is_builtin(leg.driver.as_str()) => {
             "not separately observed (supervisor live)"
         }

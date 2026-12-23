@@ -6,6 +6,7 @@
 pub mod argv;
 pub mod bootstrap;
 pub mod gate;
+pub mod login;
 pub mod prepare;
 pub mod route;
 

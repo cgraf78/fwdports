@@ -17,6 +17,8 @@ mod tests;
 pub mod files {
     /// The trusted source record for the engine.
     pub const SOURCE: &str = "ettun-source";
+    /// The engine's optional contracts, one per line.
+    pub const ENGINE_CAPABILITIES: &str = "ettun-capabilities";
     /// The generation's executable snapshot.
     pub const ENGINE: &str = "ettun-engine";
     /// The provider arguments, each on its own line.

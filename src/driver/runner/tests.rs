@@ -313,7 +313,22 @@ fn child_fixture() {
     let Ok(case) = env::var(CASE) else { return };
     let program = PathBuf::from(env::var_os(PROGRAM).unwrap());
     let status = match case.as_str() {
-        "watch" | "retry" => supervise::run(case == "retry", || Ok(Command::new(&program))),
+        "watch" | "retry" | "ended" => {
+            let runtime = program.parent().unwrap();
+            let retry = match case.as_str() {
+                "watch" => Retry::Never,
+                "retry" => Retry::Always,
+                _ => Retry::Ended {
+                    runtime,
+                    after: Duration::from_millis(200),
+                },
+            };
+            supervise::run(retry, |unattended| {
+                let mut command = Command::new(&program);
+                restart::mark(&mut command, unattended);
+                Ok(command)
+            })
+        }
         "ssh" => dispatch(
             &[
                 "-E".into(),
@@ -352,7 +367,7 @@ struct Fixture(Child);
 impl Fixture {
     fn start(case: &str, program: &Path, result: &Path, stdin: Stdio) -> Self {
         let executable = match case {
-            "watch" | "retry" => running_path().unwrap().0,
+            "watch" | "retry" | "ended" => running_path().unwrap().0,
             _ => program.to_owned(),
         };
         let mut cmd = Command::new(executable);
@@ -423,6 +438,86 @@ exit 70
         Some(78)
     );
     assert_eq!(fs::read_to_string(result).unwrap(), "first\nsecond\n");
+}
+
+/// A worker that logs each launch as attended or not, then does `sessions`,
+/// one per launch. `connect` is what the SSH shim does after a login.
+fn session_worker(t: &Tree, sessions: &[&str]) -> PathBuf {
+    let worker = t.generation.join("worker");
+    let cases: String = sessions
+        .iter()
+        .enumerate()
+        .map(|(i, body)| format!("{}) {body} ;;\n", i + 1))
+        .collect();
+    crate::test_support::write_script(
+        &worker,
+        &format!(
+            "[ \"${{1-}}\" != -V ] || exit 0\n\
+             connect() {{ : >\"${{0%/*}}/session-connected\"; }}\n\
+             echo \"unattended=${{ETTUN_UNATTENDED-}}\" >>\"$FWDPORTS_TEST_RUNNER_RESULT\"\n\
+             case $(wc -l <\"$FWDPORTS_TEST_RUNNER_RESULT\" | tr -d ' ') in\n{cases}esac\n"
+        ),
+    );
+    worker
+}
+
+/// An ET server reboots: the working session ends with status 0, the next
+/// attempt cannot connect, and the one after that works.
+#[test]
+fn an_ended_session_is_restarted_unattended_until_it_works() {
+    let t = Tree::new();
+    let hold = "exec sleep 30";
+    let worker = session_worker(&t, &["connect; sleep 0.3; exit 0", "exit 1", hold]);
+    let result = t.generation.join("sessions");
+    let mut runner = Fixture::start("ended", &worker, &result, Stdio::null());
+    assert_eq!(
+        until(|| restart::in_progress(&t.generation)),
+        Some(1),
+        "the wait is recorded"
+    );
+    let want = "unattended=\nunattended=1\nunattended=1\n";
+    until(|| (fs::read_to_string(&result).ok()? == want).then_some(())).unwrap();
+    assert_eq!(restart::in_progress(&t.generation), Some(2));
+    runner.signal(libc::SIGTERM);
+    assert_eq!(runner.finish().code(), Some(143));
+    assert_eq!(restart::in_progress(&t.generation), None);
+}
+
+#[test]
+fn a_session_that_never_worked_is_not_restarted() {
+    let t = Tree::new();
+    // It took its time, for example at a password prompt, but never logged in.
+    let worker = session_worker(&t, &["sleep 0.3; exit 1", "exec sleep 30"]);
+    let result = t.generation.join("sessions");
+    let status = Fixture::start("ended", &worker, &result, Stdio::null()).finish();
+    assert_eq!(status.code(), Some(1));
+    assert_eq!(fs::read_to_string(&result).unwrap(), "unattended=\n");
+}
+
+#[test]
+fn a_gate_refusal_ends_the_restarts() {
+    let t = Tree::new();
+    let worker = session_worker(
+        &t,
+        &["connect; sleep 0.3; exit 0", "exit 78", "exec sleep 30"],
+    );
+    let result = t.generation.join("sessions");
+    let status = Fixture::start("ended", &worker, &result, Stdio::null()).finish();
+    assert_eq!(status.code(), Some(78));
+    assert_eq!(restart::in_progress(&t.generation), None);
+}
+
+#[test]
+fn a_stop_ends_the_wait_for_a_restart() {
+    let t = Tree::new();
+    let worker = session_worker(&t, &["connect; sleep 0.3; exit 0", "exec sleep 30"]);
+    let result = t.generation.join("sessions");
+    let mut runner = Fixture::start("ended", &worker, &result, Stdio::null());
+    until(|| restart::in_progress(&t.generation)).unwrap();
+    runner.signal(libc::SIGHUP);
+    assert_eq!(runner.finish().code(), Some(129));
+    assert_eq!(fs::read_to_string(&result).unwrap(), "unattended=\n");
+    assert_eq!(restart::in_progress(&t.generation), None);
 }
 
 #[test]
@@ -735,4 +830,48 @@ printf '%s\n' "$1" >"$FWDPORTS_TEST_RUNNER_RESULT"
     argv.extend(command.iter().map(|arg| arg.to_str().unwrap()));
     tmux.ctl(&argv);
     assert_eq!(wait_for(&result, |text| text.ends_with('\n')), "--runner\n");
+}
+
+/// Refusals that come from a gate; the login's own are tested with it.
+#[test]
+fn an_unattended_refusal_is_temporary_until_there_were_many() {
+    let t = Tree::new();
+    publish(&t.pin_fixture(), &t.leg, Kind::Ettun { stock_et: true }).unwrap();
+    let gate = t.leg.join(ETTUN_ET_GATE);
+    let refuse = |unattended| {
+        dispatch_at(Entry::EttunEt, &gate, &[], unattended, |_, _, _| {
+            Err(supervise::DRIFT)
+        })
+    };
+    assert_eq!(refuse(false), supervise::DRIFT, "an attended one is final");
+    let mut refused = 0;
+    while refuse(true) == TEMPORARY {
+        refused += 1;
+        assert!(refused < 100, "never gives up");
+    }
+    assert!(refused > 5, "{refused}");
+    assert_eq!(refuse(true), supervise::DRIFT);
+}
+
+/// A direct SSH leg retries for ever, so its gate's refusal must stay final
+/// even if `start` inherited the marker.
+#[test]
+fn a_refused_ssh_leg_ends_whatever_it_inherited() {
+    let t = Tree::new();
+    publish(&t.pin_fixture(), &t.leg, Kind::Ssh).unwrap();
+    fs::write(t.leg.join(ARGV_FILE), "-N\n").unwrap();
+    fs::write(t.leg.join(TARGET_FILE), "h\n").unwrap();
+    let gate = t.leg.join(SSH_GATE);
+    let status = dispatch_at(Entry::Ssh, &gate, &[], true, |_, _, _| unreachable!());
+    assert_eq!(status, supervise::DRIFT, "there is no recorded identity");
+}
+
+#[test]
+fn a_leg_that_gives_up_can_name_the_drift() {
+    let t = Tree::new();
+    assert_eq!(recorded_drift(&t.leg), None);
+    let gate = t.leg.join(files::BOOTSTRAP_GATE);
+    fs::create_dir(&gate).unwrap();
+    fs::write(gate.join(ssh::gate::DRIFT_FILE), "ssh-config-drift\n").unwrap();
+    assert_eq!(recorded_drift(&t.leg).as_deref(), Some("ssh-config-drift"));
 }

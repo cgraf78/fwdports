@@ -195,7 +195,10 @@ A reverse route requires `connect-v2`. If the adapter also declares
 validated and before creating tmux. That operation inherits the invoking
 terminal, may write private state only beneath its runtime directory, and must
 return synchronously without surviving descendants. Adapters without the
-capability retain the existing noninteractive start path.
+capability retain the existing noninteractive start path. An adapter declares
+`unattended-restart-v1` to have its leg
+[restart an ended session](#restarting-an-ended-session). It must then never
+prompt while `ETTUN_UNATTENDED=1` is set, and exit 78 if it would have to.
 
 The public engine must advertise `remote-port-slot-v1`. Before foreground
 preparation, fwdports assigns every ettun leg one distinct slot from 0 through
@@ -224,6 +227,48 @@ bootstrap shape through the private hardened SSH shim. `ettun` owns its
 reconnect and authenticated relay-cleanup policy; fwdports adds no second
 retry loop.
 
+## Restarting an ended session
+
+An ET client survives a network change, but not a restart of its server: the
+new server does not know the session, and the client exits, usually with
+status 0. A leg whose session worked and then ended starts another one in the
+same pane, so its tmux identity and the other legs do not change.
+
+- `ettun` does this itself. The gate turns it on with
+  `ETTUN_SESSION_RESTART_V1` when the engine's help lists
+  `session-restart-v1` and the transport cannot prompt: stock ET, or an adapter
+  that declares `unattended-restart-v1`. Without either, the leg ends with its
+  session, as before.
+- The runner does it for `et`, once a session has worked for 60 seconds. The
+  SSH shim records when the login succeeded, so time spent at a password prompt
+  or waiting for a dead host does not count. A client that ends earlier fails
+  its leg, as before.
+
+Waits double from 1 to 30 seconds. While a restart waits or connects, the leg
+runtime's `session-restarts` record holds its number for `status`. The record
+goes away when ettun's tunnel is ready or, for `et`, when the SSH login has
+succeeded.
+
+Restarts are unattended (`ETTUN_UNATTENDED=1`). The SSH shim first passes the
+same gate with the same arguments, then adds its own options: batch mode,
+connection and total time limits, and no security-key algorithms, because those
+wait for a touch even in batch mode. A jump route is given as an explicit proxy
+command with the same options, since `-J` would start a second client without
+them.
+
+A refusal in a restart can pass: a server that is still booting can refuse
+every login, and a failed name lookup can look like a changed SSH
+configuration. So a gate refusal, a refused login, or a login that reaches the
+time limit is tried again. After 20 of them without a successful login in
+between, the gates return status 78, which ends the leg. Network failures do
+not count, but do not start the count again either. The leg's pane then names
+the reason. With `CanonicalizeHostname`, a name lookup that fails for longer
+than that ends the leg too, because the gate cannot tell it from drift.
+
+A key in an SSH agent can still ask by itself, for example for a touch or a
+confirmation. OpenSSH cannot tell, so each attempt then waits for the time
+limit, and the count above ends the leg.
+
 ## Status vocabulary
 
 - `starting`: a verified pending generation has not become active, or the
@@ -231,7 +276,8 @@ retry loop.
 - `healthy`: the driver is live and every configured service check passes.
 - `live/unverified`: the driver is live and has no configured service check,
   or its checks have not passed yet during the startup grace period.
-- `degraded`: the driver is live but a configured service check fails.
+- `degraded`: the driver is live but a configured service check fails, or a leg
+  is restarting its ended session.
 - `down`: the driver is not live.
 - `controller-down`: active legs may remain, but observation needs an explicit
   `start` to rebuild the generation.
@@ -258,6 +304,8 @@ leg:
 - `healthy`: the leg is live and each of its checks passes.
 - `live/unverified`: the leg is live and has no configured check.
 - `degraded (failing: LABEL, ...)`: the leg is live but the named checks fail.
+- `restarting (restart N)`: the leg is live, its session ended, and it is
+  starting another one.
 - `down (pane exited)`, `down (driver-reported)`, or `down (no pane)`: the
   leg's pane is dead, its external driver reports it not live, or no pane was
   published.
@@ -283,13 +331,15 @@ than live transports because direct SSH may be between retry attempts.
 Each foreground transport owns reconnect behavior while its tmux pane remains
 alive. Direct SSH retries with a 1, 2, 4, 8, 16, 30-second cap and resets its
 backoff after stable operation. Autossh owns child retries while its monitor is
-live; ET and ettun own reconnects inside their single foreground processes; an
-external driver owns retry policy inside its foreground `run` process.
+live; ET and ettun own reconnects inside their single foreground processes, and
+a session that ended for good is restarted as described above; an external
+driver owns retry policy inside its foreground `run` process.
 
 The controller observes configured service checks and publishes status; it does
 not mutate transport panes in the background. Published probe results still
 decide what an explicit matching `start` keeps or rebuilds, except that one
-whose checks have all recovered since counts as healthy: it retains a live
+whose checks have all recovered since, with no leg restarting, counts as
+healthy: it retains a live
 healthy or unchecked (`live/unverified`) generation, including one still in
 its startup grace. It also retains a still-live degraded generation only when
 every declared leg uses `preserve`. Otherwise, or when a pane/controller is

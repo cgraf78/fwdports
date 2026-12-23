@@ -11,18 +11,25 @@ use std::os::unix::fs::PermissionsExt;
 
 /// A prepared ET generation, with the shim the runner will publish
 /// standing in as a script.
-struct Generation {
-    fakes: Fakes,
-    runtime: PathBuf,
+pub(in crate::driver::et) struct Generation {
+    pub fakes: Fakes,
+    pub runtime: PathBuf,
     _reserved: OwnedFd,
 }
 
 impl Generation {
-    fn direct(name: &str) -> Self {
-        Self::prepare(Fakes::new(name), "shell.example.com")
+    pub fn direct(name: &str) -> Self {
+        Self::direct_with(name, |_| ())
     }
 
-    fn routed(name: &str) -> Self {
+    /// Change the fakes before their identities are recorded.
+    pub fn direct_with(name: &str, change: impl FnOnce(&Fakes)) -> Self {
+        let fakes = Fakes::new(name);
+        change(&fakes);
+        Self::prepare(fakes, "shell.example.com")
+    }
+
+    pub fn routed(name: &str) -> Self {
         Self::prepare(Fakes::routed(name), "edge-alias")
     }
 

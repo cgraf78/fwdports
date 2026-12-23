@@ -135,6 +135,33 @@ fn builtin_status_checks_live_panes_in_one_client_launch() {
 }
 
 #[test]
+fn a_restarting_leg_does_not_hide_a_dead_controller() {
+    assert_eq!(restarting(Status::Healthy), Status::Degraded);
+    assert_eq!(restarting(Status::ControllerDown), Status::ControllerDown);
+}
+
+#[test]
+fn a_restarting_leg_is_live_but_makes_the_whole_degraded() {
+    let fixture = Fixture::new("report-restarting");
+    let tmux = TestServer::new("report-restarting");
+    let name = Identifier::parse("fwdports").unwrap();
+    live_builtin_pair(&fixture, &tmux, &name);
+    let controller = scene(&fixture, &tmux.server, &name);
+    let active = pointer::read(controller.root, PointerKind::Active, controller.trust).unwrap();
+    let leg = Identifier::parse("web").unwrap();
+    let runtime = evidence::leg_path(&active.generation, &leg);
+    restart::publish(runtime.parent().unwrap(), 3);
+
+    let mut output = Vec::new();
+    assert_eq!(status(&controller, &mut output).unwrap(), Status::Degraded);
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        "degraded\n  web [ssh]: restarting (restart 3)\n  mail [ssh]: live/unverified\n"
+    );
+    assert!(!recovered(&active).unwrap());
+}
+
+#[test]
 fn incomplete_session_reply_rechecks_the_panes_individually() {
     let fixture = Fixture::new("report-batched-incomplete");
     let tmux = TestServer::new("report-batched-incomplete");
@@ -289,6 +316,12 @@ fn inspect_keeps_pane_identity_distinct_from_transport_and_check() {
     assert!(text.contains("      transport: not separately observed (supervisor live)\n"));
     assert!(text.contains("      standard forward: remote 127.0.0.1:2000:127.0.0.1:80\n"));
     assert!(text.contains("      check: none configured\n"));
+
+    restart::publish(&published.generation.join("legs/web"), 1);
+    let mut output = Vec::new();
+    inspect(&scene(&fixture, &tmux.server, &name), &mut output).unwrap();
+    let text = String::from_utf8(output).unwrap();
+    assert!(text.contains("      transport: restarting (supervisor live)\n"));
 }
 
 #[test]

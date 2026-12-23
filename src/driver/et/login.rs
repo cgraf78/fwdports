@@ -137,7 +137,7 @@ fn options(ssh: &Path, checked: &[&str], target: &str) -> Option<Vec<String>> {
     if let Some((key, all)) = algorithms {
         let kept: Vec<&str> = all
             .split(',')
-            .filter(|name| !name.starts_with("sk-"))
+            .filter(|name| !name.split('-').any(|part| part == "sk"))
             .collect();
         values.push(if kept.is_empty() {
             "PubkeyAuthentication=no".to_owned()

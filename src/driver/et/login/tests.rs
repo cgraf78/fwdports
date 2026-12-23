@@ -50,7 +50,8 @@ fn security_key_algorithms_are_left_out() {
     let generation = with_algorithms(
         "et-login-sk",
         "pubkeyacceptedalgorithms",
-        "ssh-ed25519,sk-ssh-ed25519@openssh.com,sk-ecdsa-sha2-nistp256@openssh.com,rsa-sha2-512",
+        "ssh-ed25519,sk-ssh-ed25519@openssh.com,sk-ecdsa-sha2-nistp256@openssh.com,\
+         webauthn-sk-ecdsa-sha2-nistp256@openssh.com,rsa-sha2-512",
     );
     let args = built(&generation, &CALL);
     assert!(args.contains(&"pubkeyacceptedalgorithms=ssh-ed25519,rsa-sha2-512".to_owned()));

@@ -17,8 +17,10 @@ permissions:
 
 jobs:
   shell:
-    uses: cgraf78/actions/.github/workflows/shell-ci.yml@e470913149f423b4a0211fac3e5cd2b1331d9b5f
+    uses: cgraf78/actions/.github/workflows/shell-ci.yml@c311a7d2c282c84726771e77258807dbe3cd6390
     with:
+      # The pull request already ran macOS on the files that a merge pushes.
+      macos-on-main: when-changed
       # Keep the shell installer, release tooling, and shared test harness
       # covered on each platform alongside the separate native CLI matrix.
       matrix-set: full
@@ -46,7 +48,7 @@ jobs:
           persist-credentials: false
 
       - name: Install pinned tmux for the stock Bash runner
-        uses: cgraf78/actions/.github/actions/shell-ci-prereqs@e470913149f423b4a0211fac3e5cd2b1331d9b5f
+        uses: cgraf78/actions/.github/actions/shell-ci-prereqs@c311a7d2c282c84726771e77258807dbe3cd6390
         with:
           matrix-name: macOS
           profiles: tmux-pinned
@@ -70,8 +72,10 @@ jobs:
           CDPATH=. /bin/bash test/run
 
   rust:
-    uses: cgraf78/actions/.github/workflows/rust-ci.yml@e470913149f423b4a0211fac3e5cd2b1331d9b5f
+    uses: cgraf78/actions/.github/workflows/rust-ci.yml@c311a7d2c282c84726771e77258807dbe3cd6390
     with:
+      # The pull request already ran macOS on the files that a merge pushes.
+      macos-on-main: when-changed
       # The installed CLI runs the full matrix on every PR. Shared defaults
       # own fmt, locked all-target Clippy, rustdoc, audit, and the Rust tests.
       matrix-set: full
@@ -124,7 +128,7 @@ jobs:
           persist-credentials: false
 
       - name: Download the publisher's pinned arm64 artifact
-        uses: cgraf78/actions/.github/actions/download-release-asset@e470913149f423b4a0211fac3e5cd2b1331d9b5f
+        uses: cgraf78/actions/.github/actions/download-release-asset@c311a7d2c282c84726771e77258807dbe3cd6390
         with:
           repository: MisterTea/EternalTerminal
           tag: et-v7.0.0
@@ -192,4 +196,4 @@ jobs:
 
       # Workflow `uses:` refs must be literals. This gate proves those literals
       # still match the repository's one reviewed actions dependency lock.
-      - uses: cgraf78/actions/.github/actions/verify-consumer-sync@e470913149f423b4a0211fac3e5cd2b1331d9b5f
+      - uses: cgraf78/actions/.github/actions/verify-consumer-sync@c311a7d2c282c84726771e77258807dbe3cd6390

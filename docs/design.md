@@ -465,7 +465,9 @@ answer from the far side of an `ettun` leg, and an unanswered check of an `et` l
 backs off further, as described above. `status` does not wait for that: it runs the
 checks itself, and so does `start` when it finds the generation down or degraded. A
 result the controller could not publish because a lifecycle command held the
-lock is retried at the fast cadence until it reads back. The controller never
+lock is retried at the fast cadence until it reads back. So is one it could not
+write, for example because the disk is full: the controller says so in its pane and
+keeps running, and the previous record stays in place. The controller never
 waits for the lock; foreground commands retry a busy lock for about 250 ms, so
 they outlast a probe publication but still fail against another lifecycle
 command. Generation invalidation cancels every pending wait.

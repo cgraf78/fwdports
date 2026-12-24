@@ -187,6 +187,7 @@ fn help_output_is_exact() {
         actual,
         br#"Usage:
   fwdports [start] [TARGET] [--profile NAME] [--config FILE] [--force]
+  fwdports repair LEG [TARGET] [--profile NAME] [--config FILE] [--force]
   fwdports --et-route PORT [--config FILE]
   fwdports status
   fwdports inspect
@@ -291,4 +292,26 @@ fn absolute_xdg_config_still_requires_an_existing_home_anchor() {
         err.to_string(),
         "HOME must name an existing absolute directory"
     );
+}
+
+#[test]
+fn repair_takes_a_leg_and_the_options_of_start() {
+    let Command::Repair(leg, options) =
+        args(&["repair", "web", "edge", "--profile", "demo", "--force"]).unwrap()
+    else {
+        panic!("wanted repair");
+    };
+    assert_eq!(leg, "web");
+    assert_eq!(options, start(&["edge", "--profile", "demo", "--force"]));
+    // An option is no leg, or a typo could replace the wrong one.
+    for missing in [
+        &["repair"][..],
+        &["repair", ""],
+        &["repair", "--force", "web"],
+    ] {
+        assert_eq!(
+            diagnostic(args(missing).unwrap_err()),
+            b"fwdports: repair requires a leg\n"
+        );
+    }
 }

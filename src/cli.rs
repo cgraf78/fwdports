@@ -19,6 +19,8 @@ const USAGE_STATUS: i32 = 64;
 pub enum Command {
     /// Start one profile, with optional overrides.
     Start(StartOptions),
+    /// Replace the named leg of the running profile, not yet validated.
+    Repair(OsString, StartOptions),
     /// Look up an ET server by local port across configured profiles.
     EtRoute(Port, Option<PathBuf>),
     /// Run a command that does not accept options or positional arguments.
@@ -97,7 +99,8 @@ pub struct StartOptions {
     pub config: Option<PathBuf>,
     /// The optional positional override, not yet validated.
     pub target: Option<OsString>,
-    /// Whether to replace any running generation.
+    /// Whether to replace any running generation, or for a repair, a leg that may
+    /// still resume by itself.
     pub force: bool,
 }
 
@@ -200,6 +203,8 @@ pub enum ParseError {
     InvalidEtRoute,
     /// A lifecycle subcommand that accepts no arguments received one.
     UnexpectedArguments(Action),
+    /// `repair` was not followed by a leg.
+    MissingLeg,
     /// `--profile` was not followed by a value.
     MissingProfile,
     /// `--config` was not followed by a value.
@@ -236,6 +241,7 @@ impl fmt::Display for ParseError {
             Self::UnexpectedArguments(command) => {
                 write!(f, "{} accepts no arguments", command.as_str())
             }
+            Self::MissingLeg => f.write_str("repair requires a leg"),
             Self::MissingProfile => write!(f, "{PROFILE} requires a value"),
             Self::InvalidEtRoute => write!(f, "expected {ET_ROUTE} PORT [{CONFIG} FILE]"),
             Self::MissingConfig => write!(f, "{CONFIG} requires a value"),
@@ -276,7 +282,14 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, ParseE
                 }
                 return Ok(Command::EtRoute(port, file));
             }
-            Some("start") => return parse_start(args),
+            Some("start") => return parse_start(args).map(Command::Start),
+            Some("repair") => {
+                let leg = args
+                    .next()
+                    .filter(|leg| !leg.is_empty() && !leg.as_encoded_bytes().starts_with(b"-"))
+                    .ok_or(ParseError::MissingLeg)?;
+                return parse_start(args).map(|options| Command::Repair(leg, options));
+            }
             _ => {}
         }
         if let Some(command) = Action::parse(name) {
@@ -286,12 +299,12 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, ParseE
             return Ok(Command::Action(command));
         }
     }
-    parse_start(first.into_iter().chain(args))
+    parse_start(first.into_iter().chain(args)).map(Command::Start)
 }
 
 /// Read options left to right. A value after a value-taking option is data
 /// even if it starts with `-`, and duplicate named options use the last value.
-fn parse_start(mut args: impl Iterator<Item = OsString>) -> Result<Command, ParseError> {
+fn parse_start(mut args: impl Iterator<Item = OsString>) -> Result<StartOptions, ParseError> {
     let mut start = StartOptions::default();
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -310,7 +323,7 @@ fn parse_start(mut args: impl Iterator<Item = OsString>) -> Result<Command, Pars
             _ => {}
         }
     }
-    Ok(Command::Start(start))
+    Ok(start)
 }
 
 #[cfg(test)]

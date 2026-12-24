@@ -4,8 +4,8 @@
 use super::*;
 use crate::cli::{ConfigEnv, ConfigPaths, StartOptions};
 use crate::config::{self, FailurePolicy, Record, ResolvedProfile};
-use crate::controller::report::{self, Degradation, Waiting};
-use crate::controller::{Locked, Recovery, Status};
+use crate::controller::report::{self, Degradation, Repair, Trouble, Unrepairable, Waiting};
+use crate::controller::{Locked, Recovery, Status, replace};
 use crate::driver::ettun::traffic;
 use crate::driver::listeners::{self, Preflight, Tools};
 use crate::driver::{self, Commands, et, ports, ssh};
@@ -17,7 +17,8 @@ use crate::snapshot::{self, SnapshotKind, SnapshotRequest};
 use crate::tmux::{SessionId, evidence, pane, session};
 use std::collections::BTreeMap;
 
-pub(super) fn run(options: &StartOptions) -> Result<u8, Error> {
+/// Start the selected profile, or with `leg`, replace that leg of it.
+pub(super) fn run(options: &StartOptions, leg: Option<&OsStr>) -> Result<u8, Error> {
     let (paths, desired) = read_config(options.config.as_deref(), |file| {
         config::resolve(file, &options.profile.to_string_lossy())
     })?;
@@ -51,12 +52,39 @@ pub(super) fn run(options: &StartOptions) -> Result<u8, Error> {
         tools: Tools::from_env(ctl.trust),
     };
     let locked = ctl.lock()?;
-    let outcome = start.perform(&locked, options.force);
+    let outcome = match leg {
+        Some(leg) => start.repair_named(&locked, leg, options.force),
+        None => start.perform(&locked, options.force),
+    };
     let released = locked.release();
     let outcome = outcome?;
     released?;
-    print!("{outcome}");
-    Ok(0)
+    match outcome {
+        Outcome::Done(report) => {
+            print!("{report}");
+            Ok(0)
+        }
+        Outcome::Partial(report, code) => {
+            print!("{report}");
+            Ok(code)
+        }
+        // The lock is released, so the other program can take it.
+        Outcome::HandOver(program) => Err(Error::failure(
+            Command::new(program)
+                .args(std::env::args_os().skip(1))
+                .exec(),
+        )),
+    }
+}
+
+/// What a start or repair did.
+enum Outcome {
+    /// All it was asked to.
+    Done(String),
+    /// Some legs could not be replaced, with the first one's status.
+    Partial(String, u8),
+    /// Nothing: the generation's own program has to do it.
+    HandOver(PathBuf),
 }
 
 /// Both startup and route lookup resolve records from one trusted private
@@ -108,7 +136,7 @@ fn kept(waiting: &Waiting) -> Option<String> {
         let legs: Vec<_> = waiting.restarting.iter().map(Identifier::as_str).collect();
         reasons.push(format!(
             "restarting by itself: {}\n\
-             fwdports: `attach` shows why; `start --force` rebuilds every leg",
+             fwdports: `attach` shows why; `repair LEG` replaces one now",
             legs.join(", ")
         ));
     }
@@ -121,11 +149,24 @@ fn kept(waiting: &Waiting) -> Option<String> {
         reasons.push(format!(
             "no answer through: {}\n\
              fwdports: a tunnel resumes by itself when the network returns, and a large \
-             upload can delay its answer; `start --force` rebuilds every leg",
+             upload can delay its answer; `repair LEG` replaces one, which ends its session",
             legs.join(", ")
         ));
     }
     (!reasons.is_empty()).then(|| reasons.join("\nfwdports: "))
+}
+
+/// Let the leg's transport adapter ask for a login while a person can answer.
+fn prepare_ettun(view: DriverLeg<'_>, runtime: &Path) -> Result<(), Error> {
+    if view.driver.as_str() != driver::ETTUN {
+        return Ok(());
+    }
+    let status =
+        ettun::prepare::interactive(&view.manifest(), view.leg, runtime).map_err(Error::failure)?;
+    match status.filter(|status| !status.success()) {
+        Some(status) => Err(Error::silent(status_code(status))),
+        None => Ok(()),
+    }
 }
 
 struct Scratch(PathBuf);
@@ -147,7 +188,7 @@ struct Start<'a> {
 }
 
 impl Start<'_> {
-    fn perform(&self, locked: &Locked<'_, '_, DriverOps>, force: bool) -> Result<String, Error> {
+    fn perform(&self, locked: &Locked<'_, '_, DriverOps>, force: bool) -> Result<Outcome, Error> {
         let Controller {
             root,
             trust,
@@ -180,7 +221,16 @@ impl Start<'_> {
                     "a different profile or driver is already running; use --force",
                 ));
             }
-            let mut state = self.ctl.status()?;
+            let mut state = match self.ctl.status() {
+                Ok(state) => state,
+                // One leg that cannot be verified must not keep the others down.
+                Err(error) => match report::diagnose(self.ctl, &active)? {
+                    Repair::Legs(found) => {
+                        return self.repair_found(locked, &active, &found, &canonical);
+                    }
+                    Repair::Everything => return Err(error.into()),
+                },
+            };
             let profile = &self.desired.name;
             let mut waiting = Waiting::default();
             if state == Status::Degraded {
@@ -201,25 +251,41 @@ impl Start<'_> {
             }
             if let Some(reason) = kept(&waiting) {
                 let summary = self.summary(&active, &canonical)?;
-                return Ok(format!(
+                return Ok(Outcome::Done(format!(
                     "fwdports: profile {profile} keeps running; {reason}\n{summary}"
-                ));
+                )));
             }
             match state {
                 Status::Healthy | Status::LiveUnverified => {
                     let summary = self.summary(&active, &canonical)?;
-                    return Ok(format!(
+                    return Ok(Outcome::Done(format!(
                         "fwdports: profile {profile} is already running ({})\n{summary}",
                         state.as_str()
-                    ));
+                    )));
                 }
                 Status::Degraded if self.preserve_degraded() => {
                     let summary = self.summary(&active, &canonical)?;
-                    return Ok(format!(
+                    return Ok(Outcome::Done(format!(
                         "fwdports: profile {profile} is degraded and preserved\n{summary}"
-                    ));
+                    )));
                 }
                 Status::Degraded | Status::Down | Status::ControllerDown | Status::Stopping => {
+                    if matches!(state, Status::Degraded | Status::Down) && !force {
+                        if let Repair::Legs(found) = report::diagnose(self.ctl, &active)? {
+                            return self.repair_found(locked, &active, &found, &canonical);
+                        }
+                    }
+                    // A newer version left a repair to the program this generation
+                    // pinned, and then the last leg ended. Stopping the generation
+                    // removes that program, and macOS cannot start another one
+                    // from a removed file. It would also be the old version.
+                    let program = active.generation.join(runner::PINNED_PROGRAM);
+                    if runner::is_current_image(&program) {
+                        return Err(Error::failure(
+                            "the tunnels changed during the repair; run `fwdports start` again, \
+                             with --force if this repeats",
+                        ));
+                    }
                     if !preflighted {
                         self.preflight()?;
                         preflighted = true;
@@ -246,10 +312,193 @@ impl Start<'_> {
             self.preflight()?;
         }
         let summary = self.activate(locked, &canonical)?;
-        Ok(format!(
+        Ok(Outcome::Done(format!(
             "fwdports: started profile {}\n{summary}",
             self.desired.name
-        ))
+        )))
+    }
+
+    /// Replace one leg because a person asked for it, whatever its state.
+    fn repair_named(
+        &self,
+        locked: &Locked<'_, '_, DriverOps>,
+        name: &OsStr,
+        force: bool,
+    ) -> Result<Outcome, Error> {
+        let name = name.to_string_lossy();
+        if locked.recover()? != Recovery::Active {
+            return Err(Error::failure("nothing is running; use `fwdports start`"));
+        }
+        let Controller { root, trust, .. } = self.ctl;
+        let active = pointer::read(root, PointerKind::Active, trust).map_err(Error::state)?;
+        let canonical = self.desired.to_canonical();
+        if !self.matches(&active, &canonical)? {
+            return Err(Error::failure("a different profile or driver is running"));
+        }
+        let leg = match report::repairable(self.ctl, &active, &name)? {
+            Ok(leg) => leg,
+            Err(Unrepairable::CanResume(_)) if force => {
+                Identifier::parse(&name).ok_or_else(|| Error::failure("invalid leg"))?
+            }
+            Err(Unrepairable::CanResume(seconds)) => {
+                return Err(Error::failure(format_args!(
+                    "{name}: no answer for {}, and no other tunnel to the same place has one, \
+                     so its network may be down. Its session resumes when that returns; use \
+                     --force to replace it anyway",
+                    traffic::span(seconds)
+                )));
+            }
+            Err(Unrepairable::Unknown) => {
+                return Err(Error::failure(format_args!(
+                    "profile {} has no leg {name}",
+                    self.desired.name
+                )));
+            }
+            Err(Unrepairable::Alone) => {
+                return Err(Error::failure(format_args!(
+                    "{name} cannot be replaced alone here; `start --force` rebuilds every leg"
+                )));
+            }
+        };
+        let outcome = self.repair(locked, &active, &[(&leg, "on request".to_owned())])?;
+        let summary = self.summary(&active, &canonical)?;
+        Ok(match outcome {
+            Outcome::Done(report) => Outcome::Done(report + &summary),
+            Outcome::Partial(report, code) => Outcome::Partial(report + &summary, code),
+            other @ Outcome::HandOver(_) => other,
+        })
+    }
+
+    /// Replace the legs that need it, and name those left alone.
+    fn repair_found(
+        &self,
+        locked: &Locked<'_, '_, DriverOps>,
+        active: &Published,
+        found: &[(Identifier, Trouble)],
+        canonical: &str,
+    ) -> Result<Outcome, Error> {
+        let (broken, kept): (Vec<_>, Vec<_>) = found
+            .iter()
+            .partition(|(_, trouble)| trouble.needs_replacement());
+        let broken: Vec<_> = broken
+            .iter()
+            .map(|(leg, trouble)| (leg, trouble.to_string()))
+            .collect();
+        let mut replaced = String::new();
+        let mut code = None;
+        if !broken.is_empty() {
+            match self.repair(locked, active, &broken)? {
+                Outcome::Done(report) => replaced = report,
+                Outcome::Partial(report, status) => (replaced, code) = (report, Some(status)),
+                other @ Outcome::HandOver(_) => return Ok(other),
+            }
+        }
+        if replaced.is_empty() {
+            replaced = format!("fwdports: profile {} keeps running\n", self.desired.name);
+        }
+        let mut hint = "";
+        for (leg, trouble) in &kept {
+            if matches!(trouble, Trouble::Unproven(_)) {
+                eprintln!("fwdports: {leg} was left alone: {trouble}");
+                code.get_or_insert(74);
+            } else {
+                replaced.push_str(&format!("fwdports: {leg} was left alone: {trouble}\n"));
+                hint = "fwdports: `repair LEG` replaces one now, which ends its session\n";
+            }
+        }
+        let report = replaced + hint + &self.summary(active, canonical)?;
+        Ok(match code {
+            None => Outcome::Done(report),
+            Some(code) => Outcome::Partial(report, code),
+        })
+    }
+
+    /// Replace these legs, each with its reason, one after another. Each is
+    /// complete before the next begins, and one that fails neither stops the
+    /// others nor falls back to rebuilding the whole generation, which would drop
+    /// every working session. The report names those replaced, if any.
+    fn repair(
+        &self,
+        locked: &Locked<'_, '_, DriverOps>,
+        active: &Published,
+        broken: &[(&Identifier, String)],
+    ) -> Result<Outcome, Error> {
+        // Every leg runs the program its generation pinned, and only that program
+        // knows for certain how to prepare a runtime for itself.
+        let program = active.generation.join(runner::PINNED_PROGRAM);
+        if !runner::is_running_program(&program).map_err(Error::failure)? {
+            return Ok(Outcome::HandOver(program));
+        }
+        self.preflight_legs(|leg| broken.iter().any(|(name, _)| *name == leg))?;
+        let mut failed: Option<u8> = None;
+        let mut replaced = Vec::new();
+        for (leg, driver) in self.legs() {
+            let Some((_, reason)) = broken.iter().find(|(name, _)| *name == leg) else {
+                continue;
+            };
+            println!("fwdports: replacing {leg} [{driver}] ({reason})");
+            let view = DriverLeg {
+                published: active,
+                leg,
+                driver,
+            };
+            match self.replace(locked, view, &program) {
+                Ok(()) => replaced.push(leg.as_str()),
+                Err(error) => {
+                    let reason = error.message.as_deref().unwrap_or("it was not prepared");
+                    eprintln!("fwdports: {leg} was not replaced: {reason}");
+                    failed.get_or_insert(error.code);
+                }
+            }
+        }
+        let report = if replaced.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "fwdports: replaced in profile {}: {}\n",
+                self.desired.name,
+                replaced.join(", ")
+            )
+        };
+        Ok(match failed {
+            None => Outcome::Done(report),
+            Some(code) => Outcome::Partial(report, code),
+        })
+    }
+
+    /// Replace one leg's process. Until the last step the leg is down, and the
+    /// next start can take over wherever this one was interrupted.
+    fn replace(
+        &self,
+        locked: &Locked<'_, '_, DriverOps>,
+        view: DriverLeg<'_>,
+        program: &Path,
+    ) -> Result<(), Error> {
+        let retired = locked.retire(view)?;
+        let runtime = view.runtime();
+        replace::clear_runtime(&runtime).map_err(Error::failure)?;
+        let check = Preflight {
+            tools: &self.tools,
+            clear: None,
+        };
+        let kind = self
+            .prepare_builtin(view, &runtime, check)?
+            .ok_or_else(|| Error::failure("only a built-in leg can be replaced"))?;
+        let runner = runner::publish(program, &runtime, kind).map_err(Error::failure)?;
+        prepare_ettun(view, &runtime)?;
+        // The tmux server can be older than the caller's agent.
+        let agent = std::env::var_os("SSH_AUTH_SOCK").map(|socket| {
+            let mut value = OsString::from("SSH_AUTH_SOCK=");
+            value.push(socket);
+            value
+        });
+        locked.relaunch(
+            view,
+            retired,
+            agent.as_slice(),
+            &runner::launch_argv(&runner),
+        )?;
+        Ok(())
     }
 
     fn activate(
@@ -264,6 +513,7 @@ impl Start<'_> {
         let published = Published { generation, digest };
         let pending = || {
             let program = runner::pin(&published.generation).map_err(Error::failure)?;
+            generation::mark_replaces_legs(&published.generation).map_err(Error::failure)?;
             control::write(
                 &published.generation,
                 digest,
@@ -345,9 +595,13 @@ impl Start<'_> {
     }
 
     fn preflight(&self) -> Result<(), Error> {
+        self.preflight_legs(|_| true)
+    }
+
+    fn preflight_legs(&self, wanted: impl Fn(&Identifier) -> bool) -> Result<(), Error> {
         let trust = self.ctl.trust;
         let records = &self.desired.records;
-        for (leg, driver) in self.legs() {
+        for (leg, driver) in self.legs().filter(|(leg, _)| wanted(leg)) {
             match driver.as_str() {
                 driver::SSH | driver::AUTOSSH => {
                     ssh::prepare::check_dependencies(records, leg, &self.commands, trust)
@@ -436,11 +690,7 @@ impl Start<'_> {
         }
         for (view, runtime, _) in &prepared {
             if view.driver.as_str() == driver::ETTUN {
-                let status = ettun::prepare::interactive(&view.manifest(), view.leg, runtime)
-                    .map_err(Error::failure)?;
-                if let Some(status) = status.filter(|status| !status.success()) {
-                    return Err(Error::silent(status_code(status)));
-                }
+                prepare_ettun(*view, runtime)?;
             } else if !driver::is_builtin(view.driver.as_str())
                 && !operation(*view, external::Operation::Prepare, Stdio::inherit())
                     .map_err(Error::failure)?

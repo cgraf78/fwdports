@@ -542,7 +542,7 @@ fn stock_ettun_pins_its_provider_and_gates_nested_et_and_ssh() {
 }
 
 #[test]
-fn a_start_keeps_a_leg_that_restarts_itself_and_rebuilds_one_that_does_not() {
+fn a_start_keeps_a_leg_that_restarts_itself_and_replaces_one_that_does_not() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     // A client's own port: nothing listens there, and nobody else gets it.
     let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -589,14 +589,20 @@ fn a_start_keeps_a_leg_that_restarts_itself_and_rebuilds_one_that_does_not() {
 
     let kept = start();
     assert!(kept.contains("restarting by itself: sample\n"), "{kept}");
-    assert!(kept.contains("--force"), "{kept}");
+    assert!(kept.contains("`repair LEG` replaces one"), "{kept}");
     assert_eq!(fs::read_to_string(f.active()).unwrap(), active);
 
-    // The same failure without a restart is still repaired.
+    // The same failure without a restart is still repaired, in place.
     fs::remove_file(&record).unwrap();
+    let evidence = || fs::read_to_string(f.leg_runtime().join("pane")).unwrap();
+    let before = evidence();
     let repaired = start();
-    assert!(repaired.contains("repairing degraded"), "{repaired}");
-    assert_ne!(fs::read_to_string(f.active()).unwrap(), active);
+    assert!(
+        repaired.contains("replaced in profile default: sample\n"),
+        "{repaired}"
+    );
+    assert_ne!(evidence(), before);
+    assert_eq!(fs::read_to_string(f.active()).unwrap(), active);
     assert_eq!(f.cli(&["stop"]), "stopped\n");
 }
 
@@ -634,7 +640,7 @@ fn a_start_keeps_a_leg_whose_far_side_is_silent() {
     start();
     let active = fs::read_to_string(f.active()).unwrap();
     // The local end of the tunnel accepts connections all the time.
-    let _accepts = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let accepts = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
     let hear = |line: &str| fs::write(f.leg_runtime().join("session-traffic"), line).unwrap();
     // What the controller stored, not what `inspect` makes of it.
     let control = f.leg_runtime().join("../../control");
@@ -663,7 +669,7 @@ fn a_start_keeps_a_leg_whose_far_side_is_silent() {
             kept.contains("keeps running; no answer through: sample (for 1m)\n"),
             "{kept}"
         );
-        assert!(kept.contains("--force"), "{kept}");
+        assert!(kept.contains("`repair LEG` replaces one"), "{kept}");
     }
     assert_eq!(
         f.cli(&["status"]),
@@ -672,6 +678,126 @@ fn a_start_keeps_a_leg_whose_far_side_is_silent() {
     // It answers again, and the controller has not noticed yet.
     hear("answered       0\n");
     assert!(f.cli(&["inspect"]).contains("overall: healthy\n"));
+
+    // On request a silent leg is replaced only by force: it can still resume.
+    hear("waiting       90\n");
+    let evidence = || fs::read_to_string(f.leg_runtime().join("pane")).unwrap();
+    let before = evidence();
+    let refused = f.command(&f.binary).args(["repair", "sample"]).output();
+    let refused = refused.unwrap();
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    let errors = String::from_utf8_lossy(&refused.stderr);
+    assert!(errors.contains("sample: no answer for 1m"), "{errors}");
+    assert_eq!(evidence(), before);
+    drop(accepts);
+    f.cli(&["repair", "sample", "--force"]);
+    assert_ne!(evidence(), before);
+    assert_eq!(fs::read_to_string(f.active()).unwrap(), active);
+    assert_eq!(f.cli(&["stop"]), "stopped\n");
+}
+
+/// An ettun leg whose adapter asks for a login, between two of other drivers.
+#[test]
+fn a_replaced_leg_logs_in_again_and_a_refused_login_stops_no_other_repair() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let f = Fixture::new("");
+    // Some hosts have no usable port inspector. This one sees no listener.
+    f.script("bin/ss", "exit 0\n");
+    f.script(
+        "adapter",
+        "case $1 in\n\
+         --fwdports-validate) exit 0 ;;\n\
+         --ettun-capabilities) printf '%s\\n' connect-v2 fwdports-prepare-v1 ;;\n\
+         --fwdports-prepare-v1) printf '%s\\n' \"$3\" >>\"$TRACE_ROOT/logins\"\n\
+         [ ! -e \"$TRACE_ROOT/refuse\" ] || exit 9 ;;\n\
+         *) exit 64 ;;\nesac\n",
+    );
+    let config = f.root.join("config/fwdports/tunnels.conf");
+    let leg = |name: &str, driver: &str, way: &str, port: u16| {
+        format!(
+            "leg {name} {driver}\nset {name} host edge\n\
+             set {name} {way}-forward 127.0.0.1:{port}:localhost:22\n"
+        )
+    };
+    fs::write(
+        &config,
+        format!(
+            "profile default\n{}{}set sample transport {}\n{}",
+            leg("first", "autossh", "remote", 22021),
+            leg("sample", "ettun", "remote", 22022),
+            f.root.join("adapter").display(),
+            leg("last", "ssh", "local", port),
+        ),
+    )
+    .unwrap();
+    f.script(
+        "fake-autossh",
+        "[ \"$1\" != -V ] || exec printf 'autossh 1.4g\\n'\nexec sleep 120\n",
+    );
+    f.script("fake-et", ET);
+    f.script(
+        "fake-ettun",
+        &ETTUN.replace(
+            "printf '%s\\n' \"$ETTUN_REMOTE_PORT_SLOT_V1\"",
+            "exec sleep 120\nprintf '%s\\n' \"$ETTUN_REMOTE_PORT_SLOT_V1\"",
+        ),
+    );
+    f.cli(&["start"]);
+    let active = fs::read_to_string(f.active()).unwrap();
+    let legs = f.leg_runtime().parent().unwrap().to_owned();
+    let evidence = |leg: &str| fs::read_to_string(legs.join(leg).join("pane")).unwrap();
+    let crash = |leg: &str| {
+        let record = evidence(leg);
+        let pid = record.lines().find_map(|l| l.strip_prefix("leader-pid\t"));
+        let pid: i32 = pid.unwrap().parse().unwrap();
+        // SAFETY: the evidence names this fixture's own process group.
+        assert_eq!(unsafe { libc::kill(-pid, libc::SIGKILL) }, 0);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let down = format!("  {leg} [");
+        while !f
+            .cli(&["status"])
+            .lines()
+            .any(|line| line.starts_with(&down) && line.contains("down"))
+        {
+            assert!(Instant::now() < deadline, "{leg} still lives");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let logins = || fs::read_to_string(f.root.join("logins")).unwrap();
+    assert_eq!(logins(), "sample\n");
+    let first = evidence("first");
+    crash("sample");
+    crash("last");
+    let last = evidence("last");
+    // The working leg's own program is not needed to repair the others.
+    fs::remove_file(f.root.join("fake-autossh")).unwrap();
+    fs::write(f.root.join("refuse"), "").unwrap();
+    let partial = f.command(&f.binary).arg("start").output().unwrap();
+    // The adapter's own status.
+    assert_eq!(partial.status.code(), Some(9), "{partial:?}");
+    let errors = String::from_utf8_lossy(&partial.stderr);
+    assert!(errors.contains("sample was not replaced"), "{errors}");
+    assert_ne!(evidence("last"), last);
+    assert_eq!(logins(), "sample\nsample\n");
+
+    // Of two failures, the first one's status counts: the last leg's port is taken.
+    crash("last");
+    let taken = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let failed = f.command(&f.binary).arg("start").output().unwrap();
+    assert_eq!(failed.status.code(), Some(9), "{failed:?}");
+    let errors = String::from_utf8_lossy(&failed.stderr);
+    assert!(errors.contains("last was not replaced"), "{errors}");
+    drop(taken);
+
+    fs::remove_file(f.root.join("refuse")).unwrap();
+    let report = f.cli(&["start"]);
+    assert!(
+        report.contains("replaced in profile default: sample, last\n"),
+        "{report}"
+    );
+    assert_eq!(evidence("first"), first);
     assert_eq!(fs::read_to_string(f.active()).unwrap(), active);
     assert_eq!(f.cli(&["stop"]), "stopped\n");
 }

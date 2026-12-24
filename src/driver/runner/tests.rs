@@ -875,3 +875,20 @@ fn a_leg_that_gives_up_can_name_the_drift() {
     fs::write(gate.join(ssh::gate::DRIFT_FILE), "ssh-config-drift\n").unwrap();
     assert_eq!(recorded_drift(&t.leg).as_deref(), Some("ssh-config-drift"));
 }
+
+#[test]
+fn only_an_identical_pinned_program_is_the_running_one() {
+    let t = Tree::new();
+    let pinned = pin(&t.generation).unwrap();
+    assert!(is_running_program(&pinned).unwrap());
+    // Another version of the same size.
+    let mut bytes = fs::read(&pinned).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(&pinned, &bytes).unwrap();
+    assert!(!is_running_program(&pinned).unwrap());
+    bytes.push(0);
+    fs::write(&pinned, &bytes).unwrap();
+    assert!(!is_running_program(&pinned).unwrap());
+    fs::remove_file(&pinned).unwrap();
+    assert!(is_running_program(&pinned).is_err());
+}

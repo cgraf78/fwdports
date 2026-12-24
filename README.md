@@ -11,11 +11,11 @@ picks a driver: plain OpenSSH `-L`/`-R` forwards, autossh, Eternal Terminal
 [ettun](https://github.com/cgraf78/ettun) relays for destinations reached
 through an ET host, or a trusted local executable you provide.
 
-Re-running `fwdports` is idempotent: a live, healthy set of forwards is left
-alone, and so is one whose only trouble is a leg that is restarting its ended
-session by itself or whose far side does not answer. A dead or unhealthy set is rebuilt as a whole (unless every
-leg opts to `preserve` a still-live degraded set), and a changed configuration
-needs `--force`. Compared with a handful of `ssh -fN` or autossh commands, you get
+Re-running `fwdports` is idempotent: working legs are left alone, and so is a leg
+that is restarting its ended session by itself or whose far side does not answer.
+A leg that is down, or whose check fails without opting to `preserve`, is replaced in
+its own pane without touching the others, and a changed configuration needs
+`--force`. Compared with a handful of `ssh -fN` or autossh commands, you get
 one place to see what is forwarded, whether each leg is alive, and whether
 each checked local port accepts connections.
 
@@ -114,10 +114,16 @@ additional behavior through its own manifest keys.
 
 One owned tmux session is supported. Repeating `start` with the same desired
 state is a no-churn success while the generation is live and its checks pass.
-A dead generation, dead controller, or restart-policy health failure is
-replaced sequentially; `preserve` keeps a still-live degraded generation, and
-so does a leg that is restarting its ended session or whose far side is silent,
-if nothing else fails.
+Otherwise `start` replaces the broken legs one after another: those that are down,
+and live ones with the `restart` policy whose check fails, unless they are still
+connecting. All other legs keep their sessions and logins, and `start` names those it
+leaves alone although something is wrong with them. A leg that cannot be replaced
+stays down, its reason is printed, `start` returns its status, and the next `start`
+tries it again. `fwdports repair LEG` replaces one leg on request, for example one
+whose far side is silent while the network works. The whole generation is rebuilt only
+when no leg or no controller is left, when somebody closed a leg's pane, or for an
+external driver's leg. After an upgrade a replaced leg runs the same version as the
+others, until `start --force` or a stop and start moves all of them.
 A differing configuration requires `--force`, which checks the replacement
 dependencies first, then deliberately resets the configured private scope.
 It stops a residual session only when it can establish ownership, retires
@@ -155,7 +161,7 @@ server rebooted, starts a new session by itself. Until that works it shows
 keep running. OpenSSH never asks for a password, a passphrase or a security key
 touch in a restart. If a login needs one, the leg ends after several attempts,
 and `fwdports start` starts it with you there. Until then a plain `start` leaves
-the profile alone, and `fwdports start --force` rebuilds every leg at once. See
+the leg alone, and `fwdports repair LEG` replaces it at once. See
 [the design](docs/design.md#restarting-an-ended-session).
 
 An `ettun` leg is `healthy` only while its far side answers through the tunnel,

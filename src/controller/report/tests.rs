@@ -627,3 +627,282 @@ fn a_report_changed_during_liveness_observation_emits_no_partial_output() {
     ));
     assert!(output.is_empty());
 }
+
+/// A generation of legs, `NAME[:DRIVER]`, with a live controller pane, whose program can
+/// replace single legs. `closed` is a port where nothing listens.
+struct Repairable {
+    fixture: Fixture,
+    tmux: TestServer,
+    name: Identifier,
+    published: Published,
+    _closed: std::net::TcpStream,
+}
+
+impl Repairable {
+    fn new(name: &str, legs: &[&str], settings: impl Fn(u16) -> String) -> Self {
+        let fixture = Fixture::new(name);
+        let tmux = TestServer::new(name);
+        // A client's own port: nothing listens there, and nobody else gets it.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut profile = "version\t1\nprofile\tdemo\n".to_owned();
+        for leg in legs {
+            let (leg, driver) = leg.split_once(':').unwrap_or((leg, "ettun"));
+            profile.push_str(&format!("leg\t{leg}\t{driver}\n"));
+        }
+        profile.push_str(&settings(closed.local_addr().unwrap().port()));
+        let published = pending_of(&fixture, &profile);
+        pin_fixture(&published);
+        generation::mark_replaces_legs(&published.generation).unwrap();
+        let name = Identifier::parse("fwdports").unwrap();
+        let mut session = None;
+        for leg in legs {
+            let leg = leg.split(':').next().unwrap();
+            session = Some(create_pane(&fixture, &tmux, &published, &name, session, leg).0);
+        }
+        let marker = fixture.dir.join("controller-pid");
+        let nonce = generation::nonce(&published.generation).unwrap();
+        let session = session.unwrap();
+        let command = tmux.waiter(&marker);
+        let pane = session::split(&tmux.server, session, nonce, &fixture.dir, &command).unwrap();
+        tmux.wait_pid(&marker);
+        let path = evidence::controller_path(&published.generation);
+        let binding = bind(&published, &path);
+        pane::record(&tmux.server, &System, session, pane, &binding, &fixture.ctx).unwrap();
+        activate_for(&published, &fixture, Probe::Failing);
+        Self {
+            fixture,
+            tmux,
+            name,
+            published,
+            _closed: closed,
+        }
+    }
+
+    fn controller(&self) -> Controller<'_, crate::controller::tests::UnusedDrivers> {
+        scene(&self.fixture, &self.tmux.server, &self.name)
+    }
+
+    fn diagnosis(&self) -> Repair {
+        diagnose(&self.controller(), &self.published).unwrap()
+    }
+
+    fn evidence(&self, leg: &str) -> PathBuf {
+        let leg = Identifier::parse(leg).unwrap();
+        evidence::leg_path(&self.published.generation, &leg)
+    }
+
+    /// Let the leg's startup grace pass.
+    fn age(&self, leg: &str) {
+        let file = fs::File::options().append(true).open(self.evidence(leg));
+        let hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+        file.unwrap().set_modified(hour_ago).unwrap();
+    }
+
+    fn end(&self, leg: &str) {
+        self.end_pane(&self.evidence(leg));
+    }
+
+    fn end_pane(&self, path: &Path) {
+        let recorded = evidence::read(&bind(&self.published, path), &self.fixture.ctx).unwrap();
+        crate::process::Signaller::signal_group(
+            &System,
+            recorded.pgid,
+            crate::process::Signal::Kill,
+        )
+        .unwrap();
+        self.tmux.wait_dead(recorded.session, recorded.pane);
+    }
+}
+
+fn legs_of(repair: Repair) -> Vec<(String, Trouble)> {
+    let Repair::Legs(found) = repair else {
+        panic!("wanted single legs");
+    };
+    let one = |(leg, trouble): (Identifier, _)| (leg.as_str().to_owned(), trouble);
+    found.into_iter().map(one).collect()
+}
+
+fn one(leg: &str, trouble: Trouble) -> Vec<(String, Trouble)> {
+    vec![(leg.to_owned(), trouble)]
+}
+
+/// A check of `leg` on a port where nothing listens.
+fn refused(leg: &str, port: u16) -> String {
+    format!("check\t{leg}\ttcp\t127.0.0.1\t{port}\t{leg}\n")
+}
+
+#[test]
+fn a_leg_whose_port_is_refused_is_replaced_unless_it_can_still_get_ready() {
+    let t = Repairable::new("report-refused", &["web", "mail"], |port| {
+        refused("web", port)
+    });
+    hear(&t.published, "web", Some(ANSWERED));
+    // It was started just now.
+    assert_eq!(legs_of(t.diagnosis()), one("web", Trouble::Connecting));
+    t.age("web");
+    assert_eq!(legs_of(t.diagnosis()), one("web", Trouble::Refused));
+    // It is still logging in, for example.
+    hear(&t.published, "web", None);
+    assert_eq!(legs_of(t.diagnosis()), one("web", Trouble::Connecting));
+    hear(&t.published, "web", Some(ANSWERED));
+    let runtime = t.evidence("web");
+    restart::publish(runtime.parent().unwrap(), 1);
+    assert_eq!(legs_of(t.diagnosis()), one("web", Trouble::Restarting));
+    restart::clear(runtime.parent().unwrap());
+    assert_eq!(legs_of(t.diagnosis()), one("web", Trouble::Refused));
+}
+
+#[test]
+fn a_stock_et_leg_connects_until_its_login_succeeded() {
+    let t = Repairable::new("report-et-login", &["web:et", "mail"], |port| {
+        refused("web", port)
+    });
+    t.age("web");
+    assert_eq!(legs_of(t.diagnosis()), one("web", Trouble::Connecting));
+    restart::connected(t.evidence("web").parent().unwrap());
+    assert_eq!(legs_of(t.diagnosis()), one("web", Trouble::Refused));
+}
+
+#[test]
+fn preserve_keeps_a_leg_only_while_it_lives() {
+    let t = Repairable::new("report-preserve", &["web", "mail"], |port| {
+        refused("web", port) + "failure\tweb\tpreserve\n"
+    });
+    hear(&t.published, "web", Some(ANSWERED));
+    t.age("web");
+    assert_eq!(legs_of(t.diagnosis()), one("web", Trouble::Preserved));
+    t.end("web");
+    assert_eq!(legs_of(t.diagnosis()), one("web", Trouble::Down));
+}
+
+#[test]
+fn a_silent_leg_is_named_but_not_replaced() {
+    let t = Repairable::new("report-silent", &["web", "mail"], |_| String::new());
+    hear(&t.published, "web", Some("waiting      600\n"));
+    t.age("web");
+    t.end("mail");
+    let found = legs_of(t.diagnosis());
+    assert_eq!(
+        found,
+        [
+            ("web".to_owned(), Trouble::Silent(600)),
+            ("mail".to_owned(), Trouble::Down)
+        ]
+    );
+    assert!(!found[0].1.needs_replacement() && found[1].1.needs_replacement());
+}
+
+#[test]
+fn a_dead_controller_needs_a_new_generation() {
+    let t = Repairable::new("report-unwatched", &["web", "mail"], |_| String::new());
+    t.end("mail");
+    assert_eq!(legs_of(t.diagnosis()), one("mail", Trouble::Down));
+    t.end_pane(&evidence::controller_path(&t.published.generation));
+    assert_eq!(t.diagnosis(), Repair::Everything);
+}
+
+/// Reports every external leg in one state.
+struct Reporting(DriverLiveness);
+
+impl ExternalDrivers for Reporting {
+    fn liveness(&self, _: DriverLeg<'_>, _: PaneId) -> Result<DriverLiveness, DriverError> {
+        Ok(self.0)
+    }
+
+    fn cleanup(&self, _: DriverLeg<'_>, _: Option<PaneId>) -> Result<(), DriverError> {
+        panic!("a look cleans nothing up")
+    }
+}
+
+#[test]
+fn an_external_leg_is_never_replaced_alone() {
+    let t = Repairable::new("report-external", &["web:example", "mail"], |port| {
+        refused("web", port)
+    });
+    let look = |state| {
+        let controller = scene(&t.fixture, &t.tmux.server, &t.name);
+        let controller = Controller {
+            root: controller.root,
+            server: controller.server,
+            trust: controller.trust,
+            session_name: controller.session_name,
+            bound: controller.bound,
+            drivers: &Reporting(state),
+        };
+        diagnose(&controller, &t.published).unwrap()
+    };
+    let request = repairable(&t.controller(), &t.published, "web").unwrap();
+    assert_eq!(request, Err(Unrepairable::Alone));
+    // It was started just now.
+    assert_eq!(
+        legs_of(look(DriverLiveness::Live)),
+        one("web", Trouble::Connecting)
+    );
+    assert_eq!(look(DriverLiveness::Down), Repair::Everything);
+    t.age("web");
+    assert_eq!(look(DriverLiveness::Live), Repair::Everything);
+}
+
+#[test]
+fn a_pane_that_somebody_closed_needs_a_new_generation() {
+    let t = Repairable::new("report-closed", &["web", "mail"], |_| String::new());
+    let path = t.evidence("mail");
+    let recorded = evidence::read(&bind(&t.published, &path), &t.fixture.ctx).unwrap();
+    t.end("mail");
+    t.tmux.ctl(&["kill-pane", "-t", &recorded.pane.to_string()]);
+    assert_eq!(t.diagnosis(), Repair::Everything);
+}
+
+#[test]
+fn a_silent_leg_is_replaced_on_request_only_if_its_neighbor_answers() {
+    let route = |leg: &str, host: &str| format!("set\t{leg}\thost\t{host}\n");
+    let t = Repairable::new("report-request", &["web", "mail", "far", "other"], |_| {
+        route("web", "near")
+            + &route("mail", "near")
+            + &route("far", "elsewhere")
+            + &route("other", "near")
+            + "set\tother\ttransport\t/opt/other\n"
+    });
+    let request = |leg| repairable(&t.controller(), &t.published, leg).unwrap();
+    let web = Identifier::parse("web").unwrap();
+    hear(&t.published, "web", Some("waiting      600\n"));
+    hear(&t.published, "mail", Some("waiting      600\n"));
+    // Another place has a network of its own.
+    hear(&t.published, "far", Some(ANSWERED));
+    // So can another way to the same place.
+    hear(&t.published, "other", Some(ANSWERED));
+    assert_eq!(request("web"), Err(Unrepairable::CanResume(600)));
+    hear(&t.published, "mail", Some(ANSWERED));
+    assert_eq!(request("web"), Ok(web.clone()));
+    hear(&t.published, "mail", Some("waiting      600\n"));
+    t.end("web");
+    assert_eq!(request("web"), Ok(web));
+    assert_eq!(request("none"), Err(Unrepairable::Unknown));
+}
+
+#[test]
+fn inspect_shows_a_leg_whose_successor_is_not_recorded_yet() {
+    let t = Repairable::new("report-successor", &["web", "mail"], |_| String::new());
+    let path = t.evidence("mail");
+    let binding = bind(&t.published, &path);
+    let recorded = evidence::read(&binding, &t.fixture.ctx).unwrap();
+    t.end("mail");
+    tmux_replace::publish(&binding, &recorded).unwrap();
+    let marker = t.fixture.dir.join("successor");
+    session::respawn_transport(
+        &t.tmux.server,
+        recorded.session,
+        generation::nonce(&t.published.generation).unwrap(),
+        recorded.pane,
+        &t.fixture.dir,
+        &[],
+        &t.tmux.waiter(&marker),
+    )
+    .unwrap();
+    t.tmux.wait_pid(&marker);
+    let mut output = Vec::new();
+    inspect(&t.controller(), &mut output).unwrap();
+    let output = String::from_utf8(output).unwrap();
+    assert!(output.contains("tmux: down; "), "{output}");
+}

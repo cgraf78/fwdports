@@ -51,6 +51,12 @@ impl Traffic {
         Self::read_at(runtime, SystemTime::now())
     }
 
+    /// Whether this leg's engine records traffic but no session was ready yet,
+    /// as while it still logs in.
+    pub fn never(runtime: &Path) -> bool {
+        fs::symlink_metadata(runtime.join(RECORD)).is_err() && supported(runtime)
+    }
+
     fn read_at(runtime: &Path, now: SystemTime) -> Self {
         let path = runtime.join(RECORD);
         // The time first: an update in between only makes the line look older.

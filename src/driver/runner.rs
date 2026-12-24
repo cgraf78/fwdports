@@ -15,7 +15,7 @@ use crate::trust::FileIdentity;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Metadata};
-use std::io;
+use std::io::{self, Read as _};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
@@ -94,22 +94,26 @@ impl Kind {
 /// the generation and hold the lifecycle lock through subsequent publication.
 /// The installed file itself is never linked into the runtime.
 pub fn pin(generation: &Path) -> io::Result<PathBuf> {
+    publish_image(generation, running_image()?)
+}
+
+fn running_image() -> io::Result<File> {
     let (image, linker) = running_path()?;
     // On Linux the procfs link opens the *running* inode, including after an
     // install swaps the directory entry while this command is preparing it.
     // Termux's explicit linker invocation instead needs the program pathname.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let input = if linker {
-        File::open(&image)?
+        File::open(&image)
     } else {
-        File::open("/proc/self/exe")?
+        File::open("/proc/self/exe")
     };
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let input = {
         let _ = linker;
-        File::open(&image)?
+        File::open(&image)
     };
-    publish_image(generation, input)
+    input
 }
 
 /// Copy the opened executable rather than following an installed path again.
@@ -268,6 +272,23 @@ fn valid_program(path: &Path) -> io::Result<FileIdentity> {
     Ok(FileIdentity::from(&meta))
 }
 
+/// Whether the running program is the pinned one, byte for byte: a newer or older
+/// one could prepare a runtime that the pinned one does not understand.
+pub fn is_running_program(program: &Path) -> io::Result<bool> {
+    if is_current_image(program) {
+        return Ok(true);
+    }
+    let (mut pinned, meta) = open_private_image(program)?;
+    let mut running = running_image()?;
+    if running.metadata()?.len() != meta.len() {
+        return Ok(false);
+    }
+    let mut contents = [Vec::new(), Vec::new()];
+    pinned.read_to_end(&mut contents[0])?;
+    running.read_to_end(&mut contents[1])?;
+    Ok(contents[0] == contents[1])
+}
+
 /// Whether the program executing now is the trusted pinned image. On
 /// procfs platforms compare the running inode so a replaced path is not
 /// mistaken for current code. Termux's explicit linker invocation uses
@@ -393,7 +414,6 @@ fn mismatched_image() -> io::Error {
 
 /// Read a private regular image without following symbolic links. The
 /// metadata belongs to the descriptor whose bytes will be compared.
-#[cfg(any(test, target_os = "android"))]
 fn open_private_image(path: &Path) -> io::Result<(File, Metadata)> {
     let image = fileio::open_regular(path)?;
     let metadata = image.metadata()?;

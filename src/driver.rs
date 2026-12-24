@@ -55,6 +55,8 @@ pub mod keys {
     pub const LOCAL_FORWARD: &str = "local-forward";
     /// A remote forward.
     pub const REMOTE_FORWARD: &str = "remote-forward";
+    /// The program that carries an ettun leg instead of stock ET.
+    pub const TRANSPORT: &str = "transport";
 }
 
 /// Which forward a refusal concerns.

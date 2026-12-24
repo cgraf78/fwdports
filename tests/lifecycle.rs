@@ -5,6 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -236,4 +237,394 @@ fn attach_with_no_active_generation_does_not_need_tmux() {
         .output()
         .unwrap();
     assert_eq!(result.status.code(), Some(1), "{result:?}");
+}
+
+const TWO_LEGS: &str = "profile default\n\
+     leg sample ssh\nset sample host edge\nset sample remote-forward 22022:localhost:22\n\
+     leg second ssh\nset second host edge\nset second remote-forward 22023:localhost:22\n";
+
+/// What identifies a leg's process and its place in tmux.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Pane {
+    session: String,
+    pane: String,
+    pid: i32,
+}
+
+impl Fixture {
+    fn configured(profile: &str) -> Self {
+        let f = Self::new();
+        fs::write(f.root.join("config/fwdports/tunnels.conf"), profile).unwrap();
+        f
+    }
+
+    /// Some hosts have no usable port inspector. This one sees no listener, so
+    /// only the loopback check decides whether a port is taken.
+    fn inspect_no_ports(&self) {
+        let shell = if cfg!(target_os = "android") {
+            "/system/bin/sh"
+        } else {
+            "/bin/sh"
+        };
+        let path = self.root.join("ss");
+        fs::write(&path, format!("#!{shell}\nexit 0\n")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    fn generation(&self) -> PathBuf {
+        let active = fs::read_to_string(self.active()).unwrap();
+        let name = active
+            .lines()
+            .find_map(|line| line.strip_prefix("generation\t"));
+        self.root
+            .join("state/fwdports/generations")
+            .join(name.unwrap())
+    }
+
+    fn pane(&self, leg: &str) -> Pane {
+        let record = fs::read_to_string(self.generation().join("legs").join(leg).join("pane"));
+        let record = record.unwrap();
+        let field = |key: &str| {
+            let line = record.lines().find_map(|line| line.strip_prefix(key));
+            line.unwrap().trim().to_owned()
+        };
+        Pane {
+            session: field("session-id\t"),
+            pane: field("pane-id\t"),
+            pid: field("leader-pid\t").parse().unwrap(),
+        }
+    }
+
+    /// End a leg's supervisor, as a crash would, and wait until tmux has noticed.
+    fn crash(&self, leg: &str) {
+        let pid = self.pane(leg).pid;
+        // SAFETY: the evidence names this fixture's own process group.
+        assert_eq!(unsafe { libc::kill(-pid, libc::SIGKILL) }, 0);
+        self.wait(|status| status.contains(&format!("{leg} [ssh]: down")));
+    }
+
+    fn wait(&self, done: impl Fn(&str) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let output = self.cli(&["status"]);
+            let status = String::from_utf8_lossy(&output.stdout).into_owned();
+            if done(&status) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{output:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+fn alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only asks.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+#[test]
+fn start_replaces_only_the_leg_that_is_down() {
+    let f = Fixture::configured(TWO_LEGS);
+    success(f.cli(&["start"]));
+    let active = fs::read(f.active()).unwrap();
+    let (sample, second) = (f.pane("sample"), f.pane("second"));
+    f.crash("second");
+
+    let report = success(f.cli(&["start"]));
+    assert!(
+        report.starts_with(
+            "fwdports: replacing second [ssh] (down)\n\
+             fwdports: replaced in profile default: second\n\
+             fwdports: forwards\n"
+        ),
+        "{report}"
+    );
+    assert_eq!(fs::read(f.active()).unwrap(), active);
+    assert_eq!(f.pane("sample"), sample);
+    assert!(alive(sample.pid));
+    let replaced = f.pane("second");
+    assert_ne!(replaced.pid, second.pid);
+    assert!(alive(replaced.pid));
+    assert_eq!(
+        (replaced.session, replaced.pane),
+        (second.session, second.pane)
+    );
+    assert_eq!(
+        success(f.cli(&["status"])),
+        "live/unverified\n  sample [ssh]: live/unverified\n  second [ssh]: live/unverified\n"
+    );
+    // The replaced leg is as much part of the generation as before.
+    assert_eq!(success(f.cli(&["stop"])), "stopped\n");
+    assert!(!alive(sample.pid) && !alive(replaced.pid));
+}
+
+#[test]
+fn a_replaced_leg_can_be_replaced_again() {
+    let f = Fixture::configured(TWO_LEGS);
+    success(f.cli(&["start"]));
+    let sample = f.pane("sample");
+    for _ in 0..2 {
+        f.crash("second");
+        success(f.cli(&["start"]));
+    }
+    assert_eq!(f.pane("sample"), sample);
+}
+
+#[test]
+fn start_builds_a_new_generation_when_no_leg_is_left() {
+    let f = Fixture::configured(TWO_LEGS);
+    success(f.cli(&["start"]));
+    let before = f.generation();
+    f.crash("sample");
+    f.crash("second");
+    let report = success(f.cli(&["start"]));
+    assert!(report.contains("started profile default"), "{report}");
+    assert_ne!(f.generation(), before);
+}
+
+#[test]
+fn start_rebuilds_a_generation_whose_program_cannot_replace_a_leg() {
+    let f = Fixture::configured(TWO_LEGS);
+    success(f.cli(&["start"]));
+    let before = f.generation();
+    fs::remove_file(before.join("leg-replacement-v1")).unwrap();
+    f.crash("second");
+    success(f.cli(&["start"]));
+    assert_ne!(f.generation(), before);
+}
+
+#[test]
+fn a_missing_dependency_leaves_the_down_leg_and_the_others_alone() {
+    let f = Fixture::configured(TWO_LEGS);
+    success(f.cli(&["start"]));
+    let (active, sample) = (fs::read(f.active()).unwrap(), f.pane("sample"));
+    f.crash("second");
+    let failed = f
+        .command(&f.binary)
+        .arg("start")
+        .env("FWDPORTS_SSH_COMMAND", f.root.join("missing"))
+        .output()
+        .unwrap();
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    assert_eq!(fs::read(f.active()).unwrap(), active);
+    assert_eq!(f.pane("sample"), sample);
+    assert!(success(f.cli(&["status"])).contains("second [ssh]: down (pane exited)"));
+}
+
+#[test]
+fn a_leg_that_cannot_be_prepared_stays_down_until_the_next_start() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let f = Fixture::configured(&format!(
+        "{TWO_LEGS}leg third ssh\nset third host edge\nset third local-forward {port}:localhost:22\n"
+    ));
+    f.inspect_no_ports();
+    success(f.cli(&["start"]));
+    let (active, sample) = (fs::read(f.active()).unwrap(), f.pane("sample"));
+    f.crash("second");
+    f.crash("third");
+    // Another program took the port meanwhile.
+    let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let partial = f.cli(&["start"]);
+    let errors = String::from_utf8_lossy(&partial.stderr);
+    assert_eq!(partial.status.code(), Some(1), "{partial:?}");
+    assert!(errors.contains("third was not replaced: "), "{errors}");
+    let report = String::from_utf8_lossy(&partial.stdout);
+    assert!(
+        report.contains("replaced in profile default: second\n"),
+        "{report}"
+    );
+    let status = success(f.cli(&["status"]));
+    assert!(status.starts_with("down\n"), "{status}");
+    assert!(status.contains("second [ssh]: live/unverified"), "{status}");
+    assert!(
+        status.contains("third [ssh]: down (replacement not finished)"),
+        "{status}"
+    );
+
+    drop(listener);
+    let report = success(f.cli(&["start"]));
+    assert!(
+        report.contains("replaced in profile default: third\n"),
+        "{report}"
+    );
+    assert_eq!(fs::read(f.active()).unwrap(), active);
+    assert_eq!(f.pane("sample"), sample);
+}
+
+#[test]
+fn stop_ends_a_generation_with_an_unfinished_replacement() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let f = Fixture::configured(&format!(
+        "{TWO_LEGS}leg third ssh\nset third host edge\nset third local-forward {port}:localhost:22\n"
+    ));
+    f.inspect_no_ports();
+    success(f.cli(&["start"]));
+    f.crash("third");
+    let _listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    assert!(!f.cli(&["start"]).status.success());
+    let sample = f.pane("sample");
+    assert_eq!(success(f.cli(&["stop"])), "stopped\n");
+    assert!(!alive(sample.pid));
+}
+
+#[test]
+fn repair_replaces_a_live_leg_alone() {
+    let f = Fixture::configured(TWO_LEGS);
+    success(f.cli(&["start"]));
+    let (active, sample, second) = (
+        fs::read(f.active()).unwrap(),
+        f.pane("sample"),
+        f.pane("second"),
+    );
+    let report = success(f.cli(&["repair", "sample"]));
+    assert!(
+        report.contains("replaced in profile default: sample\n"),
+        "{report}"
+    );
+    assert_eq!(fs::read(f.active()).unwrap(), active);
+    assert_eq!(f.pane("second"), second);
+    assert!(!alive(sample.pid));
+    assert!(alive(f.pane("sample").pid));
+}
+
+#[test]
+fn repair_refuses_what_it_cannot_replace_alone() {
+    let f = Fixture::configured(TWO_LEGS);
+    let refused = |args: &[&str], reason: &str| {
+        let result = f.cli(args);
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        let errors = String::from_utf8_lossy(&result.stderr);
+        assert!(errors.contains(reason), "{errors}");
+    };
+    refused(&["repair", "sample"], "nothing is running");
+    success(f.cli(&["start"]));
+    let active = fs::read(f.active()).unwrap();
+    refused(&["repair", "third"], "profile default has no leg third");
+    refused(
+        &["repair", "sample", "other"],
+        "a different profile or driver is running",
+    );
+    fs::remove_file(f.generation().join("leg-replacement-v1")).unwrap();
+    refused(
+        &["repair", "sample"],
+        "sample cannot be replaced alone here",
+    );
+    assert_eq!(fs::read(f.active()).unwrap(), active);
+}
+
+/// Only Linux runs a program with bytes appended: macOS checks its signature.
+#[cfg(target_os = "linux")]
+#[test]
+fn another_version_leaves_a_repair_to_the_program_of_the_generation() {
+    let f = Fixture::configured(TWO_LEGS);
+    success(f.cli(&["start"]));
+    let (active, sample) = (fs::read(f.active()).unwrap(), f.pane("sample"));
+    f.crash("second");
+    let other = f.root.join("fwdports-other");
+    let mut image = fs::read(&f.binary).unwrap();
+    image.extend_from_slice(b"another version");
+    fs::write(&other, image).unwrap();
+    fs::set_permissions(&other, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let result = f.command(&other).arg("start").output().unwrap();
+    let report = success(result);
+    assert!(
+        report.contains("replaced in profile default: second\n"),
+        "{report}"
+    );
+    assert_eq!(fs::read(f.active()).unwrap(), active);
+    assert_eq!(f.pane("sample"), sample);
+    assert!(alive(f.pane("second").pid));
+}
+
+#[test]
+fn a_leg_that_cannot_be_verified_does_not_keep_another_one_down() {
+    let f = Fixture::configured(&format!(
+        "{TWO_LEGS}leg third ssh\nset third host edge\nset third remote-forward 22024:localhost:22\n"
+    ));
+    success(f.cli(&["start"]));
+    let (active, sample, third) = (
+        fs::read(f.active()).unwrap(),
+        f.pane("sample"),
+        f.pane("third"),
+    );
+    f.crash("second");
+    // Evidence of another process than the one that runs there.
+    let path = f.generation().join("legs/third/pane");
+    let record = fs::read_to_string(&path).unwrap();
+    let start = record.lines().find(|l| l.starts_with("leader-start\t"));
+    let start = start.unwrap();
+    fs::write(&path, record.replace(start, &format!("{start}1"))).unwrap();
+
+    let partial = f.cli(&["start"]);
+    assert_eq!(partial.status.code(), Some(74), "{partial:?}");
+    let report = String::from_utf8_lossy(&partial.stdout);
+    assert!(
+        report.contains("replaced in profile default: second\n"),
+        "{report}"
+    );
+    let errors = String::from_utf8_lossy(&partial.stderr);
+    assert!(errors.contains("third was left alone: "), "{errors}");
+    assert!(alive(third.pid));
+    assert_eq!(f.pane("sample"), sample);
+    assert_eq!(fs::read(f.active()).unwrap(), active);
+
+    fs::write(&path, record).unwrap();
+    assert!(success(f.cli(&["status"])).starts_with("live/unverified\n"));
+}
+
+/// A newer version hands a repair over to the generation's own program. If the
+/// last leg ends in between, that program must not remove itself with the
+/// generation: macOS could not start another one then.
+#[test]
+fn the_program_of_a_generation_does_not_rebuild_it() {
+    let f = Fixture::configured(TWO_LEGS);
+    success(f.cli(&["start"]));
+    let before = f.generation();
+    f.crash("sample");
+    f.crash("second");
+    let pinned = before.join("fwdports-internal");
+    let refused = f.command(&pinned).arg("start").output().unwrap();
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("run `fwdports start` again"),
+        "{refused:?}"
+    );
+    assert_eq!(f.generation(), before);
+    assert!(pinned.exists());
+    success(f.cli(&["start"]));
+    assert_ne!(f.generation(), before);
+}
+
+#[test]
+fn a_replaced_leg_gets_the_agent_of_whoever_replaces_it() {
+    let f = Fixture::configured(TWO_LEGS);
+    let ssh = f.root.join("ssh-fixture");
+    let body = fs::read_to_string(&ssh).unwrap();
+    let body = body.replace(
+        "exec sleep 120",
+        "printf '%s\\n' \"${SSH_AUTH_SOCK-none}\" >>\"$HOME/agents\"; exec sleep 120",
+    );
+    fs::write(&ssh, body).unwrap();
+    let agents = || fs::read_to_string(f.root.join("agents")).unwrap_or_default();
+    let wait = |count: usize| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while agents().lines().count() < count {
+            assert!(Instant::now() < deadline, "{}", agents());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    success(f.cli(&["start"]));
+    wait(2);
+    let mut repair = f.command(&f.binary);
+    repair
+        .args(["repair", "sample"])
+        .env("SSH_AUTH_SOCK", "/run/new-agent");
+    success(repair.output().unwrap());
+    wait(3);
+    assert_eq!(agents(), "none\nnone\n/run/new-agent\n");
 }

@@ -258,6 +258,19 @@ impl Fixture {
         f
     }
 
+    /// Some hosts have no usable port inspector. This one sees no listener, so
+    /// only the loopback check decides whether a port is taken.
+    fn inspect_no_ports(&self) {
+        let shell = if cfg!(target_os = "android") {
+            "/system/bin/sh"
+        } else {
+            "/bin/sh"
+        };
+        let path = self.root.join("ss");
+        fs::write(&path, format!("#!{shell}\nexit 0\n")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
     fn generation(&self) -> PathBuf {
         let active = fs::read_to_string(self.active()).unwrap();
         let name = active
@@ -406,6 +419,7 @@ fn a_leg_that_cannot_be_prepared_stays_down_until_the_next_start() {
     let f = Fixture::configured(&format!(
         "{TWO_LEGS}leg third ssh\nset third host edge\nset third local-forward {port}:localhost:22\n"
     ));
+    f.inspect_no_ports();
     success(f.cli(&["start"]));
     let (active, sample) = (fs::read(f.active()).unwrap(), f.pane("sample"));
     f.crash("second");
@@ -447,6 +461,7 @@ fn stop_ends_a_generation_with_an_unfinished_replacement() {
     let f = Fixture::configured(&format!(
         "{TWO_LEGS}leg third ssh\nset third host edge\nset third local-forward {port}:localhost:22\n"
     ));
+    f.inspect_no_ports();
     success(f.cli(&["start"]));
     f.crash("third");
     let _listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();

@@ -50,7 +50,9 @@ complete kernel process session anchored by the authenticated tmux pane leader
 PID. Linux and Termux read process data under `/proc`. On macOS, the native
 enumerator reads the process table with libproc and calls `getsid(2)` because
 `ps sess` is a sanitized kernel pointer. Every
-platform requires two complete scans with no live member. Zombie and dead rows
+platform requires two complete scans with no live member, or another process
+lifetime at the leader's PID: the kernel gives a PID to a new process only
+while no session or process group has that ID. Zombie and dead rows
 remain ownership evidence but are inert for cleanup because they cannot execute,
 fork, receive another signal, or retain a forwarding socket. Its first terminal
 Ctrl-C gets a bounded graceful wait, and a still-authenticated pane receives
@@ -59,7 +61,7 @@ leg before waiting on any of them; overlapping the waits grants no extra
 authority, because each interrupt and escalation reauthenticates its own pane
 and session at the signal boundary. Active copy mode is cancelled in the same
 tmux command sequence so it cannot swallow either interrupt. fwdports reports
-success only after two complete scans find no live session member and never
+success only with that proof of an empty session and never
 substitutes KILL for ettun's cleanup contract. A missing leader, changed session scope,
 surviving session, or incomplete enumeration fails closed. An ettun adapter is
 trusted to remain foreground and must not call `setsid`, daemonize, change real

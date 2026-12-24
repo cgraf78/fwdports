@@ -10,6 +10,7 @@ use crate::process::{owner, scope};
 use crate::tmux::evidence::Evidence;
 use crate::tmux::stop::{Interrupt, Stop};
 use std::thread;
+use std::time::Instant;
 
 impl<D: ExternalDrivers + ?Sized> Locked<'_, '_, D> {
     pub(super) fn stop_with<T: ProcessTable, S: Signaller>(
@@ -98,18 +99,36 @@ impl<D: ExternalDrivers + ?Sized> Locked<'_, '_, D> {
                 break;
             }
         }
+        // One deadline for all: without a network no leg can drain, and waiting
+        // out each one in turn would add up. It is twice the ordinary bound,
+        // because an orderly remote cleanup can take longer than one.
+        let drained = Instant::now() + bound.span() * 2;
         // Do not strand previously interrupted sessions halfway through
         // teardown when a subsequent pane could not be authenticated.
+        let mut forced = Vec::new();
         for (binding, pending) in interrupted {
             let result = self
                 .lock
                 .ensure_current()
                 .map_err(Error::Lock)
                 .and_then(|()| {
-                    stop::finish_ettun(&stopping(binding), pending).map_err(Error::Stop)
+                    stop::force_ettun(&stopping(binding), pending, drained).map_err(Error::Stop)
                 });
-            if let Err(err) = result {
-                failure.get_or_insert(err);
+            match result {
+                Ok(Interrupt::Pending(pending)) => forced.push((binding, pending)),
+                Ok(Interrupt::Done(_)) => {}
+                Err(err) => {
+                    failure.get_or_insert(err);
+                }
+            }
+        }
+        // A forced exit takes a while too, so those overlap as well. They
+        // compete for the processor then, so each adds to the shared deadline.
+        let legs_forced = u32::try_from(forced.len()).unwrap_or(u32::MAX);
+        let ended = Instant::now() + bound.span().saturating_mul(legs_forced);
+        for (binding, pending) in forced {
+            if let Err(err) = stop::finish_ettun(&stopping(binding), &pending, ended) {
+                failure.get_or_insert(err.into());
             }
         }
         if let Some(err) = failure {

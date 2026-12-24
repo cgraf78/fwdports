@@ -897,7 +897,7 @@ fn ettun_survivor_of_an_exited_leader_fails_closed() {
     // SAFETY: kill sends a signal to one PID the fixture just started.
     unsafe { libc::kill(scene.leader as libc::pid_t, libc::SIGKILL) };
     scene.test.wait_dead(scene.session, scene.pane);
-    let err = finish_ettun(&scene.system(3), pending).unwrap_err();
+    let err = force_ettun(&scene.system(3), pending, Instant::now()).unwrap_err();
     assert!(
         matches!(err, StopError::LeaderExitedSessionRemains),
         "{err:?}"
@@ -970,7 +970,7 @@ fn ettun_second_interrupt_that_cannot_be_typed_fails_closed() {
 }
 
 #[test]
-fn ettun_finish_refuses_another_panes_interrupt() {
+fn ettun_force_refuses_another_panes_interrupt() {
     let scene = Scene::new("stop-ettun-mismatch", Mode::EttunInterruptForce);
     let Interrupt::Pending(pending) = interrupt_ettun(&scene.system(20)).unwrap() else {
         panic!("the interrupt finished the stop");
@@ -987,7 +987,7 @@ fn ettun_finish_refuses_another_panes_interrupt() {
         },
         ..scene.system(20)
     };
-    let err = finish_ettun(&stop, pending).unwrap_err();
+    let err = force_ettun(&stop, pending, Instant::now()).unwrap_err();
     assert!(matches!(err, StopError::MismatchedPending), "{err:?}");
 }
 
@@ -1043,10 +1043,14 @@ fn ettun_interrupt_leaves_the_session_pending() {
     };
     assert_eq!(pending.sid(), id(scene.leader));
     wait_for(&scene.child_marker, |text| text == "1\n");
-    assert_eq!(
-        finish_ettun(&scene.system(20), pending).unwrap(),
-        Outcome::Term
-    );
+    let Interrupt::Pending(forced) =
+        force_ettun(&scene.system(20), pending, Instant::now()).unwrap()
+    else {
+        panic!("a session that ignores the first interrupt drained");
+    };
+    let stop = scene.system(20);
+    let ended = Instant::now() + stop.bound.span();
+    assert_eq!(finish_ettun(&stop, &forced, ended).unwrap(), Outcome::Term);
 }
 
 /// The real table, failing scans as `fails` decides from the interrupts

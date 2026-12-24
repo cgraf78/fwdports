@@ -407,7 +407,9 @@ stop delivers every ettun leg's first Ctrl-C, each after its own pane and
 session authentication, before waiting on any ettun leg, so their graceful
 remote cleanups overlap; legs of other drivers are still terminated in place.
 It then waits for and, if needed, escalates each interrupted leg, even after
-another leg fails closed. A stop interrupted after that first pass leaves
+another leg fails closed. The wait has one deadline for all legs, 4 seconds
+after the last first Ctrl-C, and forced exits overlap too, so legs that cannot
+drain without a network do not add up. A stop interrupted after that first pass leaves
 every ettun leg draining, so a resumed stop's first Ctrl-C can reach ettun as
 its second, force-cleanup request. The generation
 is removable only after two complete scans find no live session member.

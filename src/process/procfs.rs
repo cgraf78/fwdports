@@ -37,17 +37,29 @@ pub(super) fn inspect(pid: u32) -> Result<Option<Process>, ScanError> {
     }
 }
 
-/// Whether the line shows a process the kernel is releasing (state `X`,
-/// or `x` on Linux 2.6.33 to 3.13). Such a process has exited and been reaped;
-/// its group and session already read as -1, so it would otherwise fail
-/// the parse and with it the whole scan, whenever any process on the
-/// system happened to be mid-exit. A zombie (`Z`) has not been reaped and
-/// is still parsed: it stays a member of its group and session.
+/// Whether the line shows a process the kernel is releasing. Such a process
+/// has exited and been reaped; its group and session already read as -1, so
+/// it would otherwise fail the parse and with it the whole scan, whenever any
+/// process on the system happened to be mid-exit.
+///
+/// Its state is usually `X` (`x` on Linux 2.6.33 to 3.13), but the kernel
+/// reads the state before the group and session. A process reaped between
+/// the two shows its earlier state, mostly `Z`, so both reading as -1 decides
+/// as well. A zombie with its group and session has not been reaped and is
+/// still parsed: it stays a member of both.
+///
+/// For an instant a living process can look released too, when a thread other
+/// than its main one calls `exec`. One such look decides nothing: absence takes
+/// two scans, and a missing leader refuses a signal.
 fn released(line: &[u8]) -> bool {
     let Some(split) = line.windows(2).rposition(|pair| pair == b") ") else {
         return false;
     };
-    matches!(line.get(split + 2..split + 4), Some([b'X' | b'x', b' ']))
+    let mut fields = line[split + 2..].split(|byte| *byte == b' ');
+    let state = fields.next();
+    // After the parent come the group and the session.
+    let gone: Option<&[u8]> = Some(b"-1");
+    matches!(state, Some(b"X" | b"x")) || (fields.nth(1) == gone && fields.next() == gone)
 }
 
 fn is_gone(err: &io::Error) -> bool {

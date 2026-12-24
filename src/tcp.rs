@@ -11,8 +11,8 @@ use std::time::Duration;
 ///
 /// The kernel picks the client's port from its ephemeral range. When a local
 /// `address` lies in that range and nobody listens on it, the kernel can pick the
-/// very port that is being connected to. TCP then joins the socket to itself, and
-/// a dead port looks alive.
+/// very port that is being connected to. On Linux, TCP then joins the socket to
+/// itself, and a dead port looks alive. macOS fails such a connection.
 pub fn connect(address: &SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
     TcpStream::connect_timeout(address, timeout).and_then(refuse_itself)
 }

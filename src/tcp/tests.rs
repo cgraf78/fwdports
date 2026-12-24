@@ -4,8 +4,8 @@ use std::os::fd::{FromRawFd as _, OwnedFd};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
-/// A socket that is connected to its own port, as the kernel makes one by chance.
-fn connected_to_itself() -> TcpStream {
+/// Connect a socket to its own port, as the kernel does by chance on Linux.
+fn connect_to_itself() -> io::Result<TcpStream> {
     // SAFETY: socket takes plain integers, and the result is checked before use.
     let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
     assert!(fd >= 0, "socket: {}", io::Error::last_os_error());
@@ -23,15 +23,17 @@ fn connected_to_itself() -> TcpStream {
         let fd = socket.as_raw_fd();
         assert_eq!(libc::bind(fd, name, length), 0);
         assert_eq!(libc::getsockname(fd, name, &raw mut length), 0);
-        let status = libc::connect(fd, name, length);
-        assert_eq!(status, 0, "connect: {}", io::Error::last_os_error());
+        if libc::connect(fd, name, length) != 0 {
+            return Err(io::Error::last_os_error());
+        }
     }
-    socket.into()
+    Ok(socket.into())
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn a_connection_to_itself_is_refused_and_frees_its_port() {
-    let stream = connected_to_itself();
+    let stream = connect_to_itself().unwrap();
     let address = stream.local_addr().unwrap();
     assert_eq!(address, stream.peer_addr().unwrap());
 
@@ -39,6 +41,14 @@ fn a_connection_to_itself_is_refused_and_frees_its_port() {
 
     assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
     TcpListener::bind(address).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_makes_no_connection_to_itself() {
+    let error = connect_to_itself().unwrap_err();
+
+    assert_eq!(error.raw_os_error(), Some(libc::EINVAL));
 }
 
 #[test]

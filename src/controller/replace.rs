@@ -92,7 +92,23 @@ impl<D: ExternalDrivers + ?Sized> Locked<'_, '_, D> {
         environment: &[OsString],
         argv: &[C],
     ) -> Result<(), Error> {
-        let Controller { trust, server, .. } = self.controller;
+        self.relaunch_with(leg, retired, environment, argv, &System)
+    }
+
+    fn relaunch_with<C: AsRef<OsStr>>(
+        &self,
+        leg: DriverLeg<'_>,
+        retired: Retired,
+        environment: &[OsString],
+        argv: &[C],
+        table: &impl ProcessTable,
+    ) -> Result<(), Error> {
+        let Controller {
+            trust,
+            server,
+            bound,
+            ..
+        } = self.controller;
         self.running(leg.published)?;
         let nonce = generation::nonce(&leg.published.generation).ok_or(Error::Manifest)?;
         let Retired { path, evidence } = retired;
@@ -107,15 +123,19 @@ impl<D: ExternalDrivers + ?Sized> Locked<'_, '_, D> {
             argv,
         )
         .map_err(Error::Respawn)?;
-        pane::record(
-            server,
-            &System,
-            evidence.session,
-            evidence.pane,
-            &bind(leg.published, &path),
-            trust,
-        )
-        .map_err(Error::Record)?;
+        // tmux answers once it has forked. The new process takes its session and
+        // terminal only after that, so the first look can be too early.
+        retry(*bound, || {
+            pane::record(
+                server,
+                table,
+                evidence.session,
+                evidence.pane,
+                &bind(leg.published, &path),
+                trust,
+            )
+            .map_err(Error::Record)
+        })?;
         record::clear(&runtime).map_err(|err| Error::Inspect(runtime.join(record::FILE), err))
     }
 

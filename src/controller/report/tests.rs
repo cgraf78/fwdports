@@ -505,7 +505,7 @@ fn inspect_keeps_pane_identity_distinct_from_transport_and_check() {
     let text = String::from_utf8(output).unwrap();
     assert!(text.starts_with("fwdports inspect\n  overall: live/unverified\n  profile: demo\n"));
     assert!(text.contains(&format!("  generation: {nonce}\n")));
-    assert!(text.contains("local TCP connect only; not end-to-end destination proof"));
+    assert!(text.contains("local TCP connect, plus a first answer for et legs; not end-to-end"));
     assert!(text.contains(&format!(
         "(control); pane {controller_pane}; pid {controller_pid}\n"
     )));
@@ -727,7 +727,7 @@ fn one(leg: &str, trouble: Trouble) -> Vec<(String, Trouble)> {
     vec![(leg.to_owned(), trouble)]
 }
 
-/// A check of `leg` on a port where nothing listens.
+/// A check of `leg` on `port`, where usually nothing listens.
 fn refused(leg: &str, port: u16) -> String {
     format!("check\t{leg}\ttcp\t127.0.0.1\t{port}\t{leg}\n")
 }
@@ -872,7 +872,7 @@ fn a_silent_leg_is_replaced_on_request_only_if_its_neighbor_answers() {
     hear(&t.published, "far", Some(ANSWERED));
     // So can another way to the same place.
     hear(&t.published, "other", Some(ANSWERED));
-    assert_eq!(request("web"), Err(Unrepairable::CanResume(600)));
+    assert_eq!(request("web"), Err(Unrepairable::CanResume(Some(600))));
     hear(&t.published, "mail", Some(ANSWERED));
     assert_eq!(request("web"), Ok(web.clone()));
     hear(&t.published, "mail", Some("waiting      600\n"));
@@ -905,4 +905,105 @@ fn inspect_shows_a_leg_whose_successor_is_not_recorded_yet() {
     inspect(&t.controller(), &mut output).unwrap();
     let output = String::from_utf8(output).unwrap();
     assert!(output.contains("tmux: down; "), "{output}");
+}
+
+#[test]
+fn a_stock_et_leg_is_healthy_only_when_something_answers() {
+    let fixture = Fixture::new("report-et");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let published = pending_of(
+        &fixture,
+        &format!(
+            "version\t1\nprofile\tdemo\nleg\tweb\tet\n\
+             check\tweb\ttcp\t127.0.0.1\t{port}\tlogin\n"
+        ),
+    );
+    pin_fixture(&published);
+    let tmux = TestServer::new("report-et");
+    let name = Identifier::parse("fwdports").unwrap();
+    create_pane(&fixture, &tmux, &published, &name, None, "web");
+    let controller = scene(&fixture, &tmux.server, &name);
+    let report = |stored| {
+        activate_for(&published, &fixture, stored);
+        let mut output = Vec::new();
+        status(&controller, &mut output).unwrap();
+        String::from_utf8(output).unwrap()
+    };
+    // The port accepts, but nothing comes back, as in an outage.
+    for stored in [Probe::Passing, Probe::Failing, Probe::Unknown] {
+        assert_eq!(
+            report(stored),
+            "live/unverified\n  web [et]: live/unverified (no answer through: login)\n"
+        );
+    }
+    let Degradation::Passing(waiting) = degradation(&published).unwrap() else {
+        panic!("an unanswered check is no failure");
+    };
+    assert_eq!(waiting.state(), Status::LiveUnverified);
+
+    // A login banner, as from an SSH server. Earlier probes still wait here.
+    std::thread::spawn(move || {
+        use std::io::Write as _;
+        for stream in listener.incoming() {
+            let _ = stream.unwrap().write_all(b"SSH-2.0-test\r\n");
+        }
+    });
+    assert_eq!(report(Probe::Unknown), "healthy\n  web [et]: healthy\n");
+}
+
+#[test]
+fn a_stock_et_leg_without_an_answer_is_named_but_not_replaced() {
+    // It accepts and says nothing, like ET without a network.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let t = Repairable::new("report-et-silent", &["web:et", "mail"], |_| {
+        refused("web", port)
+    });
+    restart::connected(t.evidence("web").parent().unwrap());
+    t.age("web");
+    assert_eq!(legs_of(t.diagnosis()), one("web", Trouble::Unanswered));
+    assert!(!Trouble::Unanswered.needs_replacement());
+    let request = repairable(&t.controller(), &t.published, "web").unwrap();
+    assert_eq!(request, Err(Unrepairable::CanResume(None)));
+
+    let mut output = Vec::new();
+    inspect(&t.controller(), &mut output).unwrap();
+    let output = String::from_utf8(output).unwrap();
+    let check = format!(
+        "check: unknown; point-in-time local TCP connect and wait for an answer to \
+         127.0.0.1 port {port}"
+    );
+    assert!(output.contains(&check), "{output}");
+}
+
+#[test]
+fn a_silent_leg_is_replaced_on_request_if_an_et_neighbor_answers() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let t = Repairable::new("report-et-neighbor", &["web", "mail:et"], |_| {
+        refused("mail", port)
+    });
+    let request = || repairable(&t.controller(), &t.published, "web").unwrap();
+    hear(&t.published, "web", Some("waiting      600\n"));
+    assert_eq!(request(), Err(Unrepairable::CanResume(Some(600))));
+    std::thread::spawn(move || {
+        use std::io::Write as _;
+        for stream in listener.incoming() {
+            let _ = stream.unwrap().write_all(b"SSH-2.0-test\r\n");
+        }
+    });
+    assert_eq!(request(), Ok(Identifier::parse("web").unwrap()));
+}
+
+#[test]
+fn a_silent_leg_with_a_refused_port_is_replaced_on_request() {
+    let t = Repairable::new("report-silent-refused", &["web", "mail"], |port| {
+        refused("web", port)
+    });
+    hear(&t.published, "web", Some("waiting      600\n"));
+    t.age("web");
+    assert_eq!(legs_of(t.diagnosis()), one("web", Trouble::Refused));
+    let request = repairable(&t.controller(), &t.published, "web").unwrap();
+    assert_eq!(request, Ok(Identifier::parse("web").unwrap()));
 }

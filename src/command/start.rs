@@ -243,10 +243,10 @@ impl Start<'_> {
                 waiting = report::waiting(&active)?;
                 if state == Status::Healthy {
                     state = waiting.state();
-                } else if waiting.answered()
-                    && matches!(report::degradation(&active)?, Degradation::Passing(_))
-                {
-                    state = Status::Healthy;
+                } else if waiting.answered() {
+                    if let Degradation::Passing(legs) = report::degradation(&active)? {
+                        state = legs.state();
+                    }
                 }
             }
             if let Some(reason) = kept(&waiting) {
@@ -341,11 +341,13 @@ impl Start<'_> {
                 Identifier::parse(&name).ok_or_else(|| Error::failure("invalid leg"))?
             }
             Err(Unrepairable::CanResume(seconds)) => {
+                let since = seconds.map_or_else(String::new, |seconds| {
+                    format!(" for {}", traffic::span(seconds))
+                });
                 return Err(Error::failure(format_args!(
-                    "{name}: no answer for {}, and no other tunnel to the same place has one, \
+                    "{name}: no answer{since}, and no other tunnel to the same place has one, \
                      so its network may be down. Its session resumes when that returns; use \
-                     --force to replace it anyway",
-                    traffic::span(seconds)
+                     --force to replace it anyway"
                 )));
             }
             Err(Unrepairable::Unknown) => {
@@ -403,7 +405,11 @@ impl Start<'_> {
                 code.get_or_insert(74);
             } else {
                 replaced.push_str(&format!("fwdports: {leg} was left alone: {trouble}\n"));
-                hint = "fwdports: `repair LEG` replaces one now, which ends its session\n";
+                // `repair` refuses an external driver's leg.
+                let driver = driver::driver(&self.desired.records, leg);
+                if driver.is_some_and(driver::is_builtin) {
+                    hint = "fwdports: `repair LEG` replaces one now, which ends its session\n";
+                }
             }
         }
         let report = replaced + hint + &self.summary(active, canonical)?;

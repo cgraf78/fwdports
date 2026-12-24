@@ -426,7 +426,7 @@ fn paired(
     while now <= end {
         let publish = match schedule.step(now, state) {
             Step::Probe => {
-                let result = checks.run_with(now, pace, |_, port| {
+                let result = checks.run_with(now, pace, |_, port, _| {
                     seen.borrow_mut()[usize::from(port) - 1].push(now);
                     if port == 2 && outage.contains(&now) {
                         Probe::Failing

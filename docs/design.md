@@ -288,6 +288,16 @@ tunnel every 15 seconds and keeps the outcome in the leg runtime's
 An answer also proves a leg without a local check, such as a reverse one. It does
 not prove that a service behind the tunnel runs.
 
+A stock `et` leg has no such record, and its client also accepts connections
+without a network. Its checks therefore wait up to 2 seconds for a first byte. A
+login banner, as SSH servers send, proves the tunnel. Without one the leg is
+`live/unverified`: the tunnel may be down, or its service waits for the client to
+speak first, as web servers do. Such a check runs again after one interval, and
+then backs off, doubling to 10 minutes: ET keeps connections made during an outage
+open and delivers all of them afterwards. `status` makes its own checks, so it shows
+the recovery at once. `start` can take as long as the current period to notice that
+the port of such a leg is refused now.
+
 Silence never makes fwdports replace a leg. ET resumes its session when the
 network returns, without another login, and a large upload can delay an answer
 for as long as it lasts. `start` therefore keeps silent legs and says so.
@@ -299,8 +309,9 @@ for as long as it lasts. `start` therefore keeps silent legs and says so.
 - `healthy`: the driver is live, every configured service check passes, and the
   far side of every `ettun` leg answers.
 - `live/unverified`: the driver is live and has no configured service check,
-  its checks have not passed yet during the startup grace period, or the far
-  side of an `ettun` leg has not answered recently.
+  its checks have not passed yet during the startup grace period, the far side of
+  an `ettun` leg has not answered recently, or nothing answered through the port
+  of an `et` leg.
 - `degraded`: the driver is live but a configured service check fails, the far
   side of an `ettun` leg is silent, or a leg is restarting its ended session.
 - `down`: the driver is not live.
@@ -331,6 +342,8 @@ leg:
 - `live/unverified`: the leg is live and has no configured check.
 - `live/unverified (REASON)`: the far side of an `ettun` leg has not answered
   recently, or its ettun cannot tell.
+- `live/unverified (no answer through: LABEL, ...)`: the named checks of an `et`
+  leg connect, but nothing arrives.
 - `degraded (no answer for TIME)`: the far side of an `ettun` leg is silent.
 - `degraded (failing: LABEL, ...)`: the leg is live but the named checks fail.
 - `restarting (restart N)`: the leg is live, its session ended, and it is
@@ -341,7 +354,8 @@ leg:
 - `down (replacement not finished)`: the leg is being replaced now, or its
   replacement failed or was interrupted. The next `start` replaces it.
 
-Leg checks are point-in-time local TCP connects like `inspect`'s. `status` runs
+Leg checks are point-in-time local TCP connects like `inspect`'s, and for an `et` leg
+wait for a first answer. `status` runs
 them itself, in parallel, and while every leg is live the overall token follows
 what it just saw rather than the controller's last result. Failures during the
 startup grace keep `live/unverified`. Reading status never changes the
@@ -352,7 +366,8 @@ controller's last result by what it just saw. It authenticates the active pointe
 and manifest before emitting a report, then shows controller and leg tmux
 identities, supervisor or driver-reported liveness, standard forwards, and a
 bounded point-in-time result for every normalized check. A configured check is
-always labeled as a local TCP connect probe. It is not described as end-to-end
+always labeled as a local TCP connect probe, for an `et` leg one that waits for an
+answer. It is not described as end-to-end
 tunnel or application health because the probe sends no payload and cannot
 establish either claim. Built-in panes are labeled as live supervisors rather
 than live transports because direct SSH may be between retry attempts.
@@ -392,7 +407,8 @@ program predates the replacement of single legs, and with `--force`.
 ### Replacing one leg
 
 `fwdports repair LEG` replaces a leg in any state. For a silent leg it first looks
-for an answer through another leg with the same `host` and `transport`. Without one
+for an answer through another leg with the same `host` and `transport`. The same goes
+for an `et` leg through which nothing answers. Without one
 the network is the likely cause, and it asks for `--force`.
 
 A replacement keeps the generation, the tmux session and the pane. It holds the
@@ -445,8 +461,9 @@ within about a tick rather than an interval; its first passing probe restores
 its interval from that probe. A check that has failed for three minutes without
 a pass backs off from two ticks, doubling to the interval, so a recovery after a
 long outage can take up to an interval to be reported. The same holds for an
-answer from the far side of an `ettun` leg. `status` and `start` do
-not wait for that: they run the checks themselves. A
+answer from the far side of an `ettun` leg, and an unanswered check of an `et` leg
+backs off further, as described above. `status` does not wait for that: it runs the
+checks itself, and so does `start` when it finds the generation down or degraded. A
 result the controller could not publish because a lifecycle command held the
 lock is retried at the fast cadence until it reads back. The controller never
 waits for the lock; foreground commands retry a busy lock for about 250 ms, so

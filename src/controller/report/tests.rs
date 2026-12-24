@@ -635,14 +635,16 @@ struct Repairable {
     tmux: TestServer,
     name: Identifier,
     published: Published,
-    _closed: std::net::TcpStream,
+    _closed: (TcpListener, std::net::TcpStream),
 }
 
 impl Repairable {
     fn new(name: &str, legs: &[&str], settings: impl Fn(u16) -> String) -> Self {
         let fixture = Fixture::new(name);
         let tmux = TestServer::new(name);
-        // A client's own port: nothing listens there, and nobody else gets it.
+        // A client's own port: nothing listens there, and nobody else gets it
+        // while the connection stands. Without its listener the connection is
+        // reset, and another test's listener could get the port.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let closed = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let mut profile = "version\t1\nprofile\tdemo\n".to_owned();
@@ -675,7 +677,7 @@ impl Repairable {
             tmux,
             name,
             published,
-            _closed: closed,
+            _closed: (listener, closed),
         }
     }
 

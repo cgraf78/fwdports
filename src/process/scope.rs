@@ -209,6 +209,28 @@ pub fn wait_session_empty(
     }
 }
 
+/// Like [`wait_session_empty`], bounded by `deadline` instead of a count, so
+/// sessions that drain at the same time can share one wait. It always looks
+/// once, however late it is called.
+pub fn wait_session_empty_until(
+    table: &impl ProcessTable,
+    sid: Id,
+    deadline: Instant,
+    delay: Duration,
+) -> Result<(), WaitError> {
+    loop {
+        let failure = match wait_session_empty(table, sid, 0, delay) {
+            Ok(()) => return Ok(()),
+            Err(failure) => failure,
+        };
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(failure);
+        }
+        thread::sleep(delay.min(left));
+    }
+}
+
 /// A single look at a session, before the stability rules.
 #[derive(Debug, PartialEq, Eq)]
 enum Look {

@@ -854,31 +854,33 @@ fn the_foreground_start_accepts_only_readiness_from_its_observed_pane() {
     );
 }
 
-#[test]
-fn ettun_legs_receive_graceful_interrupts_before_the_controller_waits() {
-    let fixture = Fixture::new("controller-ettun-overlapping-grace");
-    let profile = "version\t1\nprofile\tdemo\nleg\tweb\tettun\nleg\tz\tettun\n";
-    let published = pending_of(&fixture, profile);
+/// A pending generation whose `legs` are ettun panes running `body`, a shell
+/// script which gets the leg's index and the scratch directory as `$1` and `$2`
+/// once it has written its PID.
+fn ettun_generation(
+    fixture: &Fixture,
+    tmux: &TestServer,
+    name: &Identifier,
+    legs: &[&str],
+    body: &str,
+) -> Published {
+    let mut profile = "version\t1\nprofile\tdemo\n".to_owned();
+    for leg in legs {
+        profile += &format!("leg\t{leg}\tettun\n");
+    }
+    let published = pending_of(fixture, &profile);
     pin_fixture(&published);
-    let tmux = TestServer::new("controller-ettun-overlapping-grace");
-    let name = Identifier::parse("fwdports").unwrap();
     let nonce = generation::nonce(&published.generation).unwrap();
     let legs_dir = published.generation.join(evidence::LEGS_DIR);
     crate::runtime::test_fixture::private_dir(&legs_dir);
     let mut session_id = None;
-    let markers = [
-        fixture.dir.join("web-interrupted"),
-        fixture.dir.join("z-interrupted"),
-    ];
-    for (index, leg) in ["web", "z"].iter().enumerate() {
+    for (index, leg) in legs.iter().enumerate() {
         let leg = Identifier::parse(leg).unwrap();
         let marker = fixture.dir.join(format!("pid-{leg}"));
-        // Neither fixture can finish its first interrupt until the other
-        // receives one. Serial interrupt-and-wait would run into its
-        // escalation bound before reaching the second pane.
+        let index = index.to_string();
         let command = tmux.script(
-            "trap 'echo interrupted > \"$2\"; while [ ! -e \"$3\" ]; do sleep 0.01; done; exit 0' INT; printf '%s\\n' \"$$\" > \"$1\"; while [ ! -e \"$4\" ]; do sleep 0.01; done",
-            &[&marker, &markers[index], &markers[1 - index]],
+            &format!("pid=$1; shift; {body}"),
+            &[&marker, Path::new(&index), &fixture.dir],
         );
         let (session, pane) = if let Some(session) = session_id {
             (
@@ -886,7 +888,7 @@ fn ettun_legs_receive_graceful_interrupts_before_the_controller_waits() {
                 session::split(&tmux.server, session, nonce, &fixture.dir, &command).unwrap(),
             )
         } else {
-            session::create(&tmux.server, &name, nonce, &fixture.dir, &command).unwrap()
+            session::create(&tmux.server, name, nonce, &fixture.dir, &command).unwrap()
         };
         session_id = Some(session);
         tmux.wait_pid(&marker);
@@ -902,6 +904,24 @@ fn ettun_legs_receive_graceful_interrupts_before_the_controller_waits() {
         )
         .unwrap();
     }
+    published
+}
+
+#[test]
+fn ettun_legs_receive_graceful_interrupts_before_the_controller_waits() {
+    let fixture = Fixture::new("controller-ettun-overlapping-grace");
+    let tmux = TestServer::new("controller-ettun-overlapping-grace");
+    let name = Identifier::parse("fwdports").unwrap();
+    // Neither fixture can finish its first interrupt until the other
+    // receives one. Serial interrupt-and-wait would run into its
+    // escalation bound before reaching the second pane.
+    let published = ettun_generation(
+        &fixture,
+        &tmux,
+        &name,
+        &["web", "z"],
+        "trap 'echo interrupted > \"$2/interrupted-$1\"; while [ ! -e \"$2/interrupted-$((1 - $1))\" ]; do sleep 0.01; done; exit 0' INT; printf '%s\\n' \"$$\" > \"$pid\"; while :; do sleep 0.01; done",
+    );
     let ctl = Controller {
         bound: Bound::parse("40", "0.025").unwrap(),
         ..scene(&fixture, &tmux.server, &name)
@@ -909,9 +929,80 @@ fn ettun_legs_receive_graceful_interrupts_before_the_controller_waits() {
     let held = ctl.lock().unwrap();
     held.stop_generation(PointerKind::Pending, &published)
         .unwrap();
-    for marker in &markers {
-        assert_eq!(fs::read_to_string(marker).unwrap(), "interrupted\n");
+    for index in 0..2 {
+        assert_eq!(
+            fs::read_to_string(fixture.dir.join(format!("interrupted-{index}"))).unwrap(),
+            "interrupted\n"
+        );
     }
     assert!(!published.generation.exists());
     held.release().unwrap();
+}
+
+/// The real process table, counting its scans by how many Ctrl-Cs had been
+/// sent, one line each in `sent`.
+struct ScansByInterrupt<'a> {
+    sent: &'a Path,
+    scans: RefCell<Vec<u32>>,
+}
+
+impl ProcessTable for ScansByInterrupt<'_> {
+    fn scan(&self) -> Result<Vec<process::Process>, process::ScanError> {
+        let sent = fs::read_to_string(self.sent).unwrap().lines().count();
+        let mut scans = self.scans.borrow_mut();
+        let seen = scans.len();
+        scans.resize(seen.max(sent + 1), 0);
+        scans[sent] += 1;
+        System.scan()
+    }
+
+    fn inspect(&self, pid: u32) -> Result<Option<process::Process>, process::ScanError> {
+        System.inspect(pid)
+    }
+
+    fn signalable(&self, pid: u32) -> bool {
+        System.signalable(pid)
+    }
+}
+
+#[test]
+fn ettun_legs_that_cannot_drain_share_their_waits() {
+    let fixture = Fixture::new("controller-ettun-shared-wait");
+    let tmux = TestServer::new("controller-ettun-shared-wait");
+    let name = Identifier::parse("fwdports").unwrap();
+    // As without a network, only the second interrupt ends a leg. It does so
+    // once every other leg has received its own, which never happens if each
+    // forced exit is awaited before the next leg is forced.
+    let published = ettun_generation(
+        &fixture,
+        &tmux,
+        &name,
+        &["a", "b", "c", "d"],
+        "n=0; trap 'n=$((n + 1)); if [ $n -eq 2 ]; then : > \"$2/forced-$1\"; for i in 0 1 2 3; do while [ ! -e \"$2/forced-$i\" ]; do sleep 0.01; done; done; exit 0; fi' INT; printf '%s\\n' \"$$\" > \"$pid\"; while :; do sleep 0.01; done",
+    );
+    let sent = fixture.dir.join("sent");
+    fs::write(&sent, "").unwrap();
+    let (server, _) = tmux.counted_with(&format!(
+        "case \" $* \" in *' send-keys '*) echo >>'{}';; esac\n",
+        sent.display()
+    ));
+    let ctl = Controller {
+        bound: Bound::parse("40", "0.025").unwrap(),
+        ..scene(&fixture, &server, &name)
+    };
+    let held = ctl.lock().unwrap();
+    let table = ScansByInterrupt {
+        sent: &sent,
+        scans: RefCell::default(),
+    };
+    held.stop_with(PointerKind::Pending, &published, &table, &System)
+        .unwrap();
+    held.release().unwrap();
+    assert!(!published.generation.exists());
+    // Count looks, not time, which a busy host stretches. After the first
+    // round of four, only the first leg is waited for. The others get one look
+    // and one ownership check each before their second interrupt.
+    let scans = table.scans.into_inner();
+    assert_eq!(scans.len(), 9, "{scans:?}");
+    assert!(scans[5..8].iter().all(|n| *n <= 4), "{scans:?}");
 }

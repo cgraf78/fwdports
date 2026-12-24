@@ -18,8 +18,8 @@
 //! group and escalates to KILL. ettun's documented stop contract is
 //! Ctrl-C, typed into the pane so the terminal signals whichever group is
 //! in the foreground, with a second Ctrl-C as its force request; that one
-//! is split into [`interrupt_ettun`] and [`finish_ettun`] so a generation
-//! can interrupt every ettun leg before waiting on any.
+//! is split into [`interrupt_ettun`], [`force_ettun`] and [`finish_ettun`] so
+//! a generation can interrupt every ettun leg before waiting on any.
 
 use super::evidence::{self, Binding, Evidence, EvidenceError};
 use super::pane::{self, Liveness, VerifyError};
@@ -37,7 +37,7 @@ use std::fs;
 use std::io;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long a stop waits: a wait for a scope to empty looks once and
 /// then up to `attempts` more times, and a bounded verification tries
@@ -78,6 +78,11 @@ impl Bound {
             delay: Duration::try_from_secs_f64(delay.parse().ok()?).ok()?,
         })
     }
+
+    /// How long all of `attempts` last.
+    pub fn span(self) -> Duration {
+        self.delay.saturating_mul(self.attempts.get())
+    }
 }
 
 /// What it took to stop a pane.
@@ -91,16 +96,16 @@ pub enum Outcome {
     Kill,
 }
 
-/// The first half of ettun's stop.
+/// How far an ettun stop got after one of its two interrupts.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Interrupt {
     /// Nothing remains to do.
     Done(Outcome),
-    /// The first Ctrl-C went out; [`finish_ettun`] must finish the stop.
+    /// The Ctrl-C went out; [`force_ettun`] or [`finish_ettun`] comes next.
     Pending(Pending),
 }
 
-/// An interrupted session [`finish_ettun`] must wait on. Only
+/// An interrupted session that must still be waited on. Only
 /// [`interrupt_ettun`] makes one, from the session it just verified: an
 /// arbitrary session that happened to be empty would let the finish
 /// report success without any check. It names the evidence it was
@@ -172,7 +177,7 @@ pub enum StopError {
     CannotListEvidence(io::Error),
     /// Pane evidence sits under a directory that is not a leg's.
     ForeignEvidence,
-    /// [`finish_ettun`] was handed another pane's interrupt.
+    /// [`force_ettun`] was handed another pane's interrupt.
     MismatchedPending,
     /// The generation's evidence names more than one tmux session.
     EvidenceSpansSessions,
@@ -494,13 +499,15 @@ pub fn interrupt_ettun<T: ProcessTable, S: Signaller>(
     }))
 }
 
-/// Wait for the session [`interrupt_ettun`] interrupted to empty,
-/// escalating to ettun's second Ctrl-C only after the pane and session
-/// are authenticated afresh.
-pub fn finish_ettun<T: ProcessTable, S: Signaller>(
+/// Wait until `drained` for the session [`interrupt_ettun`] interrupted to
+/// empty, escalating to ettun's second Ctrl-C only after the pane and
+/// session are authenticated afresh. [`Interrupt::Pending`] then means that
+/// [`finish_ettun`] must see the forced session end.
+pub fn force_ettun<T: ProcessTable, S: Signaller>(
     stop: &Stop<'_, T, S>,
     pending: Pending,
-) -> Result<Outcome, StopError> {
+    drained: Instant,
+) -> Result<Interrupt, StopError> {
     if pending.evidence != stop.binding.path {
         return Err(StopError::MismatchedPending);
     }
@@ -508,8 +515,8 @@ pub fn finish_ettun<T: ProcessTable, S: Signaller>(
     // An indeterminate final look is not proof of absence, but need not
     // veto escalation: the pane and the whole session are authenticated
     // afresh below, and persistent inspection failures stop it there.
-    if stop.wait_session(sid).is_ok() {
-        return Ok(Outcome::Term);
+    if scope::wait_session_empty_until(stop.table, sid, drained, stop.bound.delay).is_ok() {
+        return Ok(Interrupt::Done(Outcome::Term));
     }
     stop.authorize()?;
     match stop.verify() {
@@ -518,7 +525,7 @@ pub fn finish_ettun<T: ProcessTable, S: Signaller>(
         // generation rather than guess that a survivor is still ours.
         Ok(Liveness::Down) => {
             return match stop.wait_session(stop.evidence()?.leader) {
-                Ok(()) => stop.authorize().map(|()| Outcome::Term),
+                Ok(()) => stop.authorize().map(|()| Interrupt::Done(Outcome::Term)),
                 Err(WaitError::Indeterminate) => {
                     Err(StopError::SessionUninspectableBeforeSecondInterrupt)
                 }
@@ -539,24 +546,37 @@ pub fn finish_ettun<T: ProcessTable, S: Signaller>(
     stop.authorize()?;
     if stop.interrupt_pane(stop.evidence()?.pane).is_err() {
         return match stop.wait_session(scope.sid) {
-            Ok(()) => Ok(Outcome::Term),
+            Ok(()) => Ok(Interrupt::Done(Outcome::Term)),
             Err(_) => Err(StopError::SecondInterruptUndelivered),
         };
     }
-    match stop.wait_session(scope.sid) {
+    Ok(Interrupt::Pending(pending))
+}
+
+/// Wait for a session that [`force_ettun`] interrupted again to empty.
+pub fn finish_ettun<T: ProcessTable, S: Signaller>(
+    stop: &Stop<'_, T, S>,
+    forced: &Pending,
+) -> Result<Outcome, StopError> {
+    match stop.wait_session(forced.sid) {
         Ok(()) => Ok(Outcome::Term),
         Err(WaitError::Indeterminate) => Err(StopError::SessionUninspectableAfterSecondInterrupt),
         Err(WaitError::Remains) => Err(StopError::SessionRemainsAfterSecondInterrupt),
     }
 }
 
-/// Both halves of ettun's stop, for one pane.
+/// Every step of ettun's stop, for one pane.
 pub fn terminate_ettun<T: ProcessTable, S: Signaller>(
     stop: &Stop<'_, T, S>,
 ) -> Result<Outcome, StopError> {
-    match interrupt_ettun(stop)? {
+    let drained = Instant::now() + stop.bound.span();
+    let pending = match interrupt_ettun(stop)? {
+        Interrupt::Done(outcome) => return Ok(outcome),
+        Interrupt::Pending(pending) => pending,
+    };
+    match force_ettun(stop, pending, drained)? {
         Interrupt::Done(outcome) => Ok(outcome),
-        Interrupt::Pending(pending) => finish_ettun(stop, pending),
+        Interrupt::Pending(forced) => finish_ettun(stop, &forced),
     }
 }
 

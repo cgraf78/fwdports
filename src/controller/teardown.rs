@@ -122,9 +122,12 @@ impl<D: ExternalDrivers + ?Sized> Locked<'_, '_, D> {
                 }
             }
         }
-        // A forced exit takes a while too, so those overlap as well.
+        // A forced exit takes a while too, so those overlap as well. They
+        // compete for the processor then, so each adds to the shared deadline.
+        let legs_forced = u32::try_from(forced.len()).unwrap_or(u32::MAX);
+        let ended = Instant::now() + bound.span().saturating_mul(legs_forced);
         for (binding, pending) in forced {
-            if let Err(err) = stop::finish_ettun(&stopping(binding), &pending) {
+            if let Err(err) = stop::finish_ettun(&stopping(binding), &pending, ended) {
                 failure.get_or_insert(err.into());
             }
         }

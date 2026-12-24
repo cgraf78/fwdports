@@ -1006,3 +1006,28 @@ fn ettun_legs_that_cannot_drain_share_their_waits() {
     assert_eq!(scans.len(), 9, "{scans:?}");
     assert!(scans[5..8].iter().all(|n| *n <= 4), "{scans:?}");
 }
+
+#[test]
+fn forced_ettun_exits_that_compete_get_more_time_together() {
+    let fixture = Fixture::new("controller-ettun-slow-force");
+    let tmux = TestServer::new("controller-ettun-slow-force");
+    let name = Identifier::parse("fwdports").unwrap();
+    // Each forced exit takes longer than one leg's bound, as when all of them
+    // share a busy processor.
+    let published = ettun_generation(
+        &fixture,
+        &tmux,
+        &name,
+        &["a", "b", "c", "d"],
+        "n=0; trap 'n=$((n + 1)); if [ $n -eq 2 ]; then sleep 2.6; exit 0; fi' INT; printf '%s\\n' \"$$\" > \"$pid\"; while :; do sleep 0.01; done",
+    );
+    let ctl = Controller {
+        bound: Bound::parse("40", "0.025").unwrap(),
+        ..scene(&fixture, &tmux.server, &name)
+    };
+    let held = ctl.lock().unwrap();
+    held.stop_generation(PointerKind::Pending, &published)
+        .unwrap();
+    held.release().unwrap();
+    assert!(!published.generation.exists());
+}

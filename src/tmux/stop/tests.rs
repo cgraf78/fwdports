@@ -1048,10 +1048,9 @@ fn ettun_interrupt_leaves_the_session_pending() {
     else {
         panic!("a session that ignores the first interrupt drained");
     };
-    assert_eq!(
-        finish_ettun(&scene.system(20), &forced).unwrap(),
-        Outcome::Term
-    );
+    let stop = scene.system(20);
+    let ended = Instant::now() + stop.bound.span();
+    assert_eq!(finish_ettun(&stop, &forced, ended).unwrap(), Outcome::Term);
 }
 
 /// The real table, failing scans as `fails` decides from the interrupts

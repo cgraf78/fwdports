@@ -553,12 +553,14 @@ pub fn force_ettun<T: ProcessTable, S: Signaller>(
     Ok(Interrupt::Pending(pending))
 }
 
-/// Wait for a session that [`force_ettun`] interrupted again to empty.
+/// Wait until `ended` for a session that [`force_ettun`] interrupted again to
+/// empty.
 pub fn finish_ettun<T: ProcessTable, S: Signaller>(
     stop: &Stop<'_, T, S>,
     forced: &Pending,
+    ended: Instant,
 ) -> Result<Outcome, StopError> {
-    match stop.wait_session(forced.sid) {
+    match scope::wait_session_empty_until(stop.table, forced.sid, ended, stop.bound.delay) {
         Ok(()) => Ok(Outcome::Term),
         Err(WaitError::Indeterminate) => Err(StopError::SessionUninspectableAfterSecondInterrupt),
         Err(WaitError::Remains) => Err(StopError::SessionRemainsAfterSecondInterrupt),
@@ -569,14 +571,14 @@ pub fn finish_ettun<T: ProcessTable, S: Signaller>(
 pub fn terminate_ettun<T: ProcessTable, S: Signaller>(
     stop: &Stop<'_, T, S>,
 ) -> Result<Outcome, StopError> {
-    let drained = Instant::now() + stop.bound.span();
+    let deadline = || Instant::now() + stop.bound.span();
     let pending = match interrupt_ettun(stop)? {
         Interrupt::Done(outcome) => return Ok(outcome),
         Interrupt::Pending(pending) => pending,
     };
-    match force_ettun(stop, pending, drained)? {
+    match force_ettun(stop, pending, deadline())? {
         Interrupt::Done(outcome) => Ok(outcome),
-        Interrupt::Pending(forced) => finish_ettun(stop, &forced),
+        Interrupt::Pending(forced) => finish_ettun(stop, &forced, deadline()),
     }
 }
 

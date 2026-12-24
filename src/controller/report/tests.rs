@@ -75,13 +75,13 @@ fn overall_status_follows_the_checks_it_just_ran() {
     let recorded = || read_control(&published, &fixture.ctx).unwrap().probe;
     assert_eq!(recorded(), Probe::Failing);
 
-    assert!(recovered(&published).unwrap());
+    assert_eq!(degradation(&published).unwrap(), Degradation::Recovered);
 
     // Nor has it noticed this outage.
     drop(listener);
     // A child that another test is spawning can hold the listener until exec.
     let deadline = Instant::now() + Duration::from_secs(10);
-    while recovered(&published).unwrap() {
+    while degradation(&published).unwrap() == Degradation::Recovered {
         assert!(Instant::now() < deadline, "the closed port still accepts");
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -158,7 +158,39 @@ fn a_restarting_leg_is_live_but_makes_the_whole_degraded() {
         String::from_utf8(output).unwrap(),
         "degraded\n  web [ssh]: restarting (restart 3)\n  mail [ssh]: live/unverified\n"
     );
-    assert!(!recovered(&active).unwrap());
+    assert_eq!(
+        degradation(&active).unwrap(),
+        Degradation::Restarting(vec![leg])
+    );
+}
+
+#[test]
+fn only_a_restarting_legs_own_failure_is_explained_by_its_restart() {
+    let fixture = Fixture::new("report-degradation");
+    // A client's own port: nothing listens there, and nobody else gets it.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let port = client.local_addr().unwrap().port();
+    let check = |leg| format!("check\t{leg}\ttcp\t127.0.0.1\t{port}\tendpoint\n");
+    let legs = "version\t1\nprofile\tdemo\nleg\tweb\tettun\nleg\tmail\tettun\n";
+    let published = pending_of(&fixture, &format!("{legs}{}", check("web")));
+    let restarting = |published: &Published, leg: &str| {
+        let leg = Identifier::parse(leg).unwrap();
+        let path = evidence::leg_path(&published.generation, &leg);
+        let runtime = path.parent().unwrap();
+        fs::create_dir_all(runtime).unwrap();
+        restart::publish(runtime, 1);
+        leg
+    };
+    assert_eq!(degradation(&published).unwrap(), Degradation::Failing);
+    // The other leg's restart does not explain the failed check.
+    let mail = restarting(&published, "mail");
+    assert_eq!(degradation(&published).unwrap(), Degradation::Failing);
+    let web = restarting(&published, "web");
+    assert_eq!(
+        degradation(&published).unwrap(),
+        Degradation::Restarting(vec![web, mail])
+    );
 }
 
 #[test]

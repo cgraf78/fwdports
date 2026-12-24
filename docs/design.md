@@ -342,7 +342,10 @@ whose checks have all recovered since, with no leg restarting, counts as
 healthy: it retains a live
 healthy or unchecked (`live/unverified`) generation, including one still in
 its startup grace. It also retains a still-live degraded generation only when
-every declared leg uses `preserve`. Otherwise, or when a pane/controller is
+every declared leg uses `preserve`, or when the only failing legs are
+restarting their ended sessions: a rebuild would stop the working legs, and
+could ask for a login, for something that is already being repaired. `--force`
+rebuilds anyway. Otherwise, or when a pane/controller is
 dead, core authenticates and removes the complete generation before starting
 its replacement. This whole-generation transaction is intentionally simpler
 and safer than partially rewriting a running graph.

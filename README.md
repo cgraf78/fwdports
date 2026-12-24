@@ -12,9 +12,10 @@ picks a driver: plain OpenSSH `-L`/`-R` forwards, autossh, Eternal Terminal
 through an ET host, or a trusted local executable you provide.
 
 Re-running `fwdports` is idempotent: a live, healthy set of forwards is left
-alone, a dead or unhealthy set is rebuilt as a whole (unless every leg opts to
-`preserve` a still-live degraded set), and a changed configuration needs
-`--force`. Compared with a handful of `ssh -fN` or autossh commands, you get
+alone, and so is one whose only trouble is a leg that is restarting its ended
+session by itself. A dead or unhealthy set is rebuilt as a whole (unless every
+leg opts to `preserve` a still-live degraded set), and a changed configuration
+needs `--force`. Compared with a handful of `ssh -fN` or autossh commands, you get
 one place to see what is forwarded, whether each leg is alive, and whether
 each checked local port accepts connections.
 
@@ -114,7 +115,8 @@ additional behavior through its own manifest keys.
 One owned tmux session is supported. Repeating `start` with the same desired
 state is a no-churn success while the generation is live and its checks pass.
 A dead generation, dead controller, or restart-policy health failure is
-replaced sequentially; `preserve` keeps a still-live degraded generation.
+replaced sequentially; `preserve` keeps a still-live degraded generation, and
+so does a leg that is restarting its ended session, if nothing else fails.
 A differing configuration requires `--force`, which checks the replacement
 dependencies first, then deliberately resets the configured private scope.
 It stops a residual session only when it can establish ownership, retires
@@ -151,7 +153,9 @@ server rebooted, starts a new session by itself. Until that works it shows
 `restarting (restart N)`, and the overall state is `degraded`. The other legs
 keep running. OpenSSH never asks for a password, a passphrase or a security key
 touch in a restart. If a login needs one, the leg ends after several attempts,
-and `fwdports start` starts it with you there. See [the design](docs/design.md#restarting-an-ended-session).
+and `fwdports start` starts it with you there. Until then a plain `start` leaves
+the profile alone, and `fwdports start --force` rebuilds every leg at once. See
+[the design](docs/design.md#restarting-an-ended-session).
 
 Scripts that only need the overall state can read the first line. For deeper
 diagnosis, `fwdports inspect` authenticates the active

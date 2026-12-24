@@ -540,3 +540,60 @@ fn stock_ettun_pins_its_provider_and_gates_nested_et_and_ssh() {
     assert_eq!(f.trace("et"), et);
     f.stop(&runtime);
 }
+
+#[test]
+fn a_start_keeps_a_leg_that_restarts_itself_and_rebuilds_one_that_does_not() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    // A client's own port: nothing listens there, and nobody else gets it.
+    let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let port = client.local_addr().unwrap().port();
+    let f = Fixture::new(&format!(
+        "leg sample ettun\nset sample host edge\n\
+         set sample local-forward 127.0.0.1:{port}:desktop:22\n\
+         check sample tcp 127.0.0.1 {port} endpoint\n"
+    ));
+    // Some hosts have no usable port inspector. This one sees no listener.
+    f.script("bin/ss", "exit 0\n");
+    f.script("fake-et", ET);
+    // A live leg whose port stays closed, as while its session restarts.
+    f.script(
+        "fake-ettun",
+        &ETTUN.replace(
+            "printf '%s\\n' \"$ETTUN_REMOTE_PORT_SLOT_V1\"",
+            "exec sleep 120\nprintf '%s\\n' \"$ETTUN_REMOTE_PORT_SLOT_V1\"",
+        ),
+    );
+    let start = || {
+        let mut command = f.command(&f.binary);
+        command.env("FWDPORTS_CONTROLLER_TICK_SECONDS", "0.1");
+        cli_output(&["start"], command.arg("start").output().unwrap())
+    };
+    let wait_degraded = || {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !f.cli(&["inspect"]).contains("overall: degraded") {
+            assert!(Instant::now() < deadline, "the controller saw no failure");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    start();
+    let active = fs::read_to_string(f.active()).unwrap();
+    let record = f.leg_runtime().join("session-restarts");
+    fs::write(&record, "restarting\t1\n").unwrap();
+    mode(&record, 0o600);
+    // Whether or not the controller has noticed the failure.
+    let early = start();
+    assert!(early.contains("restarting by itself: sample\n"), "{early}");
+    wait_degraded();
+
+    let kept = start();
+    assert!(kept.contains("restarting by itself: sample\n"), "{kept}");
+    assert!(kept.contains("--force"), "{kept}");
+    assert_eq!(fs::read_to_string(f.active()).unwrap(), active);
+
+    // The same failure without a restart is still repaired.
+    fs::remove_file(&record).unwrap();
+    let repaired = start();
+    assert!(repaired.contains("repairing degraded"), "{repaired}");
+    assert_ne!(fs::read_to_string(f.active()).unwrap(), active);
+    assert_eq!(f.cli(&["stop"]), "stopped\n");
+}

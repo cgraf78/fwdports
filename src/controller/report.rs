@@ -88,15 +88,62 @@ fn fresh(state: Status, view: &Manifest, failing: &[Vec<&str>]) -> Status {
     }
 }
 
-/// Whether every check of a generation the controller last saw as degraded
-/// passes now. The controller can take up to an interval to notice a recovery,
-/// and `start` must not rebuild tunnels that work again.
-pub fn recovered(active: &Published) -> Result<bool, Error> {
+/// What is wrong now with a generation the controller last saw as degraded.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Degradation {
+    /// Every check passes again. The controller can take up to an interval to
+    /// notice that.
+    Recovered,
+    /// These legs are starting another session by themselves, and nothing
+    /// else is wrong.
+    Restarting(Vec<Identifier>),
+    /// A leg fails its checks and does nothing about it.
+    Failing,
+}
+
+/// The legs that are starting another session by themselves. Unlike
+/// [`degradation`] this makes no connection.
+pub fn restarting_legs(active: &Published) -> Result<Vec<Identifier>, Error> {
     let view = Manifest::parse(&manifest(active)?)?;
-    if view.legs.iter().any(|leg| leg.restart(active).is_some()) {
-        return Ok(false);
+    let legs = view.legs.into_iter();
+    Ok(legs
+        .filter(|leg| leg.restart(active).is_some())
+        .map(|leg| leg.name)
+        .collect())
+}
+
+/// Look again at a generation the controller last saw as degraded, since
+/// `start` must not rebuild tunnels that work, nor stop the working ones for
+/// a leg that is already coming back.
+pub fn degradation(active: &Published) -> Result<Degradation, Error> {
+    let view = Manifest::parse(&manifest(active)?)?;
+    // Looked up before the checks run: a leg that gets ready meanwhile was
+    // still restarting when its check failed.
+    let restarting: Vec<bool> = view
+        .legs
+        .iter()
+        .map(|leg| leg.restart(active).is_some())
+        .collect();
+    let failing = view.probe();
+    if !restarting.contains(&true) {
+        return Ok(
+            if fresh(Status::Degraded, &view, &failing) == Status::Healthy {
+                Degradation::Recovered
+            } else {
+                Degradation::Failing
+            },
+        );
     }
-    Ok(fresh(Status::Degraded, &view, &view.probe()) == Status::Healthy)
+    let explained = failing
+        .iter()
+        .zip(&restarting)
+        .all(|(failing, restarting)| failing.is_empty() || *restarting);
+    Ok(if explained {
+        let legs = view.legs.into_iter().zip(restarting);
+        Degradation::Restarting(legs.filter(|(_, r)| *r).map(|(leg, _)| leg.name).collect())
+    } else {
+        Degradation::Failing
+    })
 }
 
 /// Render a human-readable inspection without changing the generation.

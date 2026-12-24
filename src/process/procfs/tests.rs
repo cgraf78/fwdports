@@ -192,6 +192,21 @@ fn releasing_process_on_linux_3_is_released() {
     assert!(released(line.as_bytes()));
 }
 
+/// The kernel read the state before the process was reaped, and its group and
+/// session after; observed under a loop that starts and reaps processes.
+#[test]
+fn zombie_reaped_while_it_is_read_is_released() {
+    let line = b"3987915 (r) Z 0 -1 -1 0 -1 4227148 29 0 0 0 0 0 0 0 30 10 0 0 318914514 0 0 0\n";
+    assert!(released(line));
+}
+
+#[test]
+fn a_line_with_one_missing_id_is_not_released() {
+    // Nothing explains such a line, so the parse still refuses it.
+    assert!(!released(b"42 (x) S 1 -1 42 0 -1 4194560\n"));
+    assert!(!released(b"42 (x) S 1 42 -1 0 -1 4194560\n"));
+}
+
 #[test]
 fn zombie_is_not_released() {
     let line = String::from_utf8_lossy(&stat_line(42, "x", "0", "1")).replacen(") S ", ") Z ", 1);

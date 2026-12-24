@@ -3,11 +3,12 @@
 
 use super::argv::{JUMP, LOCAL, REVERSE, host_token, jump_host};
 use super::dependencies::{
-    self, CONNECT_V2, Capabilities, ET_ENV, SESSION_RESTART, SESSION_RESTART_ENV,
-    SINGLE_INVOCATION, SINGLE_INVOCATION_ENV, SLOT_ENV, TRANSPORT_ENV, UNATTENDED_RESTART,
+    self, CONNECT_V2, Capabilities, ET_ENV, SESSION_RESTART, SESSION_RESTART_ENV, SESSION_TRAFFIC,
+    SESSION_TRAFFIC_ENV, SINGLE_INVOCATION, SINGLE_INVOCATION_ENV, SLOT_ENV, TRANSPORT_ENV,
+    UNATTENDED_RESTART,
 };
 use super::prepare::{present, snapshot_matches};
-use super::{files, slot};
+use super::{files, slot, traffic};
 use crate::config::Port;
 use crate::driver::et::{self, route};
 use crate::driver::launch::read_argv;
@@ -180,6 +181,9 @@ pub fn launch(runtime: &Path) -> Result<Command, GateError> {
         };
     if restarts {
         command.env(SESSION_RESTART_ENV, runtime.join(restart::RECORD));
+    }
+    if contracts.has(SESSION_TRAFFIC) {
+        command.env(SESSION_TRAFFIC_ENV, runtime.join(traffic::RECORD));
     }
     match transport {
         Transport::Stock(gate, _, _) => {

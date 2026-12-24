@@ -1105,3 +1105,29 @@ fn forced_ettun_exits_that_compete_get_more_time_together() {
     held.release().unwrap();
     assert!(!published.generation.exists());
 }
+
+#[test]
+fn a_quiet_tunnel_overrules_a_passing_check() {
+    let (yes, soon, no) = (Traffic::Answered, Traffic::Waiting(9), Traffic::Silent(99));
+    for (checks, traffic, expected) in [
+        // Without a leg that can tell, the checks decide alone.
+        (Probe::Passing, vec![], Probe::Passing),
+        (Probe::Failing, vec![], Probe::Failing),
+        (Probe::Undeclared, vec![], Probe::Undeclared),
+        (Probe::Passing, vec![yes, yes], Probe::Passing),
+        (Probe::Undeclared, vec![yes], Probe::Passing),
+        (Probe::Failing, vec![yes], Probe::Failing),
+        (Probe::Passing, vec![yes, soon], Probe::Unknown),
+        (Probe::Passing, vec![Traffic::Unheard], Probe::Unknown),
+        (Probe::Passing, vec![Traffic::Unsupported], Probe::Unknown),
+        (Probe::Failing, vec![soon], Probe::Failing),
+        (Probe::Passing, vec![soon, no], Probe::Failing),
+        (Probe::Undeclared, vec![no], Probe::Failing),
+    ] {
+        assert_eq!(
+            with_traffic(checks, &traffic),
+            expected,
+            "{checks:?} {traffic:?}"
+        );
+    }
+}

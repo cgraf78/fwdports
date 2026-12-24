@@ -8,6 +8,7 @@ pub mod dependencies;
 pub mod gate;
 pub mod prepare;
 pub mod slot;
+pub mod traffic;
 
 #[cfg(test)]
 mod tests;

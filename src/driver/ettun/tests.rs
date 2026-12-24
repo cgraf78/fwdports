@@ -29,12 +29,13 @@ fn adapter_probes_get_eof_without_ambient_provider_state() {
         unsafe {
             std::env::set_var("ETTUN_REMOTE_PORT_SLOT_V1", "818");
             std::env::set_var("ETTUN_SESSION_RESTART_V1", "/ambient");
+            std::env::set_var("ETTUN_SESSION_TRAFFIC_V1", "/ambient");
             std::env::set_var("ETTUN_UNATTENDED", "1");
         }
         let bin = Bin::new("ettun-adapter-probes");
         let command = bin.script(
             "adapter",
-            "test -z \"$ETTUN_REMOTE_PORT_SLOT_V1$ETTUN_SESSION_RESTART_V1$ETTUN_UNATTENDED\" \
+            "test -z \"$ETTUN_REMOTE_PORT_SLOT_V1$ETTUN_SESSION_RESTART_V1$ETTUN_SESSION_TRAFFIC_V1$ETTUN_UNATTENDED\" \
              || exit 70\n\
              if read -r input; then exit 71; fi\n\
              case $1 in --fwdports-validate) exit 0 ;; \
@@ -444,9 +445,14 @@ fn unsafe_and_ambiguous_routes_are_refused_at_preparation() {
     }
 }
 
-/// The restart record path that the gate gives an engine which prints
-/// `contract` and an adapter with these capabilities.
-fn restart_record(name: &str, contract: &str, capabilities: &str) -> (PathBuf, Option<PathBuf>) {
+/// The path that the gate gives in `variable` to an engine which prints
+/// `contract`, with an adapter of these capabilities.
+fn engine_record(
+    name: &str,
+    variable: &str,
+    contract: &str,
+    capabilities: &str,
+) -> (PathBuf, Option<PathBuf>) {
     use super::{dependencies, prepare};
     use crate::driver::listeners::{Preflight, Tools};
     use crate::driver::{Commands, tests::Bin};
@@ -495,13 +501,17 @@ fn restart_record(name: &str, contract: &str, capabilities: &str) -> (PathBuf, O
     let command = super::gate::launch(&runtime).unwrap();
     let record = command
         .get_envs()
-        .find(|(key, _)| *key == dependencies::SESSION_RESTART_ENV)
+        .find(|(key, _)| *key == variable)
         .and_then(|(_, value)| value.map(PathBuf::from));
     (runtime, record)
 }
 
 #[test]
 fn sessions_restart_only_if_the_engine_and_the_adapter_support_it() {
+    let restart_record = |name, contract, capabilities| {
+        let variable = super::dependencies::SESSION_RESTART_ENV;
+        engine_record(name, variable, contract, capabilities)
+    };
     let contract = "Provider contract: session-restart-v1";
     let able = "connect-v2 unattended-restart-v1";
     let (runtime, record) = restart_record("ettun-restart-both", contract, able);
@@ -514,4 +524,17 @@ fn sessions_restart_only_if_the_engine_and_the_adapter_support_it() {
     assert_eq!(record, None, "an engine without the contract");
     let (_, record) = restart_record("ettun-restart-old-adapter", contract, "connect-v2");
     assert_eq!(record, None, "an adapter that could prompt");
+}
+
+#[test]
+fn an_engine_records_traffic_if_it_can_whatever_the_adapter() {
+    let contract = "Provider contract: session-traffic-v1";
+    let traffic_record = |name, contract| {
+        let variable = super::dependencies::SESSION_TRAFFIC_ENV;
+        engine_record(name, variable, contract, "connect-v2")
+    };
+    let (runtime, record) = traffic_record("ettun-traffic-able", contract);
+    assert_eq!(record, Some(runtime.join(super::traffic::RECORD)));
+    let (_, record) = traffic_record("ettun-traffic-old", "");
+    assert_eq!(record, None);
 }

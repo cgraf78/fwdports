@@ -4,8 +4,9 @@
 use super::*;
 use crate::cli::{ConfigEnv, ConfigPaths, StartOptions};
 use crate::config::{self, FailurePolicy, Record, ResolvedProfile};
-use crate::controller::report::{self, Degradation};
+use crate::controller::report::{self, Degradation, Waiting};
 use crate::controller::{Locked, Recovery, Status};
+use crate::driver::ettun::traffic;
 use crate::driver::listeners::{self, Preflight, Tools};
 use crate::driver::{self, Commands, et, ports, ssh};
 use crate::fileio;
@@ -99,6 +100,34 @@ pub(super) fn read_config<T>(
     Ok((paths, resolve(&copied).map_err(Error::failure)?))
 }
 
+/// Why the active generation is left alone although not every leg works, or
+/// `None` if every leg does.
+fn kept(waiting: &Waiting) -> Option<String> {
+    let mut reasons = Vec::new();
+    if !waiting.restarting.is_empty() {
+        let legs: Vec<_> = waiting.restarting.iter().map(Identifier::as_str).collect();
+        reasons.push(format!(
+            "restarting by itself: {}\n\
+             fwdports: `attach` shows why; `start --force` rebuilds every leg",
+            legs.join(", ")
+        ));
+    }
+    if !waiting.silent.is_empty() {
+        let legs: Vec<_> = waiting
+            .silent
+            .iter()
+            .map(|(leg, seconds)| format!("{leg} (for {})", traffic::span(*seconds)))
+            .collect();
+        reasons.push(format!(
+            "no answer through: {}\n\
+             fwdports: a tunnel resumes by itself when the network returns, and a large \
+             upload can delay its answer; `start --force` rebuilds every leg",
+            legs.join(", ")
+        ));
+    }
+    (!reasons.is_empty()).then(|| reasons.join("\nfwdports: "))
+}
+
 struct Scratch(PathBuf);
 
 impl Drop for Scratch {
@@ -153,24 +182,27 @@ impl Start<'_> {
             }
             let mut state = self.ctl.status()?;
             let profile = &self.desired.name;
-            let mut restarting = Vec::new();
+            let mut waiting = Waiting::default();
             if state == Status::Degraded {
-                match report::degradation(&active)? {
-                    Degradation::Recovered => state = Status::Healthy,
-                    Degradation::Restarting(legs) => restarting = legs,
-                    Degradation::Failing => {}
+                if let Degradation::Passing(legs) = report::degradation(&active)? {
+                    state = legs.state();
+                    waiting = legs;
                 }
             } else if matches!(state, Status::Healthy | Status::LiveUnverified) {
                 // The controller may not have noticed yet.
-                restarting = report::restarting_legs(&active)?;
+                waiting = report::waiting(&active)?;
+                if state == Status::Healthy {
+                    state = waiting.state();
+                } else if waiting.answered()
+                    && matches!(report::degradation(&active)?, Degradation::Passing(_))
+                {
+                    state = Status::Healthy;
+                }
             }
-            if !restarting.is_empty() {
-                let legs: Vec<_> = restarting.iter().map(Identifier::as_str).collect();
+            if let Some(reason) = kept(&waiting) {
                 let summary = self.summary(&active, &canonical)?;
                 return Ok(format!(
-                    "fwdports: profile {profile} keeps running; restarting by itself: {}\n\
-                     fwdports: `attach` shows why; `start --force` rebuilds every leg\n{summary}",
-                    legs.join(", ")
+                    "fwdports: profile {profile} keeps running; {reason}\n{summary}"
                 ));
             }
             match state {

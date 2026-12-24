@@ -1,6 +1,6 @@
 //! The public CLI, private tmux, and each built-in transport's real gates.
 
-use fwdports::process::{ProcessTable, System};
+use fwdports::process::{Id, ProcessTable, System, scope};
 use std::env;
 use std::fs;
 use std::io;
@@ -42,6 +42,7 @@ if [ -n "${TRACE_LOGIN-}" ]; then
   exit "$TRACE_LOGIN"
 fi
 printf '%s\n' "$$" > "$TRACE_ROOT/ssh.pid"
+: > "$TRACE_ROOT/up-$PPID"
 printf '%s\n' "$@" > "$TRACE_ROOT/.ssh"
 mv "$TRACE_ROOT/.ssh" "$TRACE_ROOT/ssh.out"
 exec sleep 120
@@ -752,9 +753,26 @@ fn a_replaced_leg_logs_in_again_and_a_refused_login_stops_no_other_repair() {
         let record = evidence(leg);
         let pid = record.lines().find_map(|l| l.strip_prefix("leader-pid\t"));
         let pid: i32 = pid.unwrap().parse().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        // A process that is being forked could miss the signal and stay, which
+        // rightly forbids a replacement, so wait for the transport. An ettun leg
+        // has no other process than this one.
+        let up = f.root.join(format!("up-{pid}"));
+        while leg == "last" && !up.exists() {
+            assert!(Instant::now() < deadline, "{leg} never ran its transport");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         // SAFETY: the evidence names this fixture's own process group.
         assert_eq!(unsafe { libc::kill(-pid, libc::SIGKILL) }, 0);
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let group = Id::new(pid.try_into().unwrap()).unwrap();
+        loop {
+            let left = scope::live_group(&System, group);
+            if left == scope::Observation::Absent {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{leg} left {left:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let down = format!("  {leg} [");
         while !f
             .cli(&["status"])
@@ -799,5 +817,67 @@ fn a_replaced_leg_logs_in_again_and_a_refused_login_stops_no_other_repair() {
     );
     assert_eq!(evidence("first"), first);
     assert_eq!(fs::read_to_string(f.active()).unwrap(), active);
+    assert_eq!(f.cli(&["stop"]), "stopped\n");
+}
+
+#[test]
+fn a_start_calls_nothing_healthy_while_an_et_leg_gets_no_answer() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let f = Fixture::new(&format!(
+        "leg sample ettun\nset sample host edge\n\
+         set sample remote-forward 127.0.0.1:22022:localhost:22\n\
+         leg other et\nset other host edge\n\
+         set other local-forward 127.0.0.1:{port}:127.0.0.1:22\n\
+         check other tcp 127.0.0.1 {port} login\n"
+    ));
+    f.script("bin/ss", "exit 0\n");
+    f.script(
+        "fake-et",
+        &ET.replace("remote='echo direct-bootstrap'", "exec sleep 120"),
+    );
+    f.script(
+        "fake-ettun",
+        &ETTUN
+            .replace(
+                "'Provider contract: remote-port-slot-v1'",
+                "'Provider contract: remote-port-slot-v1' 'Provider contract: session-traffic-v1'",
+            )
+            .replace(
+                "printf '%s\\n' \"$ETTUN_REMOTE_PORT_SLOT_V1\"",
+                "exec sleep 120\nprintf '%s\\n' \"$ETTUN_REMOTE_PORT_SLOT_V1\"",
+            ),
+    );
+    f.cli(&["start"]);
+    // ET accepts without a network, and nothing comes back.
+    let _accepts = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let traffic = f.leg_runtime().join("session-traffic");
+    fs::write(traffic, "answered       0\n").unwrap();
+    let report = f.cli(&["start"]);
+    assert!(
+        report.contains("already running (live/unverified)"),
+        "{report}"
+    );
+
+    // A start that replaces one leg names the other one.
+    let record = fs::read_to_string(f.leg_runtime().join("pane")).unwrap();
+    let pid = record.lines().find_map(|l| l.strip_prefix("leader-pid\t"));
+    let pid: i32 = pid.unwrap().parse().unwrap();
+    // SAFETY: the evidence names this fixture's own process group.
+    assert_eq!(unsafe { libc::kill(-pid, libc::SIGKILL) }, 0);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !f.cli(&["status"]).starts_with("down\n") {
+        assert!(Instant::now() < deadline, "the leg still lives");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let report = f.cli(&["start"]);
+    for part in [
+        "replaced in profile default: sample\n",
+        "fwdports: other was left alone: nothing answers through it",
+        "`repair LEG` replaces one now",
+    ] {
+        assert!(report.contains(part), "{report}");
+    }
     assert_eq!(f.cli(&["stop"]), "stopped\n");
 }

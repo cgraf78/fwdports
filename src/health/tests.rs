@@ -16,7 +16,7 @@ const PACE: Pace = Pace {
 fn run(manifest: &str, results: &[Probe]) -> (Probe, Vec<(String, u16)>) {
     let calls = RefCell::new(Vec::new());
     let mut checks = Checks::parse(manifest.as_bytes());
-    let outcome = checks.run_with(Duration::ZERO, PACE, |host, port| {
+    let outcome = checks.run_with(Duration::ZERO, PACE, |host, port, _| {
         let mut calls = calls.borrow_mut();
         calls.push((host.to_owned(), port));
         results[(calls.len() - 1).min(results.len() - 1)]
@@ -158,7 +158,7 @@ fn non_utf8_host_fails_without_probing() {
     let at = manifest.windows(4).position(|w| w == b"HOST").unwrap();
     manifest.splice(at..at + 4, [0xffu8, 0xfe]);
     let probed = RefCell::new(false);
-    let outcome = Checks::parse(&manifest).run_with(Duration::ZERO, PACE, |_, _| {
+    let outcome = Checks::parse(&manifest).run_with(Duration::ZERO, PACE, |_, _, _| {
         *probed.borrow_mut() = true;
         Probe::Passing
     });
@@ -189,7 +189,7 @@ fn check_split_by_a_tab_run_is_read_like_bash() {
 fn listening_port_passes() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    assert_eq!(probe_tcp("127.0.0.1", port), Probe::Passing);
+    assert_eq!(probe_tcp("127.0.0.1", port, Proof::Connect), Probe::Passing);
 }
 
 #[test]
@@ -199,12 +199,15 @@ fn refused_port_fails() {
     // nothing listening the connection is refused at once. A socket bound
     // without listening would not do: macOS drops the SYN, so the probe
     // would only fail after its full timeout.
-    assert_eq!(probe_tcp("127.0.0.1", 1), Probe::Failing);
+    assert_eq!(probe_tcp("127.0.0.1", 1, Proof::Connect), Probe::Failing);
 }
 
 #[test]
 fn unresolvable_host_fails() {
-    assert_eq!(probe_tcp("host.invalid", 80), Probe::Failing);
+    assert_eq!(
+        probe_tcp("host.invalid", 80, Proof::Connect),
+        Probe::Failing
+    );
 }
 
 // per-check schedule
@@ -222,7 +225,7 @@ fn rounds(end: u64, outage: std::ops::Range<u64>) -> [Vec<u64>; 2] {
         if second > 0 && checks.due(PACE) > now {
             continue;
         }
-        checks.run_with(now, PACE, |_, port| {
+        checks.run_with(now, PACE, |_, port, _| {
             seen.borrow_mut()[usize::from(port) - 1].push(second);
             if port == 2 && outage.contains(&second) {
                 Probe::Failing
@@ -255,7 +258,7 @@ fn a_long_failure_backs_off_to_the_interval_after_three_minutes() {
 fn a_pass_restores_the_quick_checks_for_the_next_failure() {
     let mut checks = Checks::parse(check("web\ttcp\t127.0.0.1\t1\tup").as_bytes());
     let mut at = |second, result| {
-        checks.run_with(Duration::from_secs(second), PACE, |_, _| result);
+        checks.run_with(Duration::from_secs(second), PACE, |_, _, _| result);
         checks.due(PACE)
     };
     at(0, Probe::Failing);
@@ -263,4 +266,88 @@ fn a_pass_restores_the_quick_checks_for_the_next_failure() {
     assert_eq!(at(202, Probe::Failing), Duration::from_secs(206));
     assert_eq!(at(206, Probe::Passing), Duration::from_secs(236));
     assert_eq!(at(236, Probe::Failing), Duration::from_secs(236));
+}
+
+/// A listener whose first connection is handled by `serve`.
+fn served(serve: impl FnOnce(std::net::TcpStream) + Send + 'static) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || serve(listener.accept().unwrap().0));
+    port
+}
+
+#[test]
+fn an_answer_passes_as_soon_as_it_arrives() {
+    let port = served(|mut stream| {
+        use std::io::Write as _;
+        stream.write_all(b"SSH-2.0-test\r\n").unwrap();
+        // Keep it open: the probe must not wait for the end.
+        std::thread::park_timeout(ANSWER_TIMEOUT * 3);
+    });
+    let started = std::time::Instant::now();
+    assert_eq!(probe_tcp("127.0.0.1", port, Proof::Answer), Probe::Passing);
+    assert!(started.elapsed() < ANSWER_TIMEOUT);
+}
+
+#[test]
+fn a_connection_that_stays_silent_proves_neither() {
+    // Like ET without a network, this accepts and says nothing.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    assert_eq!(probe_tcp("127.0.0.1", port, Proof::Answer), Probe::Unknown);
+    assert_eq!(probe_tcp("127.0.0.1", port, Proof::Connect), Probe::Passing);
+}
+
+#[test]
+fn a_connection_closed_without_a_word_is_no_answer() {
+    let port = served(drop);
+    assert_eq!(probe_tcp("127.0.0.1", port, Proof::Answer), Probe::Unknown);
+}
+
+#[test]
+fn only_a_stock_et_leg_has_to_answer() {
+    let manifest = "leg\tweb\tet\nleg\tmail\tettun\nleg\tdb\tssh\n\
+        check\tdb\ttcp\t127.0.0.1\t3\tdb\n\
+        check\tmail\ttcp\t127.0.0.1\t2\tmail\n\
+        check\tweb\ttcp\t127.0.0.1\t1\tweb\n";
+    let asked = RefCell::new(Vec::new());
+    Checks::parse(manifest.as_bytes()).run_with(Duration::ZERO, PACE, |_, port, proof| {
+        asked.borrow_mut().push((port, proof));
+        Probe::Passing
+    });
+    assert_eq!(
+        asked.into_inner(),
+        [(3, Proof::Connect), (2, Proof::Connect), (1, Proof::Answer)]
+    );
+}
+
+#[test]
+fn an_unanswered_check_is_unknown_unless_another_one_fails() {
+    let unanswered = Checks::parse(TWO_CHECKS.as_bytes());
+    let outcome = |mut checks: Checks, second: Probe| {
+        checks.run_with(Duration::ZERO, PACE, |_, port, _| {
+            if port == 1 { Probe::Unknown } else { second }
+        })
+    };
+    assert_eq!(outcome(unanswered, Probe::Passing), Probe::Unknown);
+    let failing = Checks::parse(TWO_CHECKS.as_bytes());
+    assert_eq!(outcome(failing, Probe::Failing), Probe::Failing);
+}
+
+#[test]
+fn an_unanswered_check_backs_off_from_the_slow_period() {
+    let mut checks = Checks::parse(check("web\ttcp\t127.0.0.1\t1\tup").as_bytes());
+    let mut now = Duration::from_secs(10);
+    let mut periods = Vec::new();
+    for _ in 0..7 {
+        checks.run_with(now, PACE, |_, _, _| Probe::Unknown);
+        periods.push((checks.due(PACE) - now).as_secs());
+        now = checks.due(PACE);
+    }
+    assert_eq!(periods, [30, 60, 120, 240, 480, 600, 600]);
+    // An answer ends that.
+    checks.run_with(now, PACE, |_, _, _| Probe::Passing);
+    now = checks.due(PACE);
+    checks.run_with(now, PACE, |_, _, _| Probe::Unknown);
+    assert_eq!(checks.due(PACE), now + PACE.interval);
 }

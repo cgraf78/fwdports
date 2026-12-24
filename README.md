@@ -17,7 +17,7 @@ A leg that is down, or whose check fails without opting to `preserve`, is replac
 its own pane without touching the others, and a changed configuration needs
 `--force`. Compared with a handful of `ssh -fN` or autossh commands, you get
 one place to see what is forwarded, whether each leg is alive, and whether
-each checked local port accepts connections.
+each checked local port accepts connections, or for an `et` leg answers.
 
 ## Install
 
@@ -168,7 +168,9 @@ An `ettun` leg is `healthy` only while its far side answers through the tunnel,
 because the local end accepts connections even without a network. After a short
 silence, or right after a sleep, it is `live/unverified`; after a minute it is
 `degraded (no answer for 1m)`. It resumes by itself when the network returns, so
-a plain `start` keeps it. This needs an ettun with `session-traffic-v1`. See
+a plain `start` keeps it. This needs an ettun with `session-traffic-v1`. An `et` leg
+is `healthy` when something answers through its checked port, such as an SSH
+server's banner, and `live/unverified` when nothing does. See
 [the design](docs/design.md#whether-a-tunnel-carries-traffic).
 
 Scripts that only need the overall state can read the first line. For deeper
@@ -177,8 +179,8 @@ generation and reports the overall state, controller and transport pane/window
 identities, per-leg supervisor or driver liveness, declared standard forwards,
 and a bounded point-in-time result for each configured check. Checks are
 described as local TCP connect probes: they show whether the configured address
-accepted a connection from the machine running `fwdports`, not that traffic
-reached a tunnel's final destination or exercised an application protocol.
+accepted a connection from the machine running `fwdports`, and for an `et` leg
+whether anything answered, not that an application works.
 
 ## Drivers
 

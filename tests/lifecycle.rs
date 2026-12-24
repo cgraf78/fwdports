@@ -1,5 +1,6 @@
 //! The public binary, real private tmux, and deterministic local transports.
 
+use fwdports::process::{Id, System, scope};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -73,7 +74,7 @@ impl Fixture {
         )).unwrap();
         fs::set_permissions(&shim, fs::Permissions::from_mode(0o700)).unwrap();
         let ssh = root.join("ssh-fixture");
-        fs::write(&ssh, format!("#!{shell}\ncase $1 in\n -V) printf 'OpenSSH_9.9p1\\n' >&2 ;;\n -G) printf 'hostname edge\\nuser example\\n' ;;\n *) exec sleep 120 ;;\nesac\n")).unwrap();
+        fs::write(&ssh, format!("#!{shell}\ncase $1 in\n -V) printf 'OpenSSH_9.9p1\\n' >&2 ;;\n -G) printf 'hostname edge\\nuser example\\n' ;;\n *) : >\"$HOME/up-$PPID\"; exec sleep 120 ;;\nesac\n")).unwrap();
         fs::set_permissions(ssh, fs::Permissions::from_mode(0o700)).unwrap();
         fs::set_permissions(
             root.join("config/fwdports/tunnels.conf"),
@@ -295,11 +296,30 @@ impl Fixture {
         }
     }
 
-    /// End a leg's supervisor, as a crash would, and wait until tmux has noticed.
+    /// End a leg's supervisor and transport, as a crash would, and wait until tmux
+    /// has noticed.
     fn crash(&self, leg: &str) {
         let pid = self.pane(leg).pid;
+        // A process that is being forked could miss the signal and stay, which
+        // rightly forbids a replacement. Kill only once the transport runs.
+        let up = self.root.join(format!("up-{pid}"));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !up.exists() {
+            assert!(Instant::now() < deadline, "{leg} never ran its transport");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         // SAFETY: the evidence names this fixture's own process group.
         assert_eq!(unsafe { libc::kill(-pid, libc::SIGKILL) }, 0);
+        // tmux notices the end of the supervisor, not that of the whole group.
+        let group = Id::new(pid.try_into().unwrap()).unwrap();
+        loop {
+            let left = scope::live_group(&System, group);
+            if left == scope::Observation::Absent {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{leg} left {left:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         self.wait(|status| status.contains(&format!("{leg} [ssh]: down")));
     }
 

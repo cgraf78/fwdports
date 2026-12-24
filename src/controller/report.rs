@@ -6,7 +6,7 @@ use super::*;
 use crate::config::{CheckKind, FailurePolicy, Port, Value};
 use crate::driver::ettun::traffic;
 use crate::driver::restart;
-use crate::health;
+use crate::health::{self, Proof};
 use crate::tmux::SessionId;
 use crate::tmux::evidence::Evidence;
 use crate::tmux::session::Location;
@@ -39,18 +39,11 @@ pub fn status<D: ExternalDrivers + ?Sized>(
         let checks = view.probe();
         let traffic = view.traffic(active);
         let mut worst = LegState::Live;
-        for ((leg, passed), traffic) in view.legs.iter().zip(&checks).zip(&traffic) {
+        for ((leg, results), traffic) in view.legs.iter().zip(&checks).zip(&traffic) {
             let LegStatus {
                 state: leg_state,
                 text: status,
-            } = leg_status(
-                ctx,
-                active,
-                leg,
-                &leg.failing(passed),
-                *traffic,
-                all_live_from_batch,
-            )?;
+            } = leg_status(ctx, active, leg, results, *traffic, all_live_from_batch)?;
             worst = worst.max(leg_state);
             line(
                 &mut legs,
@@ -87,10 +80,13 @@ fn restarting(state: Status) -> Status {
 /// contradict the legs printed below it. A failed check during the startup
 /// `grace` stays unverified, as the controller also withholds it. A silent leg
 /// had longer than that.
-fn fresh(state: Status, grace: bool, checks: &[Vec<bool>], traffic: &[Option<Traffic>]) -> Status {
+fn fresh(state: Status, grace: bool, checks: &[Vec<Probe>], traffic: &[Option<Traffic>]) -> Status {
     let mut results = checks.iter().flatten();
-    let checks = if checks.iter().flatten().any(|passed| !passed) {
+    let any = |wanted| checks.iter().flatten().any(|result| *result == wanted);
+    let checks = if any(Probe::Failing) {
         Probe::Failing
+    } else if any(Probe::Unknown) {
+        Probe::Unknown
     } else if results.next().is_some() {
         Probe::Passing
     } else {
@@ -142,7 +138,7 @@ pub struct Waiting {
     pub restarting: Vec<Identifier>,
     /// The far sides of these legs have not answered for so many seconds.
     pub silent: Vec<(Identifier, u64)>,
-    /// The far side of some leg has not answered recently.
+    /// The far side of some leg has not answered recently, or its check.
     unheard: bool,
     /// The far side of some leg has.
     heard: bool,
@@ -184,13 +180,14 @@ pub fn degradation(active: &Published) -> Result<Degradation, Error> {
     let view = Manifest::parse(&manifest(active)?)?;
     // Looked up before the checks run: a leg that gets ready meanwhile was
     // still restarting when its check failed.
-    let waiting = view.waiting(active);
+    let mut waiting = view.waiting(active);
     // Only a restart explains a failed check. The local end of a silent leg
     // still accepts connections.
-    let explained =
-        view.probe().iter().zip(&view.legs).all(|(passed, leg)| {
-            !passed.contains(&false) || waiting.restarting.contains(&leg.name)
-        });
+    let checks = view.probe();
+    let explained = checks.iter().zip(&view.legs).all(|(results, leg)| {
+        !results.contains(&Probe::Failing) || waiting.restarting.contains(&leg.name)
+    });
+    waiting.unheard |= checks.iter().flatten().any(|r| *r == Probe::Unknown);
     Ok(if explained {
         Degradation::Passing(waiting)
     } else {
@@ -216,6 +213,8 @@ pub enum Trouble {
     Connecting,
     /// Its far side has not answered for so many seconds, and may again.
     Silent(u64),
+    /// Its checks connect, but nothing answers through them.
+    Unanswered,
 }
 
 impl Trouble {
@@ -240,6 +239,9 @@ impl fmt::Display for Trouble {
                 f,
                 "no answer for {}; it resumes by itself when the network returns",
                 traffic::span(*seconds)
+            ),
+            Self::Unanswered => f.write_str(
+                "nothing answers through it; it resumes by itself if the network is down",
             ),
         }
     }
@@ -266,7 +268,7 @@ pub fn diagnose<D: ExternalDrivers + ?Sized>(
     let checks = view.probe();
     let mut found = Vec::new();
     let (mut live, mut unproven) = (0, 0);
-    for (leg, passed) in view.legs.iter().zip(&checks) {
+    for (leg, results) in view.legs.iter().zip(&checks) {
         let path = leg.path(active);
         let binding = bind(active, &path);
         if !present(&path)? {
@@ -281,7 +283,7 @@ pub fn diagnose<D: ExternalDrivers + ?Sized>(
             Ok(Liveness::Down) => return Ok(Repair::Everything),
             Ok(Liveness::Live) => {
                 live += 1;
-                let trouble = leg.trouble(active, passed);
+                let trouble = leg.trouble(active, results);
                 // An external driver's leg can only be rebuilt with all others.
                 if !driver::is_builtin(leg.driver.as_str()) {
                     let pane = evidence::read(&binding, ctx.trust)
@@ -328,8 +330,9 @@ pub enum Unrepairable {
     Unknown,
     /// The leg cannot be replaced without the others.
     Alone,
-    /// Its far side is quiet, like that of every tunnel to the same place.
-    CanResume(u64),
+    /// Its far side is quiet, like that of every tunnel to the same place, for so
+    /// many seconds if its driver knows.
+    CanResume(Option<u64>),
 }
 
 /// Whether one leg can be replaced although nothing says that it must be.
@@ -346,14 +349,26 @@ pub fn repairable<D: ExternalDrivers + ?Sized>(
     if !replaceable(ctx, active)? || !leg.replaceable(ctx, &bind(active, &path))? {
         return Ok(Err(Unrepairable::Alone));
     }
-    let answers =
-        |other: &Leg| other.route == leg.route && other.traffic(active) == Some(Traffic::Answered);
-    Ok(match leg.traffic(active) {
-        Some(Traffic::Silent(seconds) | Traffic::Waiting(seconds))
+    let checks = view.probe();
+    // A refused port is no silence, and `start` would replace the leg too.
+    let quiet = |leg: &Leg, results: &[Probe]| match leg.traffic(active) {
+        _ if results.contains(&Probe::Failing) => None,
+        Some(Traffic::Silent(seconds) | Traffic::Waiting(seconds)) => Some(Some(seconds)),
+        _ => results.contains(&Probe::Unknown).then_some(None),
+    };
+    let answers = |other: &Leg, results: &[Probe]| match leg.route == other.route {
+        true if other.proof() == Proof::Answer => results.contains(&Probe::Passing),
+        true => other.traffic(active) == Some(Traffic::Answered),
+        false => false,
+    };
+    let legs = || view.legs.iter().zip(&checks);
+    let own = legs().find(|(other, _)| other.name == leg.name);
+    Ok(match own.and_then(|(leg, results)| quiet(leg, results)) {
+        Some(since)
             if ctx.pane_liveness(&bind(active, &path), &System)? == Liveness::Live
-                && !view.legs.iter().any(answers) =>
+                && !legs().any(|(other, results)| answers(other, results)) =>
         {
-            Err(Unrepairable::CanResume(seconds))
+            Err(Unrepairable::CanResume(since))
         }
         _ => Ok(leg.name.clone()),
     })
@@ -391,13 +406,14 @@ pub fn inspect<D: ExternalDrivers + ?Sized>(
         line(
             &mut report,
             format_args!(
-                "  check semantics: local TCP connect only; not end-to-end destination proof\n"
+                "  check semantics: local TCP connect, plus a first answer for et legs; \
+                 not end-to-end destination proof\n"
             ),
         )?;
         pane_line(&mut report, "  controller", &observation)?;
         line(&mut report, format_args!("  legs:\n"))?;
-        for (leg, passed) in view.legs.iter().zip(&checks) {
-            inspect_leg(ctx, &active, leg, passed, &mut report)?;
+        for (leg, results) in view.legs.iter().zip(&checks) {
+            inspect_leg(ctx, &active, leg, results, &mut report)?;
         }
         same_active(ctx, &active, "inspection")?;
     } else {
@@ -531,19 +547,21 @@ impl Manifest {
         waiting
     }
 
-    /// Run every check now and return for each leg which of them passed. They run
+    /// Run every check now and return each leg's results. They run
     /// in parallel, so several unreachable hosts take no longer than the slowest.
-    fn probe(&self) -> Vec<Vec<bool>> {
+    fn probe(&self) -> Vec<Vec<Probe>> {
         std::thread::scope(|scope| {
             let legs: Vec<Vec<_>> = self
                 .legs
                 .iter()
                 .map(|leg| {
+                    let proof = leg.proof();
                     leg.checks
                         .iter()
                         .map(|check| {
                             let thread = std::thread::Builder::new();
-                            (check, thread.spawn_scoped(scope, || check.probe()).ok())
+                            let probe = move || check.probe(proof);
+                            (check, proof, thread.spawn_scoped(scope, probe).ok())
                         })
                         .collect()
                 })
@@ -552,10 +570,10 @@ impl Manifest {
                 .map(|checks| {
                     checks
                         .into_iter()
-                        .map(|(check, probe)| {
+                        .map(|(check, proof, probe)| {
                             // Without a thread, probe here instead.
-                            let result = probe.map_or_else(|| Ok(check.probe()), |p| p.join());
-                            result.is_ok_and(|p| p == Probe::Passing)
+                            let result = probe.map_or_else(|| Ok(check.probe(proof)), |p| p.join());
+                            result.unwrap_or(Probe::Failing)
                         })
                         .collect()
                 })
@@ -659,11 +677,16 @@ impl Leg {
         }
     }
 
-    /// The labels of the checks that did not pass.
-    fn failing(&self, passed: &[bool]) -> Vec<&str> {
-        let checks = self.checks.iter().zip(passed);
+    /// What its checks take as proof that it works.
+    fn proof(&self) -> Proof {
+        Proof::of(self.driver.as_str())
+    }
+
+    /// The labels of the checks with this result.
+    fn labels(&self, results: &[Probe], wanted: Probe) -> Vec<&str> {
+        let checks = self.checks.iter().zip(results);
         checks
-            .filter(|(_, passed)| !**passed)
+            .filter(|(_, result)| **result == wanted)
             .map(|(check, _)| check.label.as_str())
             .collect()
     }
@@ -680,10 +703,10 @@ impl Leg {
     }
 
     /// What is wrong with this leg although its process lives.
-    fn trouble(&self, active: &Published, passed: &[bool]) -> Option<Trouble> {
+    fn trouble(&self, active: &Published, results: &[Probe]) -> Option<Trouble> {
         if self.restart(active).is_some() {
             Some(Trouble::Restarting)
-        } else if passed.contains(&false) {
+        } else if results.contains(&Probe::Failing) {
             Some(if self.preserved {
                 Trouble::Preserved
             } else if self.connecting(active) {
@@ -693,6 +716,8 @@ impl Leg {
             })
         } else if let Some(Traffic::Silent(seconds)) = self.traffic(active) {
             Some(Trouble::Silent(seconds))
+        } else if results.contains(&Probe::Unknown) {
+            Some(Trouble::Unanswered)
         } else {
             None
         }
@@ -737,8 +762,8 @@ impl Leg {
 }
 
 impl Check {
-    fn probe(&self) -> Probe {
-        health::probe_tcp(self.host.as_str(), self.port.get())
+    fn probe(&self, proof: Proof) -> Probe {
+        health::probe_tcp(self.host.as_str(), self.port.get(), proof)
     }
 }
 
@@ -779,7 +804,7 @@ fn leg_status<D: ExternalDrivers + ?Sized>(
     ctx: &Controller<'_, D>,
     active: &Published,
     leg: &Leg,
-    failing: &[&str],
+    checks: &[Probe],
     traffic: Option<Traffic>,
     live_from_batch: bool,
 ) -> Result<LegStatus, Error> {
@@ -811,11 +836,20 @@ fn leg_status<D: ExternalDrivers + ?Sized>(
             text: format!("restarting (restart {count})"),
         });
     }
+    let failing = leg.labels(checks, Probe::Failing);
     if !failing.is_empty() {
         return Ok(LegStatus::live(format!(
             "{} (failing: {})",
             Status::Degraded.as_str(),
             failing.join(", ")
+        )));
+    }
+    let unanswered = leg.labels(checks, Probe::Unknown);
+    if !unanswered.is_empty() {
+        return Ok(LegStatus::live(format!(
+            "{} (no answer through: {})",
+            Status::LiveUnverified.as_str(),
+            unanswered.join(", ")
         )));
     }
     let checked = !leg.checks.is_empty();
@@ -896,7 +930,7 @@ fn inspect_leg<D: ExternalDrivers + ?Sized>(
     ctx: &Controller<'_, D>,
     active: &Published,
     leg: &Leg,
-    passed: &[bool],
+    results: &[Probe],
     out: &mut impl Write,
 ) -> Result<(), Error> {
     let observation = observe_pane(ctx, &bind(active, &leg.path(active)))?;
@@ -939,16 +973,15 @@ fn inspect_leg<D: ExternalDrivers + ?Sized>(
     if leg.checks.is_empty() {
         line(out, format_args!("      check: none configured\n"))?;
     }
-    for (check, passed) in leg.checks.iter().zip(passed) {
-        let result = if *passed {
-            Probe::Passing
-        } else {
-            Probe::Failing
-        };
+    let action = match leg.proof() {
+        Proof::Connect => "local TCP connect",
+        Proof::Answer => "local TCP connect and wait for an answer",
+    };
+    for (check, result) in leg.checks.iter().zip(results) {
         line(
             out,
             format_args!(
-                "      check: {}; point-in-time local TCP connect to {} port {} ({}; label {})\n",
+                "      check: {}; point-in-time {action} to {} port {} ({}; label {})\n",
                 result.as_str(),
                 check.host.as_str(),
                 check.port.get(),

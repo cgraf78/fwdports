@@ -8,6 +8,7 @@
 use crate::config::{CheckKind, Port, keyword};
 use crate::runtime::control::Probe;
 use crate::runtime::records;
+use std::io::Read as _;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
@@ -24,26 +25,67 @@ pub fn backoff(failures: u32) -> u32 {
     (1u32 << failures.min(5)).min(MAX_BACKOFF)
 }
 
+/// How long the far side may take to say something. A login banner needs one or
+/// two round trips.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// What a check takes as proof that a leg works.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Proof {
+    /// The connection opens.
+    Connect,
+    /// The connection opens, and something arrives through it.
+    Answer,
+}
+
+impl Proof {
+    /// What proves a leg of `driver`. A stock ET client accepts connections even
+    /// without a network, and nothing else says whether its tunnel works. An
+    /// ettun leg records that itself, and OpenSSH can end by itself when its
+    /// server stops answering.
+    pub fn of(driver: &str) -> Self {
+        if driver == crate::driver::ET {
+            Self::Answer
+        } else {
+            Self::Connect
+        }
+    }
+}
+
 /// Whether a TCP connection to `host` port `port` opens now. Each address
 /// `host` resolves to is tried in turn, each bounded by
 /// [`CONNECT_TIMEOUT`]; nothing is sent, and the connection is closed at
-/// once.
-pub fn probe_tcp(host: &str, port: u16) -> Probe {
+/// once. When `proof` wants an answer, a connection that stays silent is
+/// [`Probe::Unknown`]: the tunnel may be broken, or its service waits for its
+/// client to speak first.
+pub fn probe_tcp(host: &str, port: u16, proof: Proof) -> Probe {
     let Ok(addresses) = (host, port).to_socket_addrs() else {
         return Probe::Failing;
     };
     for address in addresses {
-        if TcpStream::connect_timeout(&address, CONNECT_TIMEOUT).is_ok() {
-            return Probe::Passing;
+        if let Ok(stream) = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
+            return match proof {
+                Proof::Connect => Probe::Passing,
+                Proof::Answer if answers(stream) => Probe::Passing,
+                Proof::Answer => Probe::Unknown,
+            };
         }
     }
     Probe::Failing
+}
+
+fn answers(mut stream: TcpStream) -> bool {
+    stream.set_read_timeout(Some(ANSWER_TIMEOUT)).is_ok()
+        && stream.read(&mut [0]).is_ok_and(|length| length > 0)
 }
 
 /// A check that has failed this long without a pass is probed less often.
 /// Until then it keeps the quick cadence, so ordinary restarts and short
 /// outages are noticed at once.
 pub const BACKOFF_AFTER: Duration = Duration::from_secs(180);
+
+/// The longest period of a check that connects without an answer.
+const MAX_UNANSWERED: Duration = Duration::from_secs(600);
 
 /// How often checks run once startup has ended.
 #[derive(Clone, Copy, Debug)]
@@ -68,6 +110,7 @@ pub struct Checks(Vec<Check>);
 struct Check {
     /// `None` for a malformed record, which fails without being probed.
     target: Option<(String, Port)>,
+    proof: Proof,
     state: State,
 }
 
@@ -77,6 +120,16 @@ enum State {
     Passing {
         /// When the passing probe started.
         at: Duration,
+    },
+    /// The connection opened, but nothing arrived. This starts at the slow period
+    /// and backs off further: in an outage ET keeps every connection open, and
+    /// delivers all of them at once afterwards, like the many that make some
+    /// servers refuse a source.
+    Unanswered {
+        /// The current period.
+        period: Duration,
+        /// No probe is due before this.
+        next: Duration,
     },
     Failing {
         /// When the first failure since the last pass started.
@@ -94,11 +147,24 @@ impl Checks {
     /// bound to the manifest digest), so a check never runs from a file that
     /// changed since it was verified.
     pub fn parse(manifest: &[u8]) -> Self {
+        // The profile's grammar declares a leg before its checks.
+        let mut answering = Vec::new();
         let checks = records::lines(manifest).filter_map(|line| {
-            let [kind, _leg, check_kind, host, port, _label, extra] = records::fields::<7>(line);
+            let [kind, leg, driver, _] = records::fields::<4>(line);
+            if kind == keyword::LEG.as_bytes()
+                && std::str::from_utf8(driver).is_ok_and(|d| Proof::of(d) == Proof::Answer)
+            {
+                answering.push(leg);
+            }
+            let [kind, leg, check_kind, host, port, _label, extra] = records::fields::<7>(line);
             (kind == keyword::CHECK.as_bytes()).then(|| Check {
                 target: target(check_kind, host, port, extra)
                     .map(|(host, port)| (host.to_owned(), port)),
+                proof: if answering.contains(&leg) {
+                    Proof::Answer
+                } else {
+                    Proof::Connect
+                },
                 state: State::New,
             })
         });
@@ -108,7 +174,8 @@ impl Checks {
     /// Run the checks that are due at `now` and return the overall result.
     /// `now` is monotonic, like every time here.
     ///
-    /// Passing only when every check's latest result is a pass;
+    /// Passing only when every check's latest result is a pass, and
+    /// [`Probe::Unknown`] when none fails but one got no answer;
     /// [`Probe::Undeclared`] when the profile declares none. A malformed
     /// check record counts as failing rather than being skipped, so a profile
     /// cannot pass a check it never ran.
@@ -121,7 +188,7 @@ impl Checks {
         &mut self,
         now: Duration,
         pace: Pace,
-        probe: impl Fn(&str, u16) -> Probe,
+        probe: impl Fn(&str, u16, Proof) -> Probe,
     ) -> Probe {
         // Every due check runs even after one fails, so a slow check costs
         // the same whatever its position.
@@ -129,16 +196,20 @@ impl Checks {
             if check.due(pace) > now {
                 continue;
             }
-            let passed = check
+            let result = check
                 .target
                 .as_ref()
-                .is_some_and(|(host, port)| probe(host, port.get()) == Probe::Passing);
-            check.state = check.state.after(passed, now, pace);
+                .map_or(Probe::Failing, |(host, port)| {
+                    probe(host, port.get(), check.proof)
+                });
+            check.state = check.state.after(result, now, pace);
         }
         if self.0.is_empty() {
             Probe::Undeclared
-        } else if self.failing() {
+        } else if self.any(|state| matches!(state, State::Failing { .. })) {
             Probe::Failing
+        } else if self.any(|state| matches!(state, State::Unanswered { .. })) {
+            Probe::Unknown
         } else {
             Probe::Passing
         }
@@ -153,10 +224,8 @@ impl Checks {
             .unwrap_or_default()
     }
 
-    fn failing(&self) -> bool {
-        self.0
-            .iter()
-            .any(|check| matches!(check.state, State::Failing { .. }))
+    fn any(&self, wanted: impl Fn(&State) -> bool) -> bool {
+        self.0.iter().any(|check| wanted(&check.state))
     }
 }
 
@@ -165,20 +234,32 @@ impl Check {
         match self.state {
             State::New => Duration::ZERO,
             State::Passing { at } => at.saturating_add(pace.interval),
-            State::Failing { next, .. } => next,
+            State::Unanswered { next, .. } | State::Failing { next, .. } => next,
         }
     }
 }
 
 impl State {
     /// The state after a probe that started at `now`.
-    fn after(self, passed: bool, now: Duration, pace: Pace) -> Self {
-        if passed {
-            return Self::Passing { at: now };
+    fn after(self, result: Probe, now: Duration, pace: Pace) -> Self {
+        match result {
+            Probe::Passing => return Self::Passing { at: now },
+            Probe::Unknown => {
+                let period = match self {
+                    Self::Unanswered { period, .. } => period.saturating_mul(2),
+                    _ => pace.interval,
+                };
+                let period = period.min(MAX_UNANSWERED).max(pace.interval);
+                return Self::Unanswered {
+                    period,
+                    next: now.saturating_add(period),
+                };
+            }
+            Probe::Failing | Probe::Undeclared => {}
         }
         let (since, period) = match self {
             Self::Failing { since, period, .. } => (since, period),
-            Self::New | Self::Passing { .. } => (now, Duration::ZERO),
+            Self::New | Self::Passing { .. } | Self::Unanswered { .. } => (now, Duration::ZERO),
         };
         let period = if now.saturating_sub(since) < BACKOFF_AFTER {
             Duration::ZERO

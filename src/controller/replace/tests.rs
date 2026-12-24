@@ -222,3 +222,48 @@ fn a_generation_that_is_stopping_replaces_nothing() {
     assert!(held.retire(leg(&pair.published, &web, &ssh)).is_err());
     assert!(System.signalable(pair.pid));
 }
+
+/// Shows a process without a terminal the first times, as between tmux's fork and
+/// the moment when the child has made the pane's terminal its own.
+struct Early(std::cell::Cell<u32>);
+
+impl ProcessTable for Early {
+    fn scan(&self) -> Result<Vec<process::Process>, process::ScanError> {
+        System.scan()
+    }
+
+    fn inspect(&self, pid: u32) -> Result<Option<process::Process>, process::ScanError> {
+        let mut found = System.inspect(pid)?;
+        if self.0.get() > 0 {
+            self.0.set(self.0.get() - 1);
+            if let Some(process) = &mut found {
+                process.tty = None;
+            }
+        }
+        Ok(found)
+    }
+
+    fn signalable(&self, pid: u32) -> bool {
+        System.signalable(pid)
+    }
+}
+
+#[test]
+fn a_successor_without_its_terminal_yet_is_looked_at_again() {
+    let pair = Pair::new("replace-early");
+    let controller = pair.controller();
+    let (web, ssh) = names();
+    let view = leg(&pair.published, &web, &ssh);
+    let held = controller.lock().unwrap();
+    let retired = held.retire(view).unwrap();
+    let marker = pair.fixture.dir.join("successor");
+    let command = pair.tmux.waiter(&marker);
+    let table = Early(std::cell::Cell::new(3));
+    held.relaunch_with(view, retired, &[], &command, &table)
+        .unwrap();
+    assert_eq!(table.0.get(), 0);
+    assert_eq!(
+        pair.evidence("web").leader.get(),
+        pair.tmux.wait_pid(&marker)
+    );
+}

@@ -8,6 +8,7 @@
 use crate::config::{CheckKind, Port, keyword};
 use crate::runtime::control::Probe;
 use crate::runtime::records;
+use crate::tcp;
 use std::io::Read as _;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
@@ -63,7 +64,7 @@ pub fn probe_tcp(host: &str, port: u16, proof: Proof) -> Probe {
         return Probe::Failing;
     };
     for address in addresses {
-        if let Ok(stream) = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
+        if let Ok(stream) = tcp::connect(&address, CONNECT_TIMEOUT) {
             return match proof {
                 Proof::Connect => Probe::Passing,
                 Proof::Answer if answers(stream) => Probe::Passing,

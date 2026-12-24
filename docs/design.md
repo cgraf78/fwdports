@@ -316,7 +316,8 @@ for as long as it lasts. `start` therefore keeps silent legs and says so.
   side of an `ettun` leg is silent, or a leg is restarting its ended session.
 - `down`: the driver is not live.
 - `controller-down`: active legs may remain, but observation needs an explicit
-  `start` to rebuild the generation.
+  `start` to rebuild the generation. Before the rebuild, `start`
+  prints the last lines of the controller's pane, which say how it ended.
 - `stopping`: replacement is disabled while authenticated cleanup is incomplete.
 - `stopped`: no generation is active or pending, and no tmux session uses the
   fwdports session name.

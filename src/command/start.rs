@@ -4,7 +4,8 @@
 use super::*;
 use crate::cli::{ConfigEnv, ConfigPaths, StartOptions};
 use crate::config::{self, FailurePolicy, Record, ResolvedProfile};
-use crate::controller::{Locked, Recovery, Status, report};
+use crate::controller::report::{self, Degradation};
+use crate::controller::{Locked, Recovery, Status};
 use crate::driver::listeners::{self, Preflight, Tools};
 use crate::driver::{self, Commands, et, ports, ssh};
 use crate::fileio;
@@ -151,10 +152,27 @@ impl Start<'_> {
                 ));
             }
             let mut state = self.ctl.status()?;
-            if state == Status::Degraded && report::recovered(&active)? {
-                state = Status::Healthy;
-            }
             let profile = &self.desired.name;
+            let mut restarting = Vec::new();
+            if state == Status::Degraded {
+                match report::degradation(&active)? {
+                    Degradation::Recovered => state = Status::Healthy,
+                    Degradation::Restarting(legs) => restarting = legs,
+                    Degradation::Failing => {}
+                }
+            } else if matches!(state, Status::Healthy | Status::LiveUnverified) {
+                // The controller may not have noticed yet.
+                restarting = report::restarting_legs(&active)?;
+            }
+            if !restarting.is_empty() {
+                let legs: Vec<_> = restarting.iter().map(Identifier::as_str).collect();
+                let summary = self.summary(&active, &canonical)?;
+                return Ok(format!(
+                    "fwdports: profile {profile} keeps running; restarting by itself: {}\n\
+                     fwdports: `attach` shows why; `start --force` rebuilds every leg\n{summary}",
+                    legs.join(", ")
+                ));
+            }
             match state {
                 Status::Healthy | Status::LiveUnverified => {
                     let summary = self.summary(&active, &canonical)?;

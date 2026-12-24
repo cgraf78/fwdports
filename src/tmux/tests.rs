@@ -1431,3 +1431,44 @@ fn errors_display_their_diagnostics() {
         assert_eq!(err.to_string(), text);
     }
 }
+
+fn respawn(
+    test: &TestServer,
+    session: SessionId,
+    nonce: &str,
+    pane: PaneId,
+) -> Result<(), TmuxError> {
+    let command = test.waiter(&test.dir.join("respawned"));
+    session::respawn_transport(&test.server, session, nonce, pane, &test.dir, &[], &command)
+}
+
+#[test]
+fn respawn_refuses_a_pane_that_still_runs_something() {
+    let (test, session, pane) = started("tmux-respawn-live");
+    let err = respawn(&test, session, NONCE, pane).unwrap_err();
+    assert!(matches!(err, TmuxError::Failed), "{err:?}");
+    assert!(!test.dir.join("respawned").exists());
+}
+
+#[test]
+fn respawn_reuses_a_dead_pane_and_keeps_it_retained() {
+    let (test, session, pane) = started("tmux-respawn-dead");
+    fs::write(&test.release, "").unwrap();
+    test.wait_dead(session, pane);
+    fs::remove_file(&test.release).unwrap();
+    respawn(&test, session, NONCE, pane).unwrap();
+    test.wait_pid(&test.dir.join("respawned"));
+    let location = session::pane_location(&test.server, session, pane).unwrap();
+    assert!(!location.dead);
+    fs::write(&test.release, "").unwrap();
+    test.wait_dead(session, pane);
+}
+
+#[test]
+fn respawn_refuses_a_session_holding_another_nonce() {
+    let (test, session, pane) = started("tmux-respawn-nonce");
+    fs::write(&test.release, "").unwrap();
+    test.wait_dead(session, pane);
+    assert!(respawn(&test, session, "generation.other", pane).is_err());
+    assert!(!test.dir.join("respawned").exists());
+}

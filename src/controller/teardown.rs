@@ -8,9 +8,9 @@ use crate::driver::ports;
 use crate::process::Signaller;
 use crate::process::{owner, scope};
 use crate::tmux::evidence::Evidence;
-use crate::tmux::stop::{Interrupt, Stop};
+use crate::tmux::stop::{Authority, Interrupt, Stop};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 impl<D: ExternalDrivers + ?Sized> Locked<'_, '_, D> {
     pub(super) fn stop_with<T: ProcessTable, S: Signaller>(
@@ -48,7 +48,7 @@ impl<D: ExternalDrivers + ?Sized> Locked<'_, '_, D> {
         for (path, _, driver) in &paths {
             let binding = bind(published, path);
             let whole_session = driver.as_str() == driver::ETTUN;
-            let (_, observed) = retry(*bound, || {
+            let (_, observed) = settle(*bound, &binding, trust, || {
                 scope_state(server, table, &binding, trust, whole_session)
             })?;
             ordered.push((binding, whole_session, observed));
@@ -64,6 +64,7 @@ impl<D: ExternalDrivers + ?Sized> Locked<'_, '_, D> {
             table,
             signals,
             root,
+            authority: Authority::Generation,
             pointer: kind,
             binding,
             ctx: trust,
@@ -163,7 +164,11 @@ impl<D: ExternalDrivers + ?Sized> Locked<'_, '_, D> {
         Ok(())
     }
 
-    fn check_pointer(&self, kind: PointerKind, published: &Published) -> Result<(), Error> {
+    pub(super) fn check_pointer(
+        &self,
+        kind: PointerKind,
+        published: &Published,
+    ) -> Result<(), Error> {
         if pointer::read(self.controller.root, kind, self.controller.trust)?
             .names(&published.generation, published.digest)
         {
@@ -269,7 +274,7 @@ fn optional_evidence(binding: &Binding, trust: &TrustContext) -> Result<Option<E
 /// permits progress when two complete scans find no live scope member, or
 /// when its leader's PID was given to another process, whose own scope must
 /// not be mistaken for the recorded one.
-fn scope_state(
+pub(super) fn scope_state(
     server: &Server,
     table: &impl ProcessTable,
     binding: &Binding,
@@ -307,9 +312,30 @@ fn scope_state(
     Ok((state, recorded))
 }
 
+/// [`retry`], but give an interrupted replacement of this leg the time after
+/// which its process has ended by itself.
+pub(super) fn settle<T>(
+    bound: Bound,
+    binding: &Binding,
+    trust: &TrustContext,
+    mut observe: impl FnMut() -> Result<T, Error>,
+) -> Result<T, Error> {
+    let deadline = Instant::now() + tmux_replace::SETTLED;
+    while tmux_replace::in_progress(binding, trust) && Instant::now() < deadline {
+        match observe() {
+            Ok(proof) => return Ok(proof),
+            Err(_) => thread::sleep(bound.delay.max(Duration::from_millis(20))),
+        }
+    }
+    retry(bound, observe)
+}
+
 /// Give an asynchronously changing process table a bounded opportunity
 /// to settle, without turning any final unresolved observation into success.
-fn retry<T>(bound: Bound, mut observe: impl FnMut() -> Result<T, Error>) -> Result<T, Error> {
+pub(super) fn retry<T>(
+    bound: Bound,
+    mut observe: impl FnMut() -> Result<T, Error>,
+) -> Result<T, Error> {
     for _ in 1..bound.attempts.get() {
         match observe() {
             Ok(proof) => return Ok(proof),

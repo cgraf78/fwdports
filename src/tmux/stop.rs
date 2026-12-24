@@ -23,6 +23,7 @@
 
 use super::evidence::{self, Binding, Evidence, EvidenceError};
 use super::pane::{self, Liveness, VerifyError};
+use super::replace;
 use super::{GENERATION_VAR, PaneId, Server, SessionId, TmuxError, nonce_line, tab_fields};
 use crate::config::Identifier;
 use crate::digest::Sha256;
@@ -283,6 +284,16 @@ impl std::error::Error for StopError {
     }
 }
 
+/// What allows a pane to be stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Authority {
+    /// The whole generation is being stopped.
+    Generation,
+    /// The generation keeps running, and this leg's recorded process is being
+    /// replaced; see [`super::replace`].
+    Replacement,
+}
+
 /// One pane to stop, with everything its checks consult.
 pub struct Stop<'a, T, S> {
     /// The generation's private tmux server.
@@ -293,6 +304,8 @@ pub struct Stop<'a, T, S> {
     pub signals: &'a S,
     /// The runtime root holding the pointer.
     pub root: &'a Path,
+    /// What allows the stop.
+    pub authority: Authority,
     /// The pointer that must still name the generation.
     pub pointer: PointerKind,
     /// The pane's evidence, bound to its generation.
@@ -306,7 +319,8 @@ pub struct Stop<'a, T, S> {
 impl<T: ProcessTable, S: Signaller> Stop<'_, T, S> {
     /// Whether the generation still authorizes cleanup: the pointer names
     /// it, with its digest, and its control record is stopping toward
-    /// stopped. Checked before and after the observations each signal
+    /// stopped, or it is running and the leg's record names the process that
+    /// its evidence describes now. Checked before and after the observations each signal
     /// rests on, since stop authority can be withdrawn meanwhile.
     fn authorized(&self) -> bool {
         let Binding {
@@ -315,7 +329,16 @@ impl<T: ProcessTable, S: Signaller> Stop<'_, T, S> {
         pointer::read(self.root, self.pointer, self.ctx)
             .is_ok_and(|published| published.names(generation, digest))
             && control::read(generation, digest, self.ctx).is_ok_and(|control| {
-                control.phase == Phase::Stopping && control.desired == Desired::Stopped
+                let state = (control.phase, control.desired);
+                match self.authority {
+                    Authority::Generation => state == (Phase::Stopping, Desired::Stopped),
+                    Authority::Replacement => {
+                        state == (Phase::Running, Desired::Running)
+                            && self
+                                .evidence()
+                                .is_ok_and(|current| replace::names(&self.binding, &current))
+                    }
+                }
             })
     }
 

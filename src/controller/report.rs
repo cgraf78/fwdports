@@ -554,7 +554,10 @@ fn leg_status<D: ExternalDrivers + ?Sized>(
             return Ok(LegStatus::down(LegState::Unpublished, "no pane"));
         }
         let binding = bind(active, &path);
-        match pane::verify(ctx.server, &System, &binding, ctx.trust).map_err(Error::Pane)? {
+        match ctx.pane_liveness(&binding, &System)? {
+            Liveness::Down if tmux_replace::in_progress(&binding, ctx.trust) => {
+                return Ok(LegStatus::down(LegState::Down, "replacement not finished"));
+            }
             Liveness::Down => return Ok(LegStatus::down(LegState::Down, "pane exited")),
             Liveness::Live if !driver::is_builtin(leg.driver.as_str()) => {
                 let pane = evidence::read(&binding, ctx.trust)

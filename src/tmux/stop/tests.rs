@@ -318,6 +318,7 @@ impl Scene {
             table,
             signals,
             root: &self.fixture.root,
+            authority: Authority::Generation,
             pointer: PointerKind::Active,
             binding: self.binding(),
             ctx: &self.fixture.ctx,
@@ -1632,4 +1633,47 @@ fn errors_display_their_diagnostics() {
     for (err, text) in cases {
         assert_eq!(err.to_string(), text);
     }
+}
+
+// --- Replacing one leg while its generation runs ----------------------------
+
+fn replacement<'a>(scene: &'a Scene, signals: &'a Recording) -> Stop<'a, System, Recording> {
+    Stop {
+        authority: Authority::Replacement,
+        ..scene.stop(&scene.test.server, &System, signals, bound(100))
+    }
+}
+
+#[test]
+fn a_running_generation_gives_up_only_the_recorded_process() {
+    let scene = Scene::new("stop-replaced", Mode::Term);
+    scene.revoke();
+    let signals = Recording::default();
+    let stop = replacement(&scene, &signals);
+    assert!(matches!(terminate_group(&stop), Err(StopError::Revoked)));
+
+    // A record of an earlier process of the same leg authorizes nothing.
+    let recorded = evidence::read(&scene.binding(), &scene.fixture.ctx).unwrap();
+    let earlier = evidence::Evidence {
+        start: StartIdentity::parse("linux:1").unwrap(),
+        ..recorded.clone()
+    };
+    replace::publish(&scene.binding(), &earlier).unwrap();
+    assert!(matches!(terminate_group(&stop), Err(StopError::Revoked)));
+    assert!(signals.0.borrow().is_empty());
+
+    replace::publish(&scene.binding(), &recorded).unwrap();
+    assert_eq!(terminate_group(&stop).unwrap(), Outcome::Term);
+    scene.assert_group_empty();
+}
+
+#[test]
+fn a_replacement_has_no_authority_in_a_generation_that_stops() {
+    let scene = Scene::new("stop-not-replaced", Mode::Term);
+    let recorded = evidence::read(&scene.binding(), &scene.fixture.ctx).unwrap();
+    replace::publish(&scene.binding(), &recorded).unwrap();
+    let signals = Recording::default();
+    let stop = replacement(&scene, &signals);
+    assert!(matches!(terminate_group(&stop), Err(StopError::Revoked)));
+    assert!(signals.0.borrow().is_empty());
 }

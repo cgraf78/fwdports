@@ -261,6 +261,15 @@ pub(super) fn check_destination(
     Ok(())
 }
 
+/// The leader that the evidence at `path` names, for a process that asks whether
+/// it is the recorded one. It proves nothing about another process.
+pub(super) fn leader_of(path: &Path) -> Option<(u32, StartIdentity)> {
+    let bytes = runtime::read_regular(path).ok()?;
+    let values = records::ordered(&bytes, &KEYS).ok()?;
+    let text = |index: usize| std::str::from_utf8(values.get(index)?).ok();
+    Some((text(5)?.parse().ok()?, StartIdentity::parse(text(6)?)?))
+}
+
 /// `path`'s directory. Evidence paths always have one.
 fn parent(path: &Path) -> &Path {
     path.parent().expect("an evidence path has a directory")

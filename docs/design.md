@@ -398,7 +398,9 @@ anchor. Linux and Termux read the kernel process information under `/proc`.
 On macOS, the native process enumerator reads the process table with libproc
 and calls `getsid(2)` because the `ps sess` value is not a POSIX SID.
 Two complete scans with no live member
-are required before absence is accepted. Zombie and dead rows remain ownership
+are required before absence is accepted, unless another process has the
+leader's PID now: a PID is reused only once no session or process group has
+that ID, as after a reboot. Zombie and dead rows remain ownership
 evidence but are excluded from liveness because they cannot execute or retain a
 forwarding socket. Cleanup then uses ettun's bounded first- and second-Ctrl-C
 contract through the authenticated tmux pane. It exits copy mode before each
@@ -412,7 +414,7 @@ after the last first Ctrl-C, and forced exits overlap too, so legs that cannot
 drain without a network do not add up. A stop interrupted after that first pass leaves
 every ettun leg draining, so a resumed stop's first Ctrl-C can reach ettun as
 its second, force-cleanup request. The generation
-is removable only after two complete scans find no live session member.
+is removable only with that proof of an empty session.
 Ambiguous evidence is retained for manual diagnosis rather than guessed away.
 
 The explicit tmux socket, cleared inherited client variables, session nonce,

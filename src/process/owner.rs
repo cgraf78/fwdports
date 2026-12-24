@@ -179,6 +179,22 @@ pub fn verify_session_bounded(
     }
 }
 
+/// Whether another process has the PID of a leader that began at `start`.
+///
+/// That proves that the leader's session, and a group with the same ID, are
+/// empty: the kernel gives a PID to a new process only while no session or
+/// group has that ID. (The numbers start over after a reboot, when nothing
+/// of the recorded scope can be left.) A process with an unreadable start
+/// identity proves nothing.
+pub fn pid_reused(table: &impl ProcessTable, leader: Id, start: &StartIdentity) -> bool {
+    table
+        .inspect(leader.get())
+        .ok()
+        .flatten()
+        .and_then(|process| process.start)
+        .is_some_and(|current| current != *start)
+}
+
 /// Whether a start check precedes or follows the session read, which
 /// decides its diagnostics.
 #[derive(Clone, Copy)]

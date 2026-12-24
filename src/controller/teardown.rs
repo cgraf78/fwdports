@@ -266,7 +266,9 @@ fn optional_evidence(binding: &Binding, trust: &TrustContext) -> Result<Option<E
 }
 
 /// A live pane must prove its complete signal scope. A down pane only
-/// permits progress when two complete scans find no live scope member.
+/// permits progress when two complete scans find no live scope member, or
+/// when its leader's PID was given to another process, whose own scope must
+/// not be mistaken for the recorded one.
 fn scope_state(
     server: &Server,
     table: &impl ProcessTable,
@@ -288,6 +290,9 @@ fn scope_state(
             let leader = recorded.owner().ok_or(StopError::UnownedEvidence)?;
             owner::verify_group(table, &leader).map_err(StopError::Ownership)?;
         }
+        (Liveness::Down, _)
+            if (whole_session || recorded.pgid == recorded.leader)
+                && owner::pid_reused(table, recorded.leader, &recorded.start) => {}
         (Liveness::Down, true) => match scope::live_session(table, recorded.leader) {
             scope::Observation::Absent => {}
             scope::Observation::Members(_) => return Err(StopError::SessionRemains.into()),

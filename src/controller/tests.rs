@@ -8,6 +8,8 @@ use crate::tmux::test_server::{TestServer, wait_for};
 use std::cell::{Cell, RefCell};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
+use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -720,6 +722,78 @@ fn recovery_after_the_pane_already_exited_removes_the_committed_generation() {
     assert_eq!(lock.recover().unwrap(), Recovery::Stopped);
     assert!(!published.generation.exists());
     lock.release().unwrap();
+}
+
+/// Stop a generation left by a reboot: its tmux server is gone, and `body` is
+/// an unrelated process that now has the recorded leader's PID.
+fn stop_after_pid_reuse(name: &str, driver: &str, body: &mut Command) -> bool {
+    let fixture = Fixture::new(name);
+    let published = pending_of(
+        &fixture,
+        &format!("version\t1\nprofile\tdemo\nleg\tweb\t{driver}\n"),
+    );
+    pin_fixture(&published);
+    let tmux = TestServer::new(name);
+    let session = Identifier::parse("fwdports").unwrap();
+    let (_, _, leader) = create_pane(&fixture, &tmux, &published, &session, None, "web");
+    fs::write(&tmux.release, "").unwrap();
+    tmux.ctl(&["kill-server"]);
+    wait_for_exit(leader);
+
+    let mut other = body.stdout(Stdio::null()).spawn().unwrap();
+    let path = evidence::leg_path(&published.generation, &Identifier::parse("web").unwrap());
+    let evidence: String = fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|line| match line.split_once('\t').unwrap() {
+            (key @ ("leader-pid" | "sid" | "pgid"), _) => format!("{key}\t{}\n", other.id()),
+            _ => format!("{line}\n"),
+        })
+        .collect();
+    crate::runtime::test_fixture::plant(&path, evidence);
+
+    let ctl = scene(&fixture, &tmux.server, &session);
+    let held = ctl.lock().unwrap();
+    let stopped = held.stop_generation(PointerKind::Pending, &published);
+    held.release().unwrap();
+    let survived = other.try_wait().unwrap().is_none();
+    other.kill().unwrap();
+    other.wait().unwrap();
+    assert!(survived, "the stop reached an unrelated process");
+    if let Err(err) = &stopped {
+        eprintln!("{err}");
+    }
+    assert_eq!(published.generation.exists(), stopped.is_err());
+    stopped.is_ok()
+}
+
+fn wait_for_exit(pid: u32) {
+    let expires = Instant::now() + Duration::from_secs(5);
+    // A zombie that nobody reaps, as in a small container, has exited too.
+    while System.inspect(pid).unwrap().is_some_and(|p| !p.is_inert()) {
+        assert!(Instant::now() < expires, "{pid} did not exit");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn another_process_with_the_leaders_pid_does_not_block_a_stop() {
+    assert!(stop_after_pid_reuse(
+        "controller-pid-reused",
+        "ettun",
+        Command::new("sleep").arg("60"),
+    ));
+}
+
+#[test]
+fn another_group_with_the_leaders_pid_does_not_block_a_stop() {
+    for driver in ["ettun", "ssh"] {
+        assert!(stop_after_pid_reuse(
+            &format!("controller-group-reused-{driver}"),
+            driver,
+            Command::new("sleep").arg("60").process_group(0),
+        ));
+    }
 }
 
 struct InvalidatingHook {

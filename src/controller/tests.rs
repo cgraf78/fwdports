@@ -396,6 +396,100 @@ fn health_drops_telemetry_while_lifecycle_lock_is_held_and_publishes_after_relea
     assert_eq!(schedule.sleep(retry), Duration::from_millis(750));
 }
 
+/// Run a controller whose first publication fails because of `obstruct`,
+/// called between the running control record and the active pointer. It must
+/// report the failure once, keep running, publish after `clear`, and still
+/// end when a stop commits.
+fn survive_failed_publication(
+    fixture: &Fixture,
+    obstruct: impl FnOnce(&Published),
+    clear: impl FnOnce(&Published),
+) {
+    let published = pending(fixture);
+    pin_fixture(&published);
+    let timing = HealthTiming {
+        activation: ActivationTiming::parse("0.01", "500").unwrap(),
+        interval_ticks: std::num::NonZeroU64::new(30).unwrap(),
+        grace_ticks: 0,
+    };
+    let record = |phase, desired| {
+        control_for(&published, fixture, phase, desired, Probe::Unknown);
+    };
+    let observed = || read_control(&published, &fixture.ctx).unwrap().probe;
+    let (notify, notices) = mpsc::channel();
+    let (done, result) = mpsc::channel();
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let done = done;
+            let notify = |notice: &str| notify.send(notice.to_owned()).unwrap();
+            let ended = startup::run_with(&fixture.root, &published, &fixture.ctx, timing, notify);
+            done.send(ended).unwrap();
+        });
+        wait_for(&published.generation.join("controller.ready"), |text| {
+            !text.is_empty()
+        });
+        record(Phase::Running, Desired::Running);
+        obstruct(&published);
+        pointer::publish(
+            &fixture.root,
+            PointerKind::Active,
+            &published.generation,
+            published.digest,
+            &fixture.ctx,
+        )
+        .unwrap();
+
+        let notice = notices.recv_timeout(Duration::from_secs(5));
+        // Many retries later it still runs and has not repeated itself.
+        let early = result.recv_timeout(Duration::from_millis(200));
+        let before = observed();
+        clear(&published);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while observed() != Probe::Undeclared && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let after = observed();
+        // Commit the stop before any assertion, so that a failing one does
+        // not leave the scope waiting for the controller.
+        record(Phase::Stopping, Desired::Stopped);
+
+        assert!(notice.unwrap().starts_with("cannot record check results"));
+        assert!(early.is_err(), "the controller ended: {early:?}");
+        assert_eq!((before, after), (Probe::Unknown, Probe::Undeclared));
+        result
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(notices.try_iter().count(), 0);
+    });
+}
+
+#[test]
+fn a_controller_outlives_a_control_record_it_cannot_write() {
+    if crate::runtime::test_fixture::is_root() {
+        return;
+    }
+    let fixture = Fixture::new("controller-write-fails");
+    let mode = |published: &Published, mode| {
+        fs::set_permissions(&published.generation, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    survive_failed_publication(&fixture, |p| mode(p, 0o500), |p| mode(p, 0o700));
+}
+
+#[test]
+fn a_controller_outlives_a_lifecycle_lock_it_cannot_open() {
+    let fixture = Fixture::new("controller-lock-fails");
+    let path = fixture.root.join(lock::LOCK_FILE);
+    survive_failed_publication(
+        &fixture,
+        |_| {
+            let _ = fs::remove_file(&path);
+            fs::create_dir(&path).unwrap();
+        },
+        |_| fs::remove_dir(&path).unwrap(),
+    );
+}
+
 #[test]
 fn a_pending_only_generation_rolls_back_without_session_authority() {
     let fixture = Fixture::new("controller-recover-before-start");

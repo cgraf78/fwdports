@@ -7,6 +7,7 @@ use super::*;
 use crate::health::Checks;
 use crate::process::StartIdentity;
 use crate::trust::{self, NodeRole};
+use std::io::Write as _;
 use std::num::NonZeroU64;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -359,6 +360,21 @@ pub fn run(
     trust: &TrustContext,
     timing: HealthTiming,
 ) -> Result<(), Error> {
+    run_with(root, published, trust, timing, |notice| {
+        // `eprintln!` would panic, and so end the controller, if its pane
+        // did not take the line.
+        let _ = writeln!(io::stderr(), "fwdports: {notice}");
+    })
+}
+
+/// [`run`], passing each line for the controller's pane to `notify`.
+pub(super) fn run_with(
+    root: &Path,
+    published: &Published,
+    trust: &TrustContext,
+    timing: HealthTiming,
+    mut notify: impl FnMut(&str),
+) -> Result<(), Error> {
     let current = Ready::current()?;
     activate(root, published, trust, timing.activation, &current)?;
     // Grace and every probe deadline are monotonic time from this moment.
@@ -369,6 +385,9 @@ pub fn run(
     let legs = legs(&manifest)?;
     let mut schedule = Schedule::new(timing);
     let pace = schedule.pace();
+    // Whether the latest publication failed, so that a failure that lasts
+    // is not reported on every retry.
+    let mut failing = false;
     loop {
         let Ok(active) = pointer::read(root, PointerKind::Active, trust) else {
             return Ok(());
@@ -398,7 +417,24 @@ pub fn run(
             Step::Wait => None,
         };
         if let Some(probe) = publish {
-            publish_probe(root, published, trust, &current, probe)?;
+            match publish_probe(root, published, trust, &current, probe) {
+                Ok(()) => failing = false,
+                // This lifetime lost its authority.
+                Err(err @ (Error::PointerChanged(_) | Error::ControllerChanged)) => {
+                    return Err(err);
+                }
+                // Anything else, such as a full disk, can pass, and only a
+                // rebuild of every tunnel would bring this process back.
+                // The old record stays in place, the schedule retries the
+                // unpublished result, and each wake checks the authority to
+                // continue again before that.
+                Err(err) => {
+                    if !failing {
+                        notify(&format!("cannot record check results, retrying: {err}"));
+                    }
+                    failing = true;
+                }
+            }
         }
         thread::sleep(schedule.sleep(activation.elapsed()));
     }

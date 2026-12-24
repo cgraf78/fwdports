@@ -20,6 +20,9 @@ const GENERATION_NAME: &str = "generation";
 pub const MANIFEST_FILE: &str = "manifest";
 /// The pinned program that distinguishes native state from Bash state.
 pub const NATIVE_IMAGE: &str = "fwdports-internal";
+/// Present when the pinned program can replace a single leg. A program without
+/// that knowledge would start a successor before it is recorded.
+const REPLACES_LEGS: &str = "leg-replacement-v1";
 /// The resolved profile's first line, the only schema version accepted.
 const SOURCE_VERSION_LINE: &[u8] = b"version\t1";
 /// The manifest's header keys, before the resolved records. The second
@@ -37,6 +40,17 @@ pub fn is_native(generation: &Path) -> bool {
     let uid = unsafe { libc::geteuid() };
     fs::symlink_metadata(generation.join(NATIVE_IMAGE))
         .is_ok_and(|m| m.is_file() && m.uid() == uid && m.mode() & 0o7777 == PRIVATE_DIR_MODE)
+}
+
+/// Record that this generation's pinned program, a copy of the running one, can
+/// replace single legs.
+pub fn mark_replaces_legs(generation: &Path) -> io::Result<()> {
+    fileio::publish_private(&generation.join(REPLACES_LEGS), b"").map_err(io::Error::other)
+}
+
+/// Whether single legs of the generation can be replaced.
+pub fn replaces_legs(generation: &Path) -> bool {
+    fs::symlink_metadata(generation.join(REPLACES_LEGS)).is_ok_and(|m| m.is_file())
 }
 
 /// Create a generation beneath `root` whose manifest records the resolved

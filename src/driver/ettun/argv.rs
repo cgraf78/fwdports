@@ -3,11 +3,10 @@
 use crate::config::{Identifier, LOOPBACK_HOST, Record};
 use crate::driver::ETTUN;
 use crate::driver::et::argv::{self, Forward};
-use crate::driver::keys::{HOST, LOCAL_FORWARD, REMOTE_FORWARD};
+use crate::driver::keys::{HOST, LOCAL_FORWARD, REMOTE_FORWARD, TRANSPORT};
 use crate::driver::{ForwardKind, driver};
 use std::fmt;
 
-const TRANSPORT: &str = "transport";
 pub(super) const LOCAL: &str = "--local";
 pub(super) const REVERSE: &str = "--reverse";
 pub(super) const JUMP: &str = "--jump-host";

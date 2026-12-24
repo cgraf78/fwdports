@@ -157,9 +157,9 @@ impl fmt::Display for Port {
 /// What a leg's failure means for an explicit matching `start`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FailurePolicy {
-    /// Rebuild the generation when this leg is degraded.
+    /// Replace this leg when its check fails.
     Restart,
-    /// Keep a still-live degraded generation if every leg preserves.
+    /// Leave this leg alone when only its check fails.
     Preserve,
 }
 

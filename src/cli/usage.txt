@@ -1,5 +1,6 @@
 Usage:
   fwdports [start] [TARGET] [--profile NAME] [--config FILE] [--force]
+  fwdports repair LEG [TARGET] [--profile NAME] [--config FILE] [--force]
   fwdports --et-route PORT [--config FILE]
   fwdports status
   fwdports inspect

@@ -88,8 +88,8 @@ instead of rebuilding into the conflict.
 Each generation records one canonical SSH executable identity and a digest of
 the complete normalized `ssh -G` result. Direct retries and autossh children
 pass through a generation-owned gate that rechecks both immediately before
-exec. Drift refuses the retry until an explicit forced start, which rebuilds
-the generation; the refusal itself does not churn a live connection.
+exec. Drift refuses the retry until an explicit start replaces the leg, which
+records both again; the refusal itself does not churn a live connection.
 
 SSH multiplex reuse, tunnel devices, local commands, remote commands, and
 ambient forwards are disabled or rejected so the manifest describes every
@@ -162,9 +162,19 @@ ET driver first on `PATH`. Ambient SSH forwarding, remote commands, agents,
 environment, and proxy routing are rejected before ET starts and rechecked at
 its bootstrap.
 
+## Replacing one leg
+
+A running generation authorizes no signal. To replace a leg, `start` or `repair`
+first records which process it replaces, and only that process can then be stopped:
+the authority to signal is checked again immediately before each signal, and needs
+the active pointer, a running control record, and a `replacing` record that names the
+PID and start in the pane's current evidence. A record left over from an interrupted
+replacement cannot authorize a stop of the successor, whose start differs.
+
 ## Crash behavior
 
-Recovery operates on an entire authenticated generation. A verified incomplete
+Apart from an interrupted replacement, which leaves its leg down, recovery operates
+on an entire authenticated generation. A verified incomplete
 pending generation can be rolled back; an active generation remains
 authoritative unless its authenticated control record already committed stop
 intent. Committed `stopping` cleanup resumes before replacement dependencies

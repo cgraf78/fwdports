@@ -3,7 +3,8 @@
 //! still active, so callers never receive parts of two generations.
 
 use super::*;
-use crate::config::{CheckKind, Port, Value};
+use crate::config::{CheckKind, FailurePolicy, Port, Value};
+use crate::driver::ettun::traffic;
 use crate::driver::restart;
 use crate::health;
 use crate::tmux::SessionId;
@@ -112,12 +113,16 @@ fn fresh(state: Status, grace: bool, checks: &[Vec<bool>], traffic: &[Option<Tra
 /// stores the same `unknown` for that and for a leg without a recent answer, so
 /// ask when the generation became active.
 fn in_grace(root: &Path) -> bool {
-    let grace = HealthTiming::from_env().map_or(Duration::from_secs(5), HealthTiming::grace);
+    let grace = grace();
     fs::symlink_metadata(root.join(PointerKind::Active.as_str()))
         .and_then(|meta| meta.modified())
         .ok()
         .and_then(|at| at.elapsed().ok())
         .is_some_and(|age| age < grace)
+}
+
+fn grace() -> Duration {
+    HealthTiming::from_env().map_or(Duration::from_secs(5), HealthTiming::grace)
 }
 
 /// What is wrong now with a generation the controller last saw as degraded.
@@ -190,6 +195,167 @@ pub fn degradation(active: &Published) -> Result<Degradation, Error> {
         Degradation::Passing(waiting)
     } else {
         Degradation::Failing
+    })
+}
+
+/// What is wrong with a leg, which decides whether `start` replaces it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Trouble {
+    /// Its process has ended.
+    Down,
+    /// Its process runs, but nothing listens on its local port.
+    Refused,
+    /// Its recorded process proves neither alive nor gone, for this reason.
+    /// Nobody may signal it or start another one beside it.
+    Unproven(String),
+    /// Its check fails, and the profile wants it left alone then.
+    Preserved,
+    /// Its session ended, and it is starting another one.
+    Restarting,
+    /// It was never ready. Replacing it could cost a second login.
+    Connecting,
+    /// Its far side has not answered for so many seconds, and may again.
+    Silent(u64),
+}
+
+impl Trouble {
+    /// Whether the leg stays broken until somebody replaces it.
+    pub fn needs_replacement(&self) -> bool {
+        matches!(self, Self::Down | Self::Refused)
+    }
+}
+
+impl fmt::Display for Trouble {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Down => f.write_str("down"),
+            Self::Refused => f.write_str("local check fails"),
+            Self::Unproven(reason) => write!(f, "its process cannot be verified: {reason}"),
+            Self::Preserved => f.write_str("its check fails, and its policy is `preserve`"),
+            Self::Restarting => f.write_str("it is restarting its session by itself"),
+            Self::Connecting => {
+                f.write_str("it is still connecting or waits for a login; `attach` shows it")
+            }
+            Self::Silent(seconds) => write!(
+                f,
+                "no answer for {}; it resumes by itself when the network returns",
+                traffic::span(*seconds)
+            ),
+        }
+    }
+}
+
+/// What a generation that is down or degraded needs.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Repair {
+    /// A look at each of these legs, in the profile's order. The others work.
+    Legs(Vec<(Identifier, Trouble)>),
+    /// A new generation: single legs cannot be replaced here, or none is left.
+    Everything,
+}
+
+/// What is wrong with the legs of a running generation.
+pub fn diagnose<D: ExternalDrivers + ?Sized>(
+    ctx: &Controller<'_, D>,
+    active: &Published,
+) -> Result<Repair, Error> {
+    if !replaceable(ctx, active)? {
+        return Ok(Repair::Everything);
+    }
+    let view = Manifest::parse(&manifest(active)?)?;
+    let checks = view.probe();
+    let mut found = Vec::new();
+    let (mut live, mut unproven) = (0, 0);
+    for (leg, passed) in view.legs.iter().zip(&checks) {
+        let path = leg.path(active);
+        let binding = bind(active, &path);
+        if !present(&path)? {
+            return Ok(Repair::Everything);
+        }
+        let trouble = match ctx.pane_liveness(&binding, &System) {
+            Err(err) => {
+                unproven += 1;
+                Some(Trouble::Unproven(err.to_string()))
+            }
+            Ok(Liveness::Down) if leg.replaceable(ctx, &binding)? => Some(Trouble::Down),
+            Ok(Liveness::Down) => return Ok(Repair::Everything),
+            Ok(Liveness::Live) => {
+                live += 1;
+                let trouble = leg.trouble(active, passed);
+                // An external driver's leg can only be rebuilt with all others.
+                if !driver::is_builtin(leg.driver.as_str()) {
+                    let pane = evidence::read(&binding, ctx.trust)
+                        .map_err(Error::Evidence)?
+                        .pane;
+                    let state = ctx.external_liveness(leg.invocation(active), pane)?;
+                    if state == DriverLiveness::Down || trouble == Some(Trouble::Refused) {
+                        return Ok(Repair::Everything);
+                    }
+                }
+                trouble
+            }
+        };
+        found.extend(trouble.map(|trouble| (leg.name.clone(), trouble)));
+    }
+    // A leg that may live forbids a rebuild like one that does. When nothing can
+    // be verified, there is nothing to repair either.
+    let some_left = live > 0 || (unproven > 0 && unproven < view.legs.len());
+    Ok(if some_left {
+        Repair::Legs(found)
+    } else {
+        Repair::Everything
+    })
+}
+
+/// Whether single legs of this generation can be replaced: its pinned program,
+/// which every leg runs, knows how, and its controller watches the result.
+fn replaceable<D: ExternalDrivers + ?Sized>(
+    ctx: &Controller<'_, D>,
+    active: &Published,
+) -> Result<bool, Error> {
+    if !generation::replaces_legs(&active.generation) {
+        return Ok(false);
+    }
+    let path = evidence::controller_path(&active.generation);
+    let watched = pane::verify(ctx.server, &System, &bind(active, &path), ctx.trust);
+    Ok(watched.map_err(Error::Pane)? == Liveness::Live)
+}
+
+/// Why `repair` does not replace a leg.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unrepairable {
+    /// The running generation has no such leg.
+    Unknown,
+    /// The leg cannot be replaced without the others.
+    Alone,
+    /// Its far side is quiet, like that of every tunnel to the same place.
+    CanResume(u64),
+}
+
+/// Whether one leg can be replaced although nothing says that it must be.
+pub fn repairable<D: ExternalDrivers + ?Sized>(
+    ctx: &Controller<'_, D>,
+    active: &Published,
+    name: &str,
+) -> Result<Result<Identifier, Unrepairable>, Error> {
+    let view = Manifest::parse(&manifest(active)?)?;
+    let Some(leg) = view.legs.iter().find(|leg| leg.name.as_str() == name) else {
+        return Ok(Err(Unrepairable::Unknown));
+    };
+    let path = leg.path(active);
+    if !replaceable(ctx, active)? || !leg.replaceable(ctx, &bind(active, &path))? {
+        return Ok(Err(Unrepairable::Alone));
+    }
+    let answers =
+        |other: &Leg| other.route == leg.route && other.traffic(active) == Some(Traffic::Answered);
+    Ok(match leg.traffic(active) {
+        Some(Traffic::Silent(seconds) | Traffic::Waiting(seconds))
+            if ctx.pane_liveness(&bind(active, &path), &System)? == Liveness::Live
+                && !view.legs.iter().any(answers) =>
+        {
+            Err(Unrepairable::CanResume(seconds))
+        }
+        _ => Ok(leg.name.clone()),
     })
 }
 
@@ -326,6 +492,10 @@ struct Manifest {
 struct Leg {
     name: Identifier,
     driver: Identifier,
+    /// Whether the profile wants it left alone when its check fails.
+    preserved: bool,
+    /// Where it goes: tunnels with the same one lose their network together.
+    route: [Option<Value>; 2],
     forwards: Vec<(Direction, Value)>,
     checks: Vec<Check>,
 }
@@ -400,6 +570,8 @@ impl Manifest {
             .map(|(name, driver)| Leg {
                 name,
                 driver,
+                preserved: false,
+                route: [None, None],
                 forwards: Vec::new(),
                 checks: Vec::new(),
             })
@@ -416,6 +588,13 @@ impl Manifest {
                 }
             } else if keyword == keyword::SET.as_bytes() {
                 let [_, _, key, value, extra] = records::fields::<5>(record);
+                let part = [driver::keys::HOST, driver::keys::TRANSPORT]
+                    .iter()
+                    .position(|part| key == part.as_bytes());
+                if let Some(part) = part {
+                    lookup(&mut legs, id)?.route[part] = Some(value_text(value)?);
+                    continue;
+                }
                 let direction = if key == driver::keys::LOCAL_FORWARD.as_bytes() {
                     Direction::Local
                 } else if key == driver::keys::REMOTE_FORWARD.as_bytes() {
@@ -428,6 +607,10 @@ impl Manifest {
                     return Err(Error::Manifest);
                 }
                 leg.forwards.push((direction, value_text(value)?));
+            } else if keyword == keyword::FAILURE.as_bytes() {
+                let [_, _, policy, _] = records::fields::<4>(record);
+                lookup(&mut legs, id)?.preserved =
+                    policy == FailurePolicy::Preserve.as_str().as_bytes();
             } else if keyword == keyword::CHECK.as_bytes() {
                 let [_, _, kind, host, port, label, extra] = records::fields::<7>(record);
                 let leg = lookup(&mut legs, id)?;
@@ -494,6 +677,58 @@ impl Leg {
         (self.driver.as_str() == driver::ETTUN)
             .then(|| self.path(active).parent().map(Traffic::read))
             .flatten()
+    }
+
+    /// What is wrong with this leg although its process lives.
+    fn trouble(&self, active: &Published, passed: &[bool]) -> Option<Trouble> {
+        if self.restart(active).is_some() {
+            Some(Trouble::Restarting)
+        } else if passed.contains(&false) {
+            Some(if self.preserved {
+                Trouble::Preserved
+            } else if self.connecting(active) {
+                Trouble::Connecting
+            } else {
+                Trouble::Refused
+            })
+        } else if let Some(Traffic::Silent(seconds)) = self.traffic(active) {
+            Some(Trouble::Silent(seconds))
+        } else {
+            None
+        }
+    }
+
+    /// Whether this leg was started just now, or its driver knows that no session
+    /// was ready yet. OpenSSH and an ettun without a traffic record cannot tell.
+    fn connecting(&self, active: &Published) -> bool {
+        let path = self.path(active);
+        let started = fs::symlink_metadata(&path)
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|at| at.elapsed().ok())
+            .is_some_and(|elapsed| elapsed < grace());
+        started
+            || path
+                .parent()
+                .is_some_and(|runtime| match self.driver.as_str() {
+                    driver::ETTUN => Traffic::never(runtime),
+                    driver::ET => !restart::is_connected(runtime),
+                    _ => false,
+                })
+    }
+
+    /// Whether this leg can be replaced in its pane. Only built-in legs can, and
+    /// only while tmux still holds the pane.
+    fn replaceable<D: ExternalDrivers + ?Sized>(
+        &self,
+        ctx: &Controller<'_, D>,
+        binding: &Binding,
+    ) -> Result<bool, Error> {
+        if !driver::is_builtin(self.driver.as_str()) || !present(binding.path)? {
+            return Ok(false);
+        }
+        let recorded = evidence::read(binding, ctx.trust).map_err(Error::Evidence)?;
+        Ok(session::pane_location(ctx.server, recorded.session, recorded.pane).is_some())
     }
 
     fn path(&self, active: &Published) -> PathBuf {
@@ -608,10 +843,12 @@ fn observe_pane<D: ExternalDrivers + ?Sized>(
     binding: &Binding,
 ) -> Result<Observation, Error> {
     let recorded = evidence::read(binding, ctx.trust).map_err(Error::Evidence)?;
-    let state = pane::verify(ctx.server, &System, binding, ctx.trust).map_err(Error::Pane)?;
+    let state = ctx.pane_liveness(binding, &System)?;
+    // Its pane can already run a process that is not recorded yet.
+    let replacing = tmux_replace::in_progress(binding, ctx.trust);
     let location = session::pane_location(ctx.server, recorded.session, recorded.pane);
     if let Some(location) = &location {
-        if location.dead != (state == Liveness::Down) {
+        if location.dead != (state == Liveness::Down) && !replacing {
             return Err(Error::InspectionChanged);
         }
     } else if state == Liveness::Live {

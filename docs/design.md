@@ -19,6 +19,7 @@ raw shell command options, or evaluated configuration fragments.
 
 ```text
 fwdports [start] [TARGET] [--profile NAME] [--config FILE] [--force]
+fwdports repair LEG [TARGET] [--profile NAME] [--config FILE] [--force]
 fwdports --et-route PORT [--config FILE]
 fwdports status
 fwdports inspect
@@ -337,6 +338,8 @@ leg:
 - `down (pane exited)`, `down (driver-reported)`, or `down (no pane)`: the
   leg's pane is dead, its external driver reports it not live, or no pane was
   published.
+- `down (replacement not finished)`: the leg is being replaced now, or its
+  replacement failed or was interrupted. The next `start` replaces it.
 
 Leg checks are point-in-time local TCP connects like `inspect`'s. `status` runs
 them itself, in parallel, and while every leg is live the overall token follows
@@ -364,20 +367,61 @@ a session that ended for good is restarted as described above; an external
 driver owns retry policy inside its foreground `run` process.
 
 The controller observes configured service checks and publishes status; it does
-not mutate transport panes in the background. Published probe results still
-decide what an explicit matching `start` keeps or rebuilds, except that one
-whose checks have all recovered since, with no leg restarting, counts as
-healthy: it retains a live
-healthy or unchecked (`live/unverified`) generation, including one still in
-its startup grace. It also retains a still-live degraded generation only when
-every declared leg uses `preserve`, or when the only failing legs are
-restarting their ended sessions or have a silent far side: a rebuild would stop
-the working legs, and could ask for a login, for something that is already being
-repaired or can resume by itself. `--force`
-rebuilds anyway. Otherwise, or when a pane/controller is
-dead, core authenticates and removes the complete generation before starting
-its replacement. This whole-generation transaction is intentionally simpler
-and safer than partially rewriting a running graph.
+not mutate transport panes in the background. An explicit matching `start`
+retains a live healthy or unchecked (`live/unverified`) generation, including one
+still in its startup grace, and one whose failed checks have all recovered since.
+Otherwise it looks at every leg and replaces only the broken ones:
+
+- a leg whose pane has exited;
+- a live leg whose check fails, unless its policy is `preserve`, it is restarting
+  its ended session, or it is still connecting. That is so within the startup grace
+  of its process, while the login of an `et` leg has not succeeded yet, and while an
+  `ettun` leg that records traffic had no ready session yet. OpenSSH and an ettun
+  without that record cannot tell, so such a leg is replaced after its grace even if
+  it waits for a login.
+
+`start` names every leg it leaves alone for one of these reasons. A silent leg is not
+broken. Ending its session would drop connections that can resume, and could ask for
+a login.
+
+The complete generation is authenticated, removed and started again when no leg is
+left, when its controller is dead, when a leg of an external driver is down or its
+check fails under the same rules, when a down leg's pane was closed, when its pinned
+program predates the replacement of single legs, and with `--force`.
+
+### Replacing one leg
+
+`fwdports repair LEG` replaces a leg in any state. For a silent leg it first looks
+for an answer through another leg with the same `host` and `transport`. Without one
+the network is the likely cause, and it asks for `--force`.
+
+A replacement keeps the generation, the tmux session and the pane. It holds the
+lifecycle lock, and completes each leg before the next one:
+
+1. It checks the dependencies of every broken leg. If one is missing, nothing is
+   touched.
+2. It proves the recorded process of the leg, or that all of its processes are gone,
+   and writes a `replacing` record that names that process by PID and start. The
+   record authorizes a stop of only that process while the generation keeps running.
+3. It stops the process as `stop` would, and proves its group or session empty. A
+   dead pane alone is no such proof.
+4. It clears the leg's runtime except for the pane evidence and the `replacing`
+   record, prepares it like a first start, and asks for a login if the leg's
+   transport adapter needs one.
+5. It starts the new process in the same pane, records it as the pane's evidence and
+   removes the `replacing` record. The new process waits for that evidence before it
+   starts a transport, and ends by itself after 10 seconds without it.
+
+Whatever fails or is interrupted leaves that leg down and all others alone. `start`
+goes on with the next broken leg, reports each failure and returns the status of the
+first. It leaves alone a leg whose process it can prove neither alive nor gone, says
+so, and returns 74. It never falls back to a rebuild. A later `start` or `stop` waits until a
+process that was never recorded has ended.
+
+Every leg runs the program that its generation pinned. A `start` or `repair` by
+another version of fwdports therefore hands a replacement over to that program. That
+program only replaces legs. If the last leg ended meanwhile, it asks for another
+`start`, which then rebuilds the generation with the new version.
 
 Health probes are scheduled by monotonic elapsed time since the controller
 activated, never by wall-clock arithmetic, so clock changes cannot skip or

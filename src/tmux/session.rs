@@ -12,7 +12,7 @@ use super::{
 };
 use crate::config::Identifier;
 use crate::pathtext;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::Path;
 
 /// The pane option holding a transport pane's label, which the window's
@@ -226,6 +226,42 @@ pub(crate) fn split_transport<'a, C: AsRef<OsStr>>(
         RetainError::Queue(err) | RetainError::AfterMutation(err) => err,
         RetainError::InitialObservation => TmuxError::UnexpectedReply,
     })
+}
+
+/// Run `command` in the dead transport pane `pane`, which keeps its ID, place and
+/// options. tmux refuses if the pane still runs something. That does not prove
+/// that its earlier process is gone: one can outlive its closed terminal, so the
+/// caller has proven that from the process table.
+///
+/// tmux gives the new process the environment of its server, which can be days
+/// old. `environment` replaces single values of it.
+pub fn respawn_transport<C: AsRef<OsStr>>(
+    server: &Server,
+    session: SessionId,
+    nonce: &str,
+    pane: PaneId,
+    start_dir: &Path,
+    environment: &[OsString],
+    command: &[C],
+) -> Result<(), TmuxError> {
+    check_nonce(nonce)?;
+    if command.is_empty() {
+        return Err(TmuxError::Unavailable);
+    }
+    let (target, session) = (pane.to_string(), session.to_string());
+    // The pane must still be in this generation's session.
+    read_transport_window(server, &session, &target, nonce)?;
+    let mut args: Vec<&OsStr> = vec![
+        "respawn-pane".as_ref(),
+        "-t".as_ref(),
+        target.as_ref(),
+        "-c".as_ref(),
+        start_dir.as_os_str(),
+    ];
+    for value in environment {
+        args.extend([OsStr::new("-e"), value]);
+    }
+    server.run(&with_command(&args, command)).map(drop)
 }
 
 /// Keep the existing create/split diagnostics apart from the layout read's.

@@ -10,6 +10,7 @@ use super::ssh::prepare::{ARGV_FILE, AUTOSSH_FILE, TARGET_FILE};
 use super::{AUTOSSH, ET, ETTUN, SSH};
 use super::{et, record, restart, ssh};
 use crate::fileio::{self, TempFile};
+use crate::tmux::replace;
 use crate::trust::FileIdentity;
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -460,6 +461,10 @@ fn dispatch_at(
         return supervise::DRIFT;
     }
     let command = match (entry, kind) {
+        (Entry::Runner, _) if !replace::admitted(runtime) => {
+            eprintln!("fwdports: this leg's replacement was interrupted; run `fwdports start`");
+            return SOFTWARE;
+        }
         (Entry::Runner, _) => return run_builtin(runtime, kind),
         (Entry::Ssh, Kind::Ssh | Kind::Autossh) => {
             set_private_umask();

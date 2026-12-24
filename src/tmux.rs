@@ -15,6 +15,7 @@
 
 pub mod evidence;
 pub mod pane;
+pub mod replace;
 pub mod session;
 pub mod stop;
 

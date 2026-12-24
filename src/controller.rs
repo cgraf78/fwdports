@@ -13,6 +13,7 @@ use crate::runtime::pointer::{self, Published};
 use crate::runtime::{self, PointerKind, RuntimeError, records};
 use crate::tmux::evidence::{self, Binding, EvidenceError};
 use crate::tmux::pane::{self, Liveness, VerifyError};
+use crate::tmux::replace as tmux_replace;
 use crate::tmux::stop::{self, Bound, StopError};
 use crate::tmux::{PaneId, Server, session};
 use crate::trust::TrustContext;
@@ -21,6 +22,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+pub mod replace;
 pub mod report;
 mod schedule;
 mod startup;
@@ -194,6 +196,10 @@ pub enum Error {
     AttachUnavailable(Option<RuntimeError>),
     /// tmux did not confirm that it focused this generation's pane.
     AttachFocus(crate::tmux::TmuxError),
+    /// tmux could not run a replacement in the leg's pane.
+    Respawn(crate::tmux::TmuxError),
+    /// The replacement in the leg's pane could not be recorded.
+    Record(pane::RecordError),
 }
 
 /// Why a controller could not take part in its boot handshake.
@@ -294,6 +300,8 @@ impl fmt::Display for Error {
             Self::AttachUnavailable(Some(err)) => err.fmt(f),
             Self::AttachUnavailable(None) => f.write_str("no active session"),
             Self::AttachFocus(err) => err.fmt(f),
+            Self::Respawn(err) => write!(f, "cannot reuse the leg's pane: {err}"),
+            Self::Record(err) => write!(f, "cannot record the leg's new process: {err}"),
         }
     }
 }
@@ -313,7 +321,8 @@ impl std::error::Error for Error {
             Self::Boot(BootError::Publish(err)) => Some(err),
             Self::Boot(BootError::State(err)) => Some(err.as_ref()),
             Self::Output(err) => Some(err),
-            Self::AttachFocus(err) => Some(err),
+            Self::AttachFocus(err) | Self::Respawn(err) => Some(err),
+            Self::Record(err) => Some(err),
             Self::AttachUnavailable(Some(err)) => Some(err),
             _ => None,
         }
@@ -449,7 +458,7 @@ impl<'a, D: ExternalDrivers + ?Sized> Controller<'a, D> {
         let mut all_live = !panes.is_empty();
         for (path, leg, driver) in panes.iter().filter(|_| !all_live_from_batch) {
             let binding = bind(active, path);
-            match pane::verify(self.server, table, &binding, self.trust).map_err(Error::Pane)? {
+            match self.pane_liveness(&binding, table)? {
                 Liveness::Down => all_live = false,
                 Liveness::Live if !driver::is_builtin(driver.as_str()) => {
                     let recorded = evidence::read(&binding, self.trust).map_err(Error::Evidence)?;
@@ -486,6 +495,25 @@ impl<'a, D: ExternalDrivers + ?Sized> Controller<'a, D> {
             state,
             all_live_from_batch,
         })
+    }
+
+    /// Whether a recorded pane lives. While its process is being replaced, its
+    /// evidence describes the one before, and the leg is down.
+    fn pane_liveness(
+        &self,
+        binding: &Binding,
+        table: &impl ProcessTable,
+    ) -> Result<Liveness, Error> {
+        let recorded = evidence::read(binding, self.trust).ok();
+        let verify = || pane::verify(self.server, table, binding, self.trust);
+        match verify() {
+            Err(_) if tmux_replace::in_progress(binding, self.trust) => Ok(Liveness::Down),
+            // The replacement was completed while this looked.
+            Err(_) if evidence::read(binding, self.trust).ok() != recorded => {
+                verify().map_err(Error::Pane)
+            }
+            result => result.map_err(Error::Pane),
+        }
     }
 
     fn external_liveness(&self, leg: DriverLeg<'_>, pane: PaneId) -> Result<DriverLiveness, Error> {

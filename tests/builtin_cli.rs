@@ -1,6 +1,6 @@
 //! The public CLI, private tmux, and each built-in transport's real gates.
 
-use fwdports::process::{ProcessTable, System};
+use fwdports::process::{Id, ProcessTable, System, scope};
 use std::env;
 use std::fs;
 use std::io;
@@ -42,6 +42,7 @@ if [ -n "${TRACE_LOGIN-}" ]; then
   exit "$TRACE_LOGIN"
 fi
 printf '%s\n' "$$" > "$TRACE_ROOT/ssh.pid"
+: > "$TRACE_ROOT/up-$PPID"
 printf '%s\n' "$@" > "$TRACE_ROOT/.ssh"
 mv "$TRACE_ROOT/.ssh" "$TRACE_ROOT/ssh.out"
 exec sleep 120
@@ -752,9 +753,26 @@ fn a_replaced_leg_logs_in_again_and_a_refused_login_stops_no_other_repair() {
         let record = evidence(leg);
         let pid = record.lines().find_map(|l| l.strip_prefix("leader-pid\t"));
         let pid: i32 = pid.unwrap().parse().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        // A process that is being forked could miss the signal and stay, which
+        // rightly forbids a replacement, so wait for the transport. An ettun leg
+        // has no other process than this one.
+        let up = f.root.join(format!("up-{pid}"));
+        while leg == "last" && !up.exists() {
+            assert!(Instant::now() < deadline, "{leg} never ran its transport");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         // SAFETY: the evidence names this fixture's own process group.
         assert_eq!(unsafe { libc::kill(-pid, libc::SIGKILL) }, 0);
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let group = Id::new(pid.try_into().unwrap()).unwrap();
+        loop {
+            let left = scope::live_group(&System, group);
+            if left == scope::Observation::Absent {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{leg} left {left:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let down = format!("  {leg} [");
         while !f
             .cli(&["status"])

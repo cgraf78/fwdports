@@ -552,6 +552,8 @@ fn a_start_keeps_a_leg_that_restarts_itself_and_rebuilds_one_that_does_not() {
          set sample local-forward 127.0.0.1:{port}:desktop:22\n\
          check sample tcp 127.0.0.1 {port} endpoint\n"
     ));
+    // Some hosts have no usable port inspector. This one sees no listener.
+    f.script("bin/ss", "exit 0\n");
     f.script("fake-et", ET);
     // A live leg whose port stays closed, as while its session restarts.
     f.script(

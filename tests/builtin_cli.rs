@@ -570,7 +570,9 @@ fn a_start_keeps_a_leg_that_restarts_itself_and_rebuilds_one_that_does_not() {
     };
     let wait_degraded = || {
         let deadline = Instant::now() + Duration::from_secs(15);
-        while !f.cli(&["inspect"]).contains("overall: degraded") {
+        // What the controller stored, not what `inspect` makes of it.
+        let control = f.leg_runtime().join("../../control");
+        while !fs::read_to_string(&control).is_ok_and(|c| c.contains("probe\tfailing\n")) {
             assert!(Instant::now() < deadline, "the controller saw no failure");
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -595,5 +597,81 @@ fn a_start_keeps_a_leg_that_restarts_itself_and_rebuilds_one_that_does_not() {
     let repaired = start();
     assert!(repaired.contains("repairing degraded"), "{repaired}");
     assert_ne!(fs::read_to_string(f.active()).unwrap(), active);
+    assert_eq!(f.cli(&["stop"]), "stopped\n");
+}
+
+#[test]
+fn a_start_keeps_a_leg_whose_far_side_is_silent() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let f = Fixture::new(&format!(
+        "leg sample ettun\nset sample host edge\n\
+         set sample local-forward 127.0.0.1:{port}:desktop:22\n\
+         check sample tcp 127.0.0.1 {port} endpoint\n"
+    ));
+    f.script("bin/ss", "exit 0\n");
+    f.script("fake-et", ET);
+    f.script(
+        "fake-ettun",
+        &ETTUN
+            .replace(
+                "'Provider contract: remote-port-slot-v1'",
+                "'Provider contract: remote-port-slot-v1' 'Provider contract: session-traffic-v1'",
+            )
+            .replace(
+                "printf '%s\\n' \"$ETTUN_REMOTE_PORT_SLOT_V1\"",
+                "exec sleep 120\nprintf '%s\\n' \"$ETTUN_REMOTE_PORT_SLOT_V1\"",
+            ),
+    );
+    let start = || {
+        let mut command = f.command(&f.binary);
+        command
+            .env("FWDPORTS_CONTROLLER_TICK_SECONDS", "0.1")
+            .env("FWDPORTS_HEALTH_INTERVAL_TICKS", "2");
+        cli_output(&["start"], command.arg("start").output().unwrap())
+    };
+    start();
+    let active = fs::read_to_string(f.active()).unwrap();
+    // The local end of the tunnel accepts connections all the time.
+    let _accepts = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let hear = |line: &str| fs::write(f.leg_runtime().join("session-traffic"), line).unwrap();
+    // What the controller stored, not what `inspect` makes of it.
+    let control = f.leg_runtime().join("../../control");
+    let wait_for = |word: &str, line: &str| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            hear(line);
+            if fs::read_to_string(&control).is_ok_and(|c| c.contains(&format!("probe\t{word}\n"))) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the controller did not notice");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    wait_for("passing", "answered       0\n");
+    assert!(start().contains("already running (healthy)"));
+    assert_eq!(f.cli(&["status"]), "healthy\n  sample [ettun]: healthy\n");
+
+    // Before the controller has noticed, and after.
+    hear("waiting       90\n");
+    let early = start();
+    wait_for("failing", "waiting       90\n");
+    let late = start();
+    for kept in [early, late] {
+        assert!(
+            kept.contains("keeps running; no answer through: sample (for 1m)\n"),
+            "{kept}"
+        );
+        assert!(kept.contains("--force"), "{kept}");
+    }
+    assert_eq!(
+        f.cli(&["status"]),
+        "degraded\n  sample [ettun]: degraded (no answer for 1m)\n"
+    );
+    // It answers again, and the controller has not noticed yet.
+    hear("answered       0\n");
+    assert!(f.cli(&["inspect"]).contains("overall: healthy\n"));
+    assert_eq!(fs::read_to_string(f.active()).unwrap(), active);
     assert_eq!(f.cli(&["stop"]), "stopped\n");
 }

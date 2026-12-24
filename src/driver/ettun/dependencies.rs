@@ -23,6 +23,8 @@ pub const SINGLE_INVOCATION: &str = "single-invocation-v1";
 pub const UNATTENDED_RESTART: &str = "unattended-restart-v1";
 /// The engine can restart a session that ended.
 pub const SESSION_RESTART: &str = "session-restart-v1";
+/// The engine can record whether its tunnel carries traffic.
+pub const SESSION_TRAFFIC: &str = "session-traffic-v1";
 /// Environment key selecting a non-default engine.
 pub const ENGINE_COMMAND_ENV: &str = "FWDPORTS_ETTUN_COMMAND";
 /// Environment key selecting a non-default stock ET client for ettun.
@@ -42,6 +44,8 @@ pub const SINGLE_INVOCATION_ENV: &str = "ETTUN_TRANSPORT_SINGLE_INVOCATION_V1";
 
 /// Turns on [`SESSION_RESTART`], and names the engine's restart record.
 pub const SESSION_RESTART_ENV: &str = "ETTUN_SESSION_RESTART_V1";
+/// Turns on [`SESSION_TRAFFIC`], and names the engine's traffic record.
+pub const SESSION_TRAFFIC_ENV: &str = "ETTUN_SESSION_TRAFFIC_V1";
 
 const VALIDATE: &str = "--fwdports-validate";
 const CAPABILITIES: &str = "--ettun-capabilities";
@@ -285,6 +289,7 @@ pub(super) fn scrub(command: &mut Command) -> &mut Command {
         SLOT_ENV,
         SINGLE_INVOCATION_ENV,
         SESSION_RESTART_ENV,
+        SESSION_TRAFFIC_ENV,
         restart::UNATTENDED_ENV,
     ] {
         command.env_remove(name);
@@ -382,13 +387,17 @@ pub fn engine(
             executable::find_in_path(OsStr::new(name), &env)
                 .map_err(|_| ResolveError::LocalDependency(name))?;
         }
-        let contract = format!("Provider contract: {SESSION_RESTART}");
-        let restarts = help.lines().any(|line| line.trim() == contract);
-        Ok(Capabilities(if restarts {
-            vec![SESSION_RESTART.to_owned()]
-        } else {
-            Vec::new()
-        }))
+        let offered = |contract: &&str| {
+            let line = format!("Provider contract: {contract}");
+            help.lines().any(|text| text.trim() == line)
+        };
+        Ok(Capabilities(
+            [SESSION_RESTART, SESSION_TRAFFIC]
+                .iter()
+                .filter(|contract| offered(contract))
+                .map(|contract| (*contract).to_owned())
+                .collect(),
+        ))
     })
 }
 

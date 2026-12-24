@@ -89,6 +89,12 @@ pub struct HealthTiming {
 }
 
 impl HealthTiming {
+    /// How long a failing probe is withheld after activation.
+    pub(super) fn grace(self) -> Duration {
+        let ticks = u32::try_from(self.grace_ticks).unwrap_or(u32::MAX);
+        self.activation.tick.saturating_mul(ticks)
+    }
+
     /// Read controller and health timing from the process environment.
     pub fn from_env() -> Result<Self, Error> {
         let interval = setting(HEALTH_INTERVAL, "30").map_err(|_| Error::HealthTiming)?;
@@ -358,7 +364,9 @@ pub fn run(
     // Grace and every probe deadline are monotonic time from this moment.
     let activation = Instant::now();
     println!("{ACTIVATED}");
-    let mut checks = Checks::parse(&manifest(published)?);
+    let manifest = manifest(published)?;
+    let mut checks = Checks::parse(&manifest);
+    let legs = legs(&manifest)?;
     let mut schedule = Schedule::new(timing);
     let pace = schedule.pace();
     loop {
@@ -383,6 +391,7 @@ pub fn run(
         let publish = match schedule.step(activation.elapsed(), state.probe) {
             Step::Probe => {
                 let probe = checks.run(activation.elapsed(), pace);
+                let probe = with_traffic(probe, &traffic(published, &legs));
                 schedule.record(activation.elapsed(), probe, state.probe, checks.due(pace))
             }
             Step::Publish(probe) => Some(probe),

@@ -75,13 +75,15 @@ fn overall_status_follows_the_checks_it_just_ran() {
     let recorded = || read_control(&published, &fixture.ctx).unwrap().probe;
     assert_eq!(recorded(), Probe::Failing);
 
-    assert_eq!(degradation(&published).unwrap(), Degradation::Recovered);
+    let recovered = Degradation::Passing(Waiting::default());
+    assert_eq!(Waiting::default().state(), Status::Healthy);
+    assert_eq!(degradation(&published).unwrap(), recovered);
 
     // Nor has it noticed this outage.
     drop(listener);
     // A child that another test is spawning can hold the listener until exec.
     let deadline = Instant::now() + Duration::from_secs(10);
-    while degradation(&published).unwrap() == Degradation::Recovered {
+    while degradation(&published).unwrap() == recovered {
         assert!(Instant::now() < deadline, "the closed port still accepts");
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -160,7 +162,10 @@ fn a_restarting_leg_is_live_but_makes_the_whole_degraded() {
     );
     assert_eq!(
         degradation(&active).unwrap(),
-        Degradation::Restarting(vec![leg])
+        Degradation::Passing(Waiting {
+            restarting: vec![leg],
+            ..Waiting::default()
+        })
     );
 }
 
@@ -189,8 +194,168 @@ fn only_a_restarting_legs_own_failure_is_explained_by_its_restart() {
     let web = restarting(&published, "web");
     assert_eq!(
         degradation(&published).unwrap(),
-        Degradation::Restarting(vec![web, mail])
+        Degradation::Passing(Waiting {
+            restarting: vec![web, mail],
+            ..Waiting::default()
+        })
     );
+}
+
+/// Record what the far side of an ettun leg did, as its ettun would.
+fn hear(published: &Published, leg: &str, record: Option<&str>) {
+    let path = evidence::leg_path(&published.generation, &Identifier::parse(leg).unwrap());
+    let runtime = path.parent().unwrap();
+    fs::create_dir_all(runtime).unwrap();
+    fs::write(runtime.join("ettun-capabilities"), "session-traffic-v1\n").unwrap();
+    let path = runtime.join(crate::driver::ettun::traffic::RECORD);
+    match record {
+        Some(record) => fs::write(path, record).unwrap(),
+        None => drop(fs::remove_file(path)),
+    }
+}
+
+const ANSWERED: &str = "answered       0\n";
+
+#[test]
+fn an_ettun_leg_is_healthy_only_while_its_far_side_answers() {
+    let fixture = Fixture::new("report-traffic");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let published = pending_of(
+        &fixture,
+        &format!(
+            "version\t1\nprofile\tdemo\nleg\tweb\tettun\n\
+             check\tweb\ttcp\t127.0.0.1\t{port}\tendpoint\nleg\tback\tettun\n"
+        ),
+    );
+    pin_fixture(&published);
+    let tmux = TestServer::new("report-traffic");
+    let name = Identifier::parse("fwdports").unwrap();
+    let (session, ..) = create_pane(&fixture, &tmux, &published, &name, None, "web");
+    create_pane(&fixture, &tmux, &published, &name, Some(session), "back");
+    let controller = scene(&fixture, &tmux.server, &name);
+    // The local check of `web` passes all the time. `back` has none.
+    for (web, back, expected, text) in [
+        (
+            Some(ANSWERED),
+            Some(ANSWERED),
+            Status::Healthy,
+            "healthy\n  web [ettun]: healthy\n  back [ettun]: healthy\n",
+        ),
+        (
+            Some("waiting       12\n"),
+            Some(ANSWERED),
+            Status::LiveUnverified,
+            "live/unverified\n  web [ettun]: live/unverified (no answer for 12s)\n  \
+             back [ettun]: healthy\n",
+        ),
+        (
+            Some(ANSWERED),
+            Some("waiting      130\n"),
+            Status::Degraded,
+            "degraded\n  web [ettun]: healthy\n  \
+             back [ettun]: degraded (no answer for 2m)\n",
+        ),
+        (
+            None,
+            Some(ANSWERED),
+            Status::LiveUnverified,
+            "live/unverified\n  web [ettun]: live/unverified (no recent answer)\n  \
+             back [ettun]: healthy\n",
+        ),
+    ] {
+        // Whatever the controller saw last.
+        for probe in [
+            Probe::Passing,
+            Probe::Failing,
+            Probe::Unknown,
+            Probe::Undeclared,
+        ] {
+            activate_for(&published, &fixture, probe);
+            hear(&published, "web", web);
+            hear(&published, "back", back);
+            let mut output = Vec::new();
+            assert_eq!(status(&controller, &mut output).unwrap(), expected);
+            assert_eq!(String::from_utf8(output).unwrap(), text, "{probe:?}");
+        }
+    }
+}
+
+#[test]
+fn a_closed_port_shows_although_another_leg_is_unverified() {
+    let fixture = Fixture::new("report-mixed");
+    // A client's own port: nothing listens there, and nobody else gets it.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let closed = client.local_addr().unwrap().port();
+    let published = pending_of(
+        &fixture,
+        &format!(
+            "version\t1\nprofile\tdemo\nleg\tweb\tettun\nleg\tdb\tssh\n\
+             check\tdb\ttcp\t127.0.0.1\t{closed}\tendpoint\n"
+        ),
+    );
+    pin_fixture(&published);
+    let tmux = TestServer::new("report-mixed");
+    let name = Identifier::parse("fwdports").unwrap();
+    let (session, ..) = create_pane(&fixture, &tmux, &published, &name, None, "web");
+    create_pane(&fixture, &tmux, &published, &name, Some(session), "db");
+    let controller = scene(&fixture, &tmux.server, &name);
+    hear(&published, "web", Some("waiting       12\n"));
+    activate_for(&published, &fixture, Probe::Unknown);
+    let first_line = || {
+        let mut output = Vec::new();
+        status(&controller, &mut output).unwrap();
+        let text = String::from_utf8(output).unwrap();
+        text.lines().next().unwrap().to_owned()
+    };
+    // The controller stores `unknown` both in the startup grace and later.
+    assert_eq!(first_line(), "live/unverified");
+    let pointer = fs::File::open(fixture.root.join("active")).unwrap();
+    let old = std::time::SystemTime::now() - Duration::from_secs(60);
+    pointer.set_modified(old).unwrap();
+    assert_eq!(first_line(), "degraded");
+}
+
+#[test]
+fn a_silent_leg_is_no_reason_to_rebuild_but_a_closed_port_is() {
+    let fixture = Fixture::new("report-silent");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let published = pending_of(
+        &fixture,
+        &format!(
+            "version\t1\nprofile\tdemo\nleg\tweb\tettun\n\
+             check\tweb\ttcp\t127.0.0.1\t{port}\tendpoint\n"
+        ),
+    );
+    hear(&published, "web", Some("waiting      130\n"));
+    let silent = Waiting {
+        silent: vec![(Identifier::parse("web").unwrap(), 130)],
+        ..Waiting::default()
+    };
+    assert_eq!(silent.state(), Status::Degraded);
+    assert_eq!(waiting(&published).unwrap(), silent);
+    assert_eq!(
+        degradation(&published).unwrap(),
+        Degradation::Passing(silent)
+    );
+    hear(&published, "web", None);
+    let unheard = waiting(&published).unwrap();
+    assert_eq!(unheard.state(), Status::LiveUnverified);
+
+    // A client's own port: nothing listens there, and nobody else gets it.
+    let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let closed = client.local_addr().unwrap().port();
+    let published = pending_of(
+        &fixture,
+        &format!(
+            "version\t1\nprofile\tdemo\nleg\tweb\tettun\n\
+             check\tweb\ttcp\t127.0.0.1\t{closed}\tendpoint\n"
+        ),
+    );
+    hear(&published, "web", Some("waiting      130\n"));
+    assert_eq!(degradation(&published).unwrap(), Degradation::Failing);
 }
 
 #[test]

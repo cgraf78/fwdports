@@ -269,15 +269,39 @@ A key in an SSH agent can still ask by itself, for example for a touch or a
 confirmation. OpenSSH cannot tell, so each attempt then waits for the time
 limit, and the count above ends the leg.
 
+## Whether a tunnel carries traffic
+
+A connect to a local forward proves little: the local ET client accepts it even
+without a network. When the engine's help lists `session-traffic-v1`, the gate
+sets `ETTUN_SESSION_TRAFFIC_V1`. ettun then asks the far side through the ready
+tunnel every 15 seconds and keeps the outcome in the leg runtime's
+`session-traffic` record. An `ettun` leg counts as
+
+- working only when the far side answered and the record is at most 30 seconds
+  old,
+- silent only when the far side has not answered for 60 seconds without a sleep
+  in between, and the record says so freshly,
+- unverified in every other case: a shorter wait, the time right after a sleep, a
+  session that is not ready yet, or an engine that cannot report.
+
+An answer also proves a leg without a local check, such as a reverse one. It does
+not prove that a service behind the tunnel runs.
+
+Silence never makes fwdports replace a leg. ET resumes its session when the
+network returns, without another login, and a large upload can delay an answer
+for as long as it lasts. `start` therefore keeps silent legs and says so.
+
 ## Status vocabulary
 
 - `starting`: a verified pending generation has not become active, or the
   active generation is still preparing.
-- `healthy`: the driver is live and every configured service check passes.
+- `healthy`: the driver is live, every configured service check passes, and the
+  far side of every `ettun` leg answers.
 - `live/unverified`: the driver is live and has no configured service check,
-  or its checks have not passed yet during the startup grace period.
-- `degraded`: the driver is live but a configured service check fails, or a leg
-  is restarting its ended session.
+  its checks have not passed yet during the startup grace period, or the far
+  side of an `ettun` leg has not answered recently.
+- `degraded`: the driver is live but a configured service check fails, the far
+  side of an `ettun` leg is silent, or a leg is restarting its ended session.
 - `down`: the driver is not live.
 - `controller-down`: active legs may remain, but observation needs an explicit
   `start` to rebuild the generation.
@@ -301,8 +325,12 @@ follows in manifest order, and is printed only if the generation stayed active
 while it was observed. A leg's state uses the same vocabulary, scoped to that
 leg:
 
-- `healthy`: the leg is live and each of its checks passes.
+- `healthy`: the leg is live, each of its checks passes, and the far side of an
+  `ettun` leg answers.
 - `live/unverified`: the leg is live and has no configured check.
+- `live/unverified (REASON)`: the far side of an `ettun` leg has not answered
+  recently, or its ettun cannot tell.
+- `degraded (no answer for TIME)`: the far side of an `ettun` leg is silent.
 - `degraded (failing: LABEL, ...)`: the leg is live but the named checks fail.
 - `restarting (restart N)`: the leg is live, its session ended, and it is
   starting another one.
@@ -316,8 +344,8 @@ what it just saw rather than the controller's last result. Failures during the
 startup grace keep `live/unverified`. Reading status never changes the
 controller's result or schedule.
 
-`inspect` is the human-readable companion; its overall state is the
-controller's last result: it authenticates the active pointer
+`inspect` is the human-readable companion; like `status`, it corrects the
+controller's last result by what it just saw. It authenticates the active pointer
 and manifest before emitting a report, then shows controller and leg tmux
 identities, supervisor or driver-reported liveness, standard forwards, and a
 bounded point-in-time result for every normalized check. A configured check is
@@ -343,8 +371,9 @@ healthy: it retains a live
 healthy or unchecked (`live/unverified`) generation, including one still in
 its startup grace. It also retains a still-live degraded generation only when
 every declared leg uses `preserve`, or when the only failing legs are
-restarting their ended sessions: a rebuild would stop the working legs, and
-could ask for a login, for something that is already being repaired. `--force`
+restarting their ended sessions or have a silent far side: a rebuild would stop
+the working legs, and could ask for a login, for something that is already being
+repaired or can resume by itself. `--force`
 rebuilds anyway. Otherwise, or when a pane/controller is
 dead, core authenticates and removes the complete generation before starting
 its replacement. This whole-generation transaction is intentionally simpler
@@ -371,7 +400,8 @@ that comes up after grace, or recovers from an outage, then reports `healthy`
 within about a tick rather than an interval; its first passing probe restores
 its interval from that probe. A check that has failed for three minutes without
 a pass backs off from two ticks, doubling to the interval, so a recovery after a
-long outage can take up to an interval to be reported. `status` and `start` do
+long outage can take up to an interval to be reported. The same holds for an
+answer from the far side of an `ettun` leg. `status` and `start` do
 not wait for that: they run the checks themselves. A
 result the controller could not publish because a lifecycle command held the
 lock is retried at the fast cadence until it reads back. The controller never

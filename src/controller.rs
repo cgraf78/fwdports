@@ -4,6 +4,7 @@
 use crate::config::{Identifier, keyword};
 use crate::digest;
 use crate::driver;
+use crate::driver::ettun::traffic::Traffic;
 use crate::process::{self, ProcessTable, System};
 use crate::runtime::control::{self, Control, Desired, Phase, Probe};
 use crate::runtime::generation::{self, MANIFEST_FILE};
@@ -586,6 +587,33 @@ fn read_control(published: &Published, trust: &TrustContext) -> Result<Control, 
         published.digest,
         trust,
     )?)
+}
+
+/// The traffic of every leg whose driver can tell, in manifest order.
+fn traffic(published: &Published, legs: &[(Identifier, Identifier)]) -> Vec<Traffic> {
+    legs.iter()
+        .filter(|(_, driver)| driver.as_str() == driver::ETTUN)
+        .map(|(leg, _)| {
+            let runtime = published.generation.join(evidence::LEGS_DIR);
+            Traffic::read(&runtime.join(leg.as_str()))
+        })
+        .collect()
+}
+
+/// What the checks and the tunnels say together. A local check can pass
+/// without a network, so it proves nothing while the far side is quiet; and an
+/// answer is proof even for a leg without a check, such as a reverse one.
+fn with_traffic(checks: Probe, traffic: &[Traffic]) -> Probe {
+    let any = |wanted: fn(&Traffic) -> bool| traffic.iter().any(wanted);
+    if checks == Probe::Failing || any(|t| matches!(t, Traffic::Silent(_))) {
+        Probe::Failing
+    } else if any(|t| *t != Traffic::Answered) {
+        Probe::Unknown
+    } else if checks == Probe::Undeclared && !traffic.is_empty() {
+        Probe::Passing
+    } else {
+        checks
+    }
 }
 
 /// Bind the evidence lookup to the exact generation this operation read.

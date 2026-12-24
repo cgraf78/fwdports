@@ -389,15 +389,14 @@ pub(super) fn run_with(
     // is not reported on every retry.
     let mut failing = false;
     loop {
-        let Ok(active) = pointer::read(root, PointerKind::Active, trust) else {
-            return Ok(());
-        };
+        // `stop` closes this process's pane before it removes the pointer or the
+        // control record. While the pane exists, a failed read is an error to
+        // show there.
+        let active = pointer::read(root, PointerKind::Active, trust)?;
         if !active.names(&published.generation, published.digest) {
             return Ok(());
         }
-        let Ok(state) = read_control(published, trust) else {
-            return Ok(());
-        };
+        let state = read_control(published, trust)?;
         if (state.phase, state.desired) != (Phase::Running, Desired::Running) {
             return Ok(());
         }

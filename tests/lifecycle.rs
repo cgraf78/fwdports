@@ -390,6 +390,35 @@ fn a_replaced_leg_can_be_replaced_again() {
     assert_eq!(f.pane("sample"), sample);
 }
 
+/// Kill the controller, and return its generation once `status` shows that.
+fn lose_controller(f: &Fixture) -> PathBuf {
+    let generation = f.generation();
+    let record = fs::read_to_string(generation.join("controller.pane")).unwrap();
+    let pid = record
+        .lines()
+        .find_map(|line| line.strip_prefix("leader-pid\t"));
+    let pid: i32 = pid.unwrap().trim().parse().unwrap();
+    // SAFETY: the evidence names this fixture's own controller.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    f.wait(|status| status.starts_with("controller-down"));
+    generation
+}
+
+#[test]
+fn start_says_how_the_controller_ended_before_it_rebuilds() {
+    let f = Fixture::configured(TWO_LEGS);
+    success(f.cli(&["start"]));
+    for args in [&["start"][..], &["start", "--force"]] {
+        let before = lose_controller(&f);
+        let report = success(f.cli(args));
+        let shown = report.split_once("the controller had ended; its pane shows:\n");
+        let (_, shown) = shown.unwrap_or_else(|| panic!("{args:?}: {report}"));
+        // Newer versions of tmux also name the signal and the time.
+        assert!(shown.contains("  Pane is dead"), "{args:?}: {report}");
+        assert_ne!(f.generation(), before);
+    }
+}
+
 #[test]
 fn start_builds_a_new_generation_when_no_leg_is_left() {
     let f = Fixture::configured(TWO_LEGS);
@@ -399,6 +428,8 @@ fn start_builds_a_new_generation_when_no_leg_is_left() {
     f.crash("second");
     let report = success(f.cli(&["start"]));
     assert!(report.contains("started profile default"), "{report}");
+    // Its controller was fine.
+    assert!(!report.contains("the controller had ended"), "{report}");
     assert_ne!(f.generation(), before);
 }
 

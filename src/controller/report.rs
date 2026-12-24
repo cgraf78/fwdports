@@ -323,6 +323,17 @@ fn replaceable<D: ExternalDrivers + ?Sized>(
     Ok(watched.map_err(Error::Pane)? == Liveness::Live)
 }
 
+/// What the pane of a controller that ended still shows, or `None` if it has not
+/// ended or its pane is gone. A rebuild removes that pane, so ask before one.
+pub fn controller_end<D: ExternalDrivers + ?Sized>(
+    ctx: &Controller<'_, D>,
+    active: &Published,
+) -> Option<Vec<String>> {
+    let path = evidence::controller_path(&active.generation);
+    let recorded = evidence::read(&bind(active, &path), ctx.trust).ok()?;
+    session::last_lines(ctx.server, recorded.session, recorded.pane, 5)
+}
+
 /// Why `repair` does not replace a leg.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unrepairable {

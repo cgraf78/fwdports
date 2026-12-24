@@ -206,6 +206,9 @@ impl Start<'_> {
                 return Err(error);
             }
             preflighted = true;
+            if let Ok(active) = pointer::read(root, PointerKind::Active, trust) {
+                self.explain_dead_controller(&active);
+            }
             locked.force_reset(&self.desired.records, &self.tools)?;
         }
         if locked.recover()? == Recovery::UnownedSession {
@@ -298,6 +301,7 @@ impl Start<'_> {
                             state.as_str()
                         );
                     }
+                    self.explain_dead_controller(&active);
                     locked.stop_generation(PointerKind::Active, &active)?;
                 }
                 _ => return Err(Error::silent(74)),
@@ -316,6 +320,17 @@ impl Start<'_> {
             "fwdports: started profile {}\n{summary}",
             self.desired.name
         )))
+    }
+
+    /// Say how a controller ended before a rebuild removes its pane, the only
+    /// place that shows it. The log of an automatic start then keeps the reason.
+    fn explain_dead_controller(&self, active: &Published) {
+        if let Some(lines) = report::controller_end(self.ctl, active) {
+            println!("fwdports: the controller had ended; its pane shows:");
+            for line in lines {
+                println!("  {line}");
+            }
+        }
     }
 
     /// Replace one leg because a person asked for it, whatever its state.

@@ -754,6 +754,33 @@ fn configure_control_window(
         .map(drop)
 }
 
+/// The last `count` lines that the dead pane `pane` shows, or `None` if it is not
+/// a dead pane of `session`. tmux adds a line that says how the process ended.
+/// Text only: tmux leaves out colors and control characters.
+pub fn last_lines(
+    server: &Server,
+    session: SessionId,
+    pane: PaneId,
+    count: usize,
+) -> Option<Vec<String>> {
+    if !pane_location(server, session, pane)?.dead {
+        return None;
+    }
+    let shown = server
+        .quiet(&["capture-pane", "-p", "-t", &pane.to_string()])
+        .ok()?;
+    let mut lines: Vec<_> = shown
+        .lines()
+        .rev()
+        .map(str::trim_end)
+        .filter(|line| !line.is_empty())
+        .take(count)
+        .map(str::to_owned)
+        .collect();
+    lines.reverse();
+    Some(lines)
+}
+
 /// Select `pane` and its window, once the session still holds `nonce` and
 /// the pane is in it, so an attaching user lands on it.
 pub fn focus_pane(

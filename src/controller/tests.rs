@@ -465,6 +465,45 @@ fn survive_failed_publication(
 }
 
 #[test]
+fn a_controller_that_cannot_read_its_state_says_why_it_ends() {
+    let timing = HealthTiming {
+        activation: ActivationTiming::parse("0.01", "500").unwrap(),
+        interval_ticks: std::num::NonZeroU64::new(30).unwrap(),
+        grace_ticks: 0,
+    };
+    for control in [false, true] {
+        let fixture = Fixture::new(&format!("controller-read-fails-{control}"));
+        let published = pending(&fixture);
+        pin_fixture(&published);
+        let lost = if control {
+            published.generation.join(control::CONTROL_FILE)
+        } else {
+            fixture.root.join(PointerKind::Active.as_str())
+        };
+        thread::scope(|scope| {
+            let run = scope.spawn(|| {
+                startup::run_with(&fixture.root, &published, &fixture.ctx, timing, |_| ())
+            });
+            wait_for(&published.generation.join("controller.ready"), |text| {
+                !text.is_empty()
+            });
+            activate_for(&published, &fixture, Probe::Unknown);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let observed = || read_control(&published, &fixture.ctx).unwrap().probe;
+            while observed() == Probe::Unknown && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            let probe = observed();
+            // End the controller before any assertion: the scope waits for it.
+            fs::remove_file(lost).unwrap();
+            let ended = run.join().unwrap();
+            assert_eq!(probe, Probe::Undeclared);
+            assert!(matches!(ended, Err(Error::Runtime(_))), "{ended:?}");
+        });
+    }
+}
+
+#[test]
 fn a_controller_outlives_a_control_record_it_cannot_write() {
     if crate::runtime::test_fixture::is_root() {
         return;

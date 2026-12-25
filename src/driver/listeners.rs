@@ -12,6 +12,7 @@
 //! answer, and eviction falls back to reading `/proc` itself.
 
 use super::ports::local_forward_port;
+use crate::tcp;
 use crate::trust::TrustContext;
 use std::collections::HashSet;
 use std::convert::Infallible;
@@ -19,7 +20,7 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
 use std::io::{self, Read};
-use std::net::{SocketAddr, TcpStream};
+use std::net::SocketAddr;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
@@ -701,7 +702,7 @@ fn signalable(pids: &[i32]) -> impl Iterator<Item = i32> + '_ {
 
 /// Whether a TCP connection to `127.0.0.1:port` is accepted in `timeout`.
 fn accepts(port: u16, timeout: Duration) -> bool {
-    TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), timeout).is_ok()
+    tcp::connect(&SocketAddr::from(([127, 0, 0, 1], port)), timeout).is_ok()
 }
 
 /// `ss`'s listeners on `port`, with owner columns when `owners`, or its

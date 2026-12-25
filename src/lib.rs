@@ -17,6 +17,7 @@ mod pathtext;
 pub mod process;
 pub mod runtime;
 pub mod snapshot;
+mod tcp;
 pub mod tmux;
 pub mod trust;
 

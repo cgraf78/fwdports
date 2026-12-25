@@ -7,6 +7,11 @@ cargo test --locked
 bash test/run
 ```
 
+Every shell suite and every cargo test binary starts through
+`test/lib/clean-env.sh` with the variables listed there and no others, so that
+no test sees a credential of whoever runs it. A new switch for a test needs its
+exact name in that list.
+
 The Rust unit tests cover the configuration, ownership, process, tmux, and
 driver state machines. Integration tests exercise the public binary, private
 tmux server, and deterministic transports. They use isolated HOME/XDG paths

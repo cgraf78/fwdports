@@ -21,7 +21,8 @@ ran=0
 for executable in "$stage"/*; do
   [[ -f $executable && -x $executable ]] || continue
   printf '== %s\n' "$executable"
-  "$executable"
+  # Cargo is not here to start them through its runner.
+  bash test/lib/clean-env.sh "$executable"
   ran=$((ran + 1))
 done
 # An empty or unexecutable stage must not pass as a green run.

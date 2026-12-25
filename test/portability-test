@@ -2,6 +2,8 @@
 # These gates are operational contracts even after the Bash CLI is gone.
 # shellcheck disable=SC2329,SC2034 # The harness invokes named cases indirectly.
 
+# shellcheck source=lib/clean-env.sh
+. "$(dirname "$0")/lib/clean-env.sh" || exit 1
 set -u
 
 TEST_DIR=$(CDPATH='' cd -P -- "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)

@@ -4,6 +4,8 @@
 # The license is part of the public repository contract, not documentation
 # decoration. Assert the canonical grant and attribution explicitly.
 
+# shellcheck source=lib/clean-env.sh
+. "$(dirname "$0")/lib/clean-env.sh" || exit 1
 set -u
 
 TEST_DIR=$(CDPATH='' cd -P -- "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)

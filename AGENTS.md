@@ -49,6 +49,10 @@ fail-closed differences.
   macOS use shared `tmux-pinned`, and Termux runs its native tmux against the
   transported Rust binaries. See the shared
   [tmux update procedure](https://github.com/cgraf78/actions/blob/main/docs/workflow-api.md#updating-the-managed-tmux-build).
+- Every shell suite and every cargo test binary starts through
+  `test/lib/clean-env.sh` with the variables listed there and no others. Add a
+  new test switch to that list by its exact name, never a prefix, and never a
+  variable that holds or names a credential.
 - Run `bash test/run` for the offline release/installer, examples, license,
   CI contract, and shell harness suites. It runs every executable
   `test/*-test` sequentially; new suites must have the executable bit.

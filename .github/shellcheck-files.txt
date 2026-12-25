@@ -15,6 +15,7 @@ program	scripts/termux-ci.sh
 program	support/verify-stock-et-contract.sh
 program	test/examples-test
 program	test/harness-test
+program	test/lib/clean-env.sh
 program	test/lib/test.sh
 program	test/license-test
 program	test/portability-test

@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   shell:
-    uses: cgraf78/actions/.github/workflows/shell-ci.yml@74167607985d87fb75644c8d6ba2b22b74b83cd5
+    uses: cgraf78/actions/.github/workflows/shell-ci.yml@d2b2924283d8fde87db3e0b8bb5cd702038a9f5e
     with:
       # The pull request already ran macOS on the files that a merge pushes.
       macos-on-main: when-changed
@@ -26,6 +26,7 @@ jobs:
       matrix-set: full
       profiles: base,tmux-pinned,procps
       shellcheck-inventory-path: .github/shellcheck-files.txt
+      checkrun: true
       test-command: |-
         set -euo pipefail
         test "$(command -v tmux)" = "$CI_TMUX_PINNED_BIN"
@@ -48,7 +49,7 @@ jobs:
           persist-credentials: false
 
       - name: Install pinned tmux for the stock Bash runner
-        uses: cgraf78/actions/.github/actions/shell-ci-prereqs@74167607985d87fb75644c8d6ba2b22b74b83cd5
+        uses: cgraf78/actions/.github/actions/shell-ci-prereqs@d2b2924283d8fde87db3e0b8bb5cd702038a9f5e
         with:
           matrix-name: macOS
           profiles: tmux-pinned
@@ -72,7 +73,7 @@ jobs:
           CDPATH=. /bin/bash test/run
 
   rust:
-    uses: cgraf78/actions/.github/workflows/rust-ci.yml@74167607985d87fb75644c8d6ba2b22b74b83cd5
+    uses: cgraf78/actions/.github/workflows/rust-ci.yml@d2b2924283d8fde87db3e0b8bb5cd702038a9f5e
     with:
       # The pull request already ran macOS on the files that a merge pushes.
       macos-on-main: when-changed
@@ -128,7 +129,7 @@ jobs:
           persist-credentials: false
 
       - name: Download the publisher's pinned arm64 artifact
-        uses: cgraf78/actions/.github/actions/download-release-asset@74167607985d87fb75644c8d6ba2b22b74b83cd5
+        uses: cgraf78/actions/.github/actions/download-release-asset@d2b2924283d8fde87db3e0b8bb5cd702038a9f5e
         with:
           repository: MisterTea/EternalTerminal
           tag: et-v7.0.0
@@ -196,4 +197,4 @@ jobs:
 
       # Workflow `uses:` refs must be literals. This gate proves those literals
       # still match the repository's one reviewed actions dependency lock.
-      - uses: cgraf78/actions/.github/actions/verify-consumer-sync@74167607985d87fb75644c8d6ba2b22b74b83cd5
+      - uses: cgraf78/actions/.github/actions/verify-consumer-sync@d2b2924283d8fde87db3e0b8bb5cd702038a9f5e

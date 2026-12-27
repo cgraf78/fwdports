@@ -873,10 +873,29 @@ fn stop_after_pid_reuse(name: &str, driver: &str, body: &mut Command) -> bool {
     tmux.ctl(&["kill-server"]);
     wait_for_exit(leader);
 
-    let mut other = body.stdout(Stdio::null()).spawn().unwrap();
     let path = evidence::leg_path(&published.generation, &Identifier::parse("web").unwrap());
-    let evidence: String = fs::read_to_string(&path)
+    let recorded = fs::read_to_string(&path).unwrap();
+    let leader_start = recorded
+        .lines()
+        .find_map(|line| line.strip_prefix("leader-start\t"))
         .unwrap()
+        .to_owned();
+    // A reused PID is only distinguishable from the leader by its start
+    // identity, which Linux reports in clock ticks: a replacement spawned
+    // in the leader's tick is indistinguishable, and stop rightly fails
+    // closed on it. Establish the distinct start this scenario is about.
+    let mut other = loop {
+        let mut candidate = body.stdout(Stdio::null()).spawn().unwrap();
+        if process::start_identity(candidate.id())
+            .is_none_or(|start| start.as_str() != leader_start)
+        {
+            break candidate;
+        }
+        candidate.kill().unwrap();
+        candidate.wait().unwrap();
+        thread::sleep(Duration::from_millis(10));
+    };
+    let evidence: String = recorded
         .lines()
         .map(|line| match line.split_once('\t').unwrap() {
             (key @ ("leader-pid" | "sid" | "pgid"), _) => format!("{key}\t{}\n", other.id()),

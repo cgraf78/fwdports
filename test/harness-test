@@ -105,7 +105,7 @@ private_umask_case() {
 # the name of a file, not inside an exported function, and not under a name
 # that Bash cannot unset. A mark inherited from another process proves nothing.
 clean_start_case() {
-  local tmp planted=planted-value-that-no-test-may-see seen leaked path first
+  local tmp planted=planted-value-that-no-test-may-see seen leaked path first started
   tmp=$(_tmpdir) || return 1
   cat >"$tmp/probe" <<SUITE
 #!/usr/bin/env bash
@@ -136,6 +136,32 @@ SUITE
     *PATH=*) _pass "clean start: listed variables stay and the mark is removed" ;;
     *) _fail "clean start: listed variables stay" ;;
   esac
+
+  # A suite of an ordinary user cannot become root, nothing changes for root, and
+  # every suite starts. Stand-ins for the user and for setpriv show it on every
+  # system, whoever runs this test.
+  started=$(_tmpdir) || return 1
+  sed 's/EUID/PROBE_UID/' "$TEST_DIR/lib/clean-env.sh" >"$started/clean-env.sh"
+  printf '. "%s" || exit 1\necho started\n' "$started/clean-env.sh" >"$started/suite"
+  start_as() { PROBE_UID=$1 PATH=$started:$PATH "$BASH" "$started/suite" 2>&1; }
+  # shellcheck disable=SC2016 # for the stand-in
+  printf '#!/bin/sh\necho "setpriv $1" >&2\nshift\nexec "$@"\n' >"$started/setpriv"
+  chmod +x "$started/setpriv"
+  _assert_eq "clean start: a user's suite starts without new privileges" $'setpriv --no-new-privs\nstarted' \
+    "$(start_as 1000)"
+  _assert_eq "clean start: a suite that root starts is left alone" started \
+    "$(start_as 0)"
+  printf '#!/bin/sh\nexit 1\n' >"$started/setpriv"
+  _assert_eq "clean start: a suite starts where setpriv is refused" started \
+    "$(start_as 1000)"
+  if ((EUID == 0)); then
+    : # Nothing changes for root.
+  elif setpriv --no-new-privs env >/dev/null 2>&1 && grep -q '^NoNewPrivs:' "/proc/$$/status"; then
+    _assert_eq "clean start: this suite cannot gain privileges" 1 \
+      "$(awk '$1 == "NoNewPrivs:" { print $2 }' "/proc/$$/status")"
+  else
+    echo "  SKIP: no setpriv that works here, so a suite could become root"
+  fi
 
   for path in "$TEST_DIR"/*-test; do
     first=$(awk '!/^#/ && !/^[[:space:]]*$/ { print; exit }' "$path")

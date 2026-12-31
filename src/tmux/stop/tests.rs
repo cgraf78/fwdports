@@ -168,6 +168,12 @@ fn id(value: u32) -> Id {
     Id::new(value).unwrap()
 }
 
+/// Attempts for a stop bound at the fixture's 20ms delay. Tests that
+/// wait on real processes to exit use 100 (2s per phase, as the group
+/// tests do): 20 (400ms) proved too tight for a bash trap, a group
+/// kill, and tmux session teardown under parallel CI load. Small
+/// bounds remain for tests asserting fail-closed behavior, where the
+/// bound itself is what ends the wait.
 fn bound(attempts: u32) -> Bound {
     Bound {
         attempts: NonZeroU32::new(attempts).unwrap(),
@@ -850,7 +856,7 @@ fn ambiguous_pane_signals_nothing() {
 #[test]
 fn ettun_interrupt_reaches_the_foreground_worker() {
     let scene = Scene::new("stop-ettun-int", Mode::EttunInterrupt);
-    assert_eq!(terminate_ettun(&scene.system(20)).unwrap(), Outcome::Term);
+    assert_eq!(terminate_ettun(&scene.system(100)).unwrap(), Outcome::Term);
     assert_eq!(fs::read_to_string(&scene.child_marker).unwrap(), "int\n");
     assert!(!scene.leader_marker.exists(), "the waiting leader got TERM");
     assert!(!alive(scene.child));
@@ -865,7 +871,7 @@ fn ettun_second_interrupt_forces_the_stop_through_copy_mode() {
         .test
         .ctl(&["display-message", "-p", "-t", &target, "#{pane_in_mode}"]);
     assert_eq!(mode, "1");
-    assert_eq!(terminate_ettun(&scene.system(20)).unwrap(), Outcome::Term);
+    assert_eq!(terminate_ettun(&scene.system(100)).unwrap(), Outcome::Term);
     assert_eq!(fs::read_to_string(&scene.child_marker).unwrap(), "2\n");
     assert!(!scene.leader_marker.exists(), "the waiting leader got TERM");
     assert!(!alive(scene.child));
@@ -875,7 +881,7 @@ fn ettun_second_interrupt_forces_the_stop_through_copy_mode() {
 fn ettun_interrupts_target_the_exact_pane() {
     let scene = Scene::new("stop-ettun-target", Mode::EttunInterruptForce);
     let (server, log) = scene.logged_server();
-    let stop = scene.stop(&server, &System, &System, bound(20));
+    let stop = scene.stop(&server, &System, &System, bound(100));
     assert_eq!(terminate_ettun(&stop).unwrap(), Outcome::Term);
     let expected = format!(
         "-S {} set-option -p -t {pane} synchronize-panes off ; \
@@ -1011,7 +1017,7 @@ fn ettun_interrupt_reaches_no_synchronized_pane() {
     scene
         .test
         .ctl(&["set-option", "-w", "-t", &target, "synchronize-panes", "on"]);
-    assert_eq!(terminate_ettun(&scene.system(20)).unwrap(), Outcome::Term);
+    assert_eq!(terminate_ettun(&scene.system(100)).unwrap(), Outcome::Term);
     assert!(!hit.exists(), "the interrupt reached an unrecorded pane");
 }
 
@@ -1039,17 +1045,17 @@ fn ettun_revoked_authority_interrupts_nothing() {
 #[test]
 fn ettun_interrupt_leaves_the_session_pending() {
     let scene = Scene::new("stop-ettun-pending", Mode::EttunInterruptForce);
-    let Interrupt::Pending(pending) = interrupt_ettun(&scene.system(20)).unwrap() else {
+    let Interrupt::Pending(pending) = interrupt_ettun(&scene.system(100)).unwrap() else {
         panic!("the interrupt finished the stop");
     };
     assert_eq!(pending.sid(), id(scene.leader));
     wait_for(&scene.child_marker, |text| text == "1\n");
     let Interrupt::Pending(forced) =
-        force_ettun(&scene.system(20), pending, Instant::now()).unwrap()
+        force_ettun(&scene.system(100), pending, Instant::now()).unwrap()
     else {
         panic!("a session that ignores the first interrupt drained");
     };
-    let stop = scene.system(20);
+    let stop = scene.system(100);
     let ended = Instant::now() + stop.bound.span();
     assert_eq!(finish_ettun(&stop, &forced, ended).unwrap(), Outcome::Term);
 }

@@ -19,7 +19,10 @@ enum Mode {
     /// Leader and child ignore TERM and HUP.
     Stubborn,
     /// A waiting leader with a separately grouped worker that ignores
-    /// TERM and HUP; the leader exits on Ctrl-C.
+    /// TERM and HUP; the leader exits on Ctrl-C. The worker does not hold
+    /// the terminal open: if output such as the echoed `^C` is still unread
+    /// when the leader exits, tmux 3.8 calls the pane dead only once the
+    /// terminal closes.
     EttunLeak,
     /// A leader waiting in `fg` on a separately grouped worker that exits
     /// on its first Ctrl-C.
@@ -65,7 +68,7 @@ worker() {
   trap '' TERM HUP
   while :; do sleep 0.02; done
 }
-worker &
+worker </dev/null >/dev/null 2>&1 &
 child=$!
 trap 'printf \"term\\n\" >\"$leader_marker\"; exit 0' TERM
 trap '' HUP
